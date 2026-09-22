@@ -1740,6 +1740,84 @@ class TestReferenceDocuments:
         assert "沒有任何已上傳的文獻" in result["note"]
 
 
+class TestTrimSeminrResultForLLM:
+    def _fake_seminr_result(self, construct_names):
+        htmt = {a: {b: 0.5 for b in construct_names if b != a} for a in construct_names}
+        return {
+            "measurement_loadings": {"IGNORED1": 0.8},
+            "composite_scores": {c: [0.1] * 500 for c in construct_names},  # one value per respondent
+            "paths": {"A  ->  B": {"beta": 0.3}},
+            "validity": {"htmt": htmt},
+            "f_squared": {"A": {"B": 0.15}},
+            "predictive": {"B1": {"q2predict": 0.2, "rmse_pls": 0.9, "rmse_lm_benchmark": 1.0, "beats_lm_benchmark": True}},
+        }
+
+    def test_small_model_keeps_full_htmt_matrix(self):
+        result = self._fake_seminr_result([f"C{i}" for i in range(5)])
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert "htmt" in trimmed
+        assert "htmt_flagged" not in trimmed
+        assert len(trimmed["htmt"]) == 5
+
+    def test_large_model_degrades_to_flagged_pairs_only(self):
+        names = [f"C{i}" for i in range(9)]
+        result = self._fake_seminr_result(names)
+        # bump one pair above the flag threshold
+        result["validity"]["htmt"]["C0"]["C1"] = 0.95
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert "htmt" not in trimmed
+        assert "htmt_flagged" in trimmed
+        assert any(f["pair"] == ["C0", "C1"] and f["htmt"] == 0.95 for f in trimmed["htmt_flagged"])
+        assert "note" in trimmed
+
+    def test_excludes_bulky_and_redundant_fields(self):
+        result = self._fake_seminr_result([f"C{i}" for i in range(3)])
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert "composite_scores" not in trimmed
+        assert "measurement_loadings" not in trimmed
+        assert "paths" not in trimmed
+
+    def test_keeps_f_squared_and_predictive(self):
+        result = self._fake_seminr_result([f"C{i}" for i in range(3)])
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert trimmed["f_squared"] == {"A": {"B": 0.15}}
+        assert trimmed["predictive"]["B1"]["q2predict"] == 0.2
+
+
+class TestRunSeminrValidationChatTool:
+    def test_requires_declaration(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        result = main_module._tool_exec_run_seminr_validation(session, None, {})
+        assert "error" in result
+        assert "宣告" in result["error"]
+
+    def test_blocked_by_l2_gate_returns_error_not_exception(self, synthetic_df, monkeypatch):
+        # A construct that can't pass the fast L2 check (pure noise items,
+        # never correlated with each other) must short-circuit before ever
+        # shelling out to Rscript.
+        np.random.seed(1)
+        n = len(synthetic_df)
+        noisy_df = synthetic_df.copy()
+        noisy_df["N1"] = np.random.normal(0, 1, n)
+        noisy_df["N2"] = np.random.normal(0, 1, n)
+        noisy_df["N3"] = np.random.normal(0, 1, n)
+
+        client = _make_client()
+        _upload_synthetic(client, noisy_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"] = {"TR": ["TR1", "TR2", "TR3", "TR4"], "Noise": ["N1", "N2", "N3"]}
+        session["chat_structural_model"] = {"Noise": ["TR"]}
+
+        called = {"run_seminr": False}
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: called.__setitem__("run_seminr", True))
+        result = main_module._tool_exec_run_seminr_validation(session, None, {})
+        assert "error" in result
+        assert "Noise" in result["error"]
+        assert called["run_seminr"] is False, "must not shell out to R when there's nothing left to validate"
+
+
 class TestLLMSuggestionsAddItem:
     def test_validate_accepts_add_item_and_forces_unverified_confidence(self):
         cleaned = main_module._validate_llm_suggestions({

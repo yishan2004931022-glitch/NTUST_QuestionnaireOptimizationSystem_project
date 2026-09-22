@@ -1452,7 +1452,8 @@ CHAT_SYSTEM_PROMPT = (
     "你可以呼叫工具：(1) set_declaration 把使用者對構面/結構路徑的描述轉成結構化宣告，"
     "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性），"
     "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋，"
-    "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據。"
+    "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
+    "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標。"
     "規則：\n"
     "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
     "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。\n"
@@ -1477,7 +1478,10 @@ CHAT_SYSTEM_PROMPT = (
     "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
     "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
     "這樣做等於是在幫使用者做 p-hacking。\n"
-    "11. 用繁體中文回覆。"
+    "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
+    "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
+    "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
+    "12. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1544,6 +1548,19 @@ CHAT_TOOLS_OPENAI = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_seminr_validation",
+            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力——快速版 L2/L3 診斷不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測。執行較慢（會跑 R 的 bootstrap），不要每次診斷都呼叫，只在真的要判斷區辨效度時才用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bootstrap": {"type": "integer", "description": "bootstrap 迭代次數，預設 200"},
+                },
+            },
+        },
+    },
 ]
 
 CHAT_TOOLS_ANTHROPIC = [
@@ -1568,9 +1585,10 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "(2) analyze_data_quality 只執行 L1 資料品質檢測，"
     "(3) analyze_measurement_structural 只執行 L2 測量模型信效度 + L3 結構路徑顯著性（L2 沒過會擋下 L3），"
     "(4) rerun_optimization 執行 L4 結構路徑優化搜尋，"
-    "(5) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據。\n"
+    "(5) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
+    "(6) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標。\n"
     "規則：\n"
-    "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization 三選一），"
+    "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization / run_seminr_validation 四選一），"
     "絕對不要在同一次回覆裡連續呼叫兩個分析工具、也不要自己接著呼叫下一步——做完一步就停下來，"
     "用白話文講解這一步的結果，然後明確問使用者要不要繼續下一步。set_declaration 不算分析工具，需要時可以搭配其他工具一起用。\n"
     "2. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
@@ -1592,7 +1610,10 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
     "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
     "這樣做等於是在幫使用者做 p-hacking。\n"
-    "11. 用繁體中文回覆。"
+    "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
+    "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
+    "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
+    "12. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1615,6 +1636,7 @@ STAGED_CHAT_TOOLS_OPENAI = [
     },
     CHAT_TOOLS_OPENAI[2],  # rerun_optimization, reused as-is
     CHAT_TOOLS_OPENAI[3],  # search_reference_documents, reused as-is
+    CHAT_TOOLS_OPENAI[4],  # run_seminr_validation, reused as-is
 ]
 
 STAGED_CHAT_TOOLS_ANTHROPIC = [
@@ -1891,6 +1913,91 @@ def _tool_exec_search_reference_documents(session: Dict, request: Request, args:
     return {"matches": matches}
 
 
+HTMT_FLAG_THRESHOLD = 0.85  # the stricter of the two common cutoffs (0.85/0.90) in the PLS-SEM literature
+
+
+def _trim_seminr_result_for_llm(result: dict) -> dict:
+    """
+    seminr's full output includes several fields the chat assistant either
+    can't use or already has a cheaper equivalent for:
+    - composite_scores is one array per construct, one value per respondent
+      (185 rows x 10 constructs = 1850 numbers) -- exactly the kind of bulk
+      detail that already blew a request past Groq's TPM limit once
+      (_strip_optimize_bulk_fields exists for the same reason).
+    - measurement_loadings/paths duplicate what the fast Python path
+      (convergent_validity/calc_bootstrapping) already showed this turn.
+    Only validity.htmt, f_squared, and predictive (Q2predict) are new
+    information seminr uniquely provides, so those are what get kept.
+    """
+    htmt = ((result.get("validity") or {}).get("htmt")) or {}
+    construct_count = len(htmt)
+    if construct_count <= 8:
+        htmt_out = {"htmt": htmt}
+    else:
+        flagged = [
+            {"pair": [row, col], "htmt": val}
+            for row, cols in htmt.items()
+            for col, val in cols.items()
+            if val > HTMT_FLAG_THRESHOLD
+        ]
+        htmt_out = {
+            "htmt_flagged": flagged,
+            "note": (
+                f"構面數 ({construct_count}) 較多，只列出 HTMT > {HTMT_FLAG_THRESHOLD} 的配對；"
+                "完整矩陣可透過 /analyze/seminr 查詢。"
+            ),
+        }
+    return {
+        **htmt_out,
+        "f_squared": result.get("f_squared"),
+        "predictive": result.get("predictive"),
+    }
+
+
+def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict) -> dict:
+    """
+    Runs the full R/seminr engine to get HTMT (discriminant validity),
+    f-squared (effect size), and Q2predict (predictive relevance) -- numbers
+    the fast Python L2/L3 path never computes. These are seminr's own
+    validated calculations, not a new formula written for this feature.
+    Deliberately a separate, explicitly-invoked tool rather than folded into
+    run_full_pipeline: R/seminr is slow (subprocess + bootstrap) and is meant
+    to be the "finalize with the real engine" step (see PROFESSOR_REPORT.md
+    2.4), not something run silently on every quick diagnostic turn.
+    """
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案。"}
+    construct_dict = session.get("construct_dict") or {}
+    structural_model = session.get("chat_structural_model") or {}
+    if not construct_dict or not structural_model:
+        return {"error": "還沒有完整的構面與結構路徑宣告，無法執行區辨效度驗證，請先呼叫 set_declaration。"}
+
+    latent_constructs = {c: items for c, items in construct_dict.items() if len(items) >= 2}
+    l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs)
+    if not l2_passed:
+        return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
+
+    try:
+        result = run_seminr(df, measurement=latent_constructs, structural=structural_model, bootstrap=int(args.get("bootstrap") or 200))
+    except RBridgeError as e:
+        return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
+    except Exception as e:
+        return {"error": f"區辨效度驗證失敗：{e}"}
+
+    if result.get("error"):
+        return {"error": f"區辨效度驗證失敗：{result['error']}"}
+
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_run_seminr_validation",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"measurement": latent_constructs, "structural": structural_model},
+        result_summary=result,
+        is_exploratory=False,
+    )
+    return _trim_seminr_result_for_llm(result)
+
+
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
@@ -1904,6 +2011,8 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
         return _tool_exec_rerun_optimization(session, request, args or {})
     if name == "search_reference_documents":
         return _tool_exec_search_reference_documents(session, request, args or {})
+    if name == "run_seminr_validation":
+        return _tool_exec_run_seminr_validation(session, request, args or {})
     return {"error": f"未知工具：{name}"}
 
 

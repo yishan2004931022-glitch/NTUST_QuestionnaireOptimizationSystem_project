@@ -17,6 +17,7 @@ import tempfile
 
 from fastapi.testclient import TestClient
 from app.main import app, _inprocess_sessions
+from app import main as main_module
 from app.session_store import save_session, load_session, clear_session
 from app import db as audit_db
 
@@ -230,6 +231,73 @@ class TestSeminrEndpoint:
         })
         history = client.get("/audit/history").json()["entries"]
         assert any(e["action"] == "analyze_seminr" for e in history)
+
+
+class _FakeRequest:
+    """_resolve_user_id() only ever reads request.headers -- a real Request
+    isn't needed to exercise the audit-logging path in a direct tool call."""
+    headers: dict = {}
+
+
+class TestRunSeminrValidationChatTool:
+    """
+    Phase 2 of the roadmap: the chat tool wraps the same run_seminr() the
+    REST /analyze/seminr endpoint already uses, just trimming the result
+    before it goes to the LLM -- so the real correctness check is that the
+    numbers it keeps match /analyze/seminr's untrimmed output exactly, on
+    the same data/spec.
+    """
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_matches_analyze_seminr_endpoint_on_same_data(self, synthetic_df, construct_dict, structural_model):
+        _inject_session(synthetic_df, construct_dict)
+        client = TestClient(app)
+        reference = client.post("/analyze/seminr", json={
+            "measurement": construct_dict, "structural": structural_model, "bootstrap": 200,
+        }).json()
+
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        # seminr_wrapper.R pins bootstrap_model(..., seed = 123) internally,
+        # so the same data/spec/bootstrap-count reproduces identical numbers
+        # across the two calls -- no seeding needed on this (Python) side.
+        tool_result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {"bootstrap": 200})
+
+        assert "error" not in tool_result
+        # HTMT: 2-construct model stays under the ≤8 full-matrix threshold
+        assert tool_result["htmt"] == reference["validity"]["htmt"]
+        assert tool_result["f_squared"] == reference["f_squared"]
+        assert set(tool_result["predictive"].keys()) == set(reference["predictive"].keys())
+        # Bulk/redundant fields must not have leaked through
+        assert "composite_scores" not in tool_result
+        assert "measurement_loadings" not in tool_result
+        assert "paths" not in tool_result
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_is_audited(self, synthetic_df, construct_dict, structural_model):
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {})
+
+        history = TestClient(app).get("/audit/history").json()["entries"]
+        assert any(e["action"] == "chat_run_seminr_validation" for e in history)
+
+    def test_reports_r_unavailable_without_crashing(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        # Simulate the "R not installed" case regardless of whether this
+        # machine actually has R, so this path is covered in CI either way.
+        from app.r_bridge import RBridgeError
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+
+        def _raise(*a, **k):
+            raise RBridgeError("Rscript not available")
+        monkeypatch.setattr(main_module, "run_seminr", _raise)
+
+        result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {})
+        assert "error" in result
+        assert "R" in result["error"]
 
 
 class TestPlsCompositeScoreEndpoint:
