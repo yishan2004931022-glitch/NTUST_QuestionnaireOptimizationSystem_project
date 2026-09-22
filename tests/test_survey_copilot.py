@@ -28,6 +28,8 @@ from app.stats_engine import (
     detect_careless_responses,
     calc_deleted_alpha,
     calc_composite_score,
+    calc_total_effects,
+    calc_ipma,
     build_model_diagram_dot,
     render_diagram_png,
 )
@@ -1738,6 +1740,119 @@ class TestReferenceDocuments:
         result = r.json()["tool_calls"][0]["result"]
         assert result["matches"] == []
         assert "沒有任何已上傳的文獻" in result["note"]
+
+
+class TestCalcTotalEffects:
+    def test_direct_only_path_equals_its_own_beta(self):
+        bootstrapping = [{"independent": "A", "dependent": "B", "beta": 0.4}]
+        effects = calc_total_effects(bootstrapping, {"B": ["A"]}, "B")
+        assert effects == {"A": 0.4}
+
+    def test_two_level_chain_multiplies_betas(self):
+        # A -> B -> C, no direct A->C path: total effect of A on C = 0.5 * 0.4
+        bootstrapping = [
+            {"independent": "A", "dependent": "B", "beta": 0.5},
+            {"independent": "B", "dependent": "C", "beta": 0.4},
+        ]
+        structural_model = {"B": ["A"], "C": ["B"]}
+        effects = calc_total_effects(bootstrapping, structural_model, "C")
+        assert effects["A"] == pytest.approx(0.2)
+        assert effects["B"] == pytest.approx(0.4)
+
+    def test_direct_plus_indirect_paths_sum(self):
+        # C is predicted directly by A (0.1) AND by B (0.4); B is predicted by A (0.5).
+        # Total effect of A on C = direct(0.1) + indirect via B (0.5*0.4) = 0.3
+        bootstrapping = [
+            {"independent": "A", "dependent": "C", "beta": 0.1},
+            {"independent": "B", "dependent": "C", "beta": 0.4},
+            {"independent": "A", "dependent": "B", "beta": 0.5},
+        ]
+        structural_model = {"C": ["A", "B"], "B": ["A"]}
+        effects = calc_total_effects(bootstrapping, structural_model, "C")
+        assert effects["A"] == pytest.approx(0.3)
+        assert effects["B"] == pytest.approx(0.4)
+
+    def test_target_itself_excluded_from_result(self):
+        bootstrapping = [{"independent": "A", "dependent": "B", "beta": 0.4}]
+        effects = calc_total_effects(bootstrapping, {"B": ["A"]}, "B")
+        assert "B" not in effects
+
+    def test_no_path_to_target_gives_zero(self):
+        bootstrapping = [
+            {"independent": "A", "dependent": "B", "beta": 0.4},
+            {"independent": "X", "dependent": "Y", "beta": 0.9},  # unrelated component
+        ]
+        effects = calc_total_effects(bootstrapping, {"B": ["A"], "Y": ["X"]}, "B")
+        assert effects.get("X", 0) == 0
+
+
+class TestCalcIPMA:
+    def test_returns_error_when_target_not_in_structural_model(self, synthetic_df, construct_dict, structural_model):
+        result = calc_ipma(synthetic_df, construct_dict, structural_model, "TR")  # TR is exogenous, never a dependent
+        assert "error" in result
+
+    def test_performance_in_range_and_matches_observed_bounds(self, synthetic_df, construct_dict, structural_model):
+        result = calc_ipma(synthetic_df, construct_dict, structural_model, "EE", boot_iterations=100)
+        assert result["target_construct"] == "EE"
+        assert "EE" not in result["map"]
+        for construct, entry in result["map"].items():
+            items = construct_dict[construct]
+            assert entry["observed_min"] == pytest.approx(float(synthetic_df[items].to_numpy().min()))
+            assert entry["observed_max"] == pytest.approx(float(synthetic_df[items].to_numpy().max()))
+            assert 0 <= entry["performance"] <= 100
+
+    def test_chain_target_includes_indirect_antecedent(self, synthetic_df, construct_dict, structural_model):
+        # structural_model: EE <- [TR, PE], PE <- [TR] -- TR reaches EE both
+        # directly and indirectly through PE, so TR must appear with a
+        # nonzero importance even though this exercises the same tracing
+        # logic as TestCalcTotalEffects, now through real bootstrapped betas.
+        result = calc_ipma(synthetic_df, construct_dict, structural_model, "EE", boot_iterations=100)
+        assert "TR" in result["map"]
+        assert "PE" in result["map"]
+
+
+class TestIPMAEndpoint:
+    def test_requires_data(self):
+        r = _make_client().post("/analyze/ipma", json={"structural_model": {"EE": ["TR"]}, "target_construct": "EE"})
+        assert r.status_code == 400
+
+    def test_rejects_target_not_in_structural_model(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        r = client.post("/analyze/ipma", json={"structural_model": structural_model, "target_construct": "TR"})
+        assert r.status_code == 400
+
+    def test_success_and_audited(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        r = client.post("/analyze/ipma", json={"structural_model": structural_model, "target_construct": "EE", "boot_iterations": 100})
+        assert r.status_code == 200
+        assert "map" in r.json()
+
+        history = client.get("/audit/history").json()["entries"]
+        assert any(e["action"] == "analyze_ipma" for e in history)
+
+
+class TestRunIPMAChatTool:
+    def test_requires_target_construct(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["chat_structural_model"] = structural_model
+        result = main_module._tool_exec_run_ipma(session, None, {})
+        assert "error" in result
+
+    def test_runs_via_chat(self, synthetic_df, structural_model, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"structural_model": structural_model}),
+            ("run_ipma", {"target_construct": "EE", "boot_iterations": 100}),
+        ]))
+        r = client.post("/chat", json={"message": "哪個構面該優先改善？", "provider": "openai", "api_key": "fake"})
+        assert r.status_code == 200
+        result = r.json()["tool_calls"][1]["result"]
+        assert "map" in result
 
 
 class TestTrimSeminrResultForLLM:

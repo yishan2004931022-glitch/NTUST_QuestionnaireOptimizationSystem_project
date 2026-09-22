@@ -37,6 +37,8 @@ from app.stats_engine import (
     calc_composite_score,
     calc_reverse_item_flags,
     calc_item_stems,
+    calc_total_effects,
+    calc_ipma,
     build_model_diagram_dot,
     render_diagram_png,
 )
@@ -257,6 +259,15 @@ class StructuralModelInput(BaseModel):
     structural_model: Dict[str, List[str]]
     construct_dict: Optional[Dict[str, List[str]]] = None
     boot_iterations: Optional[int] = 500
+    override_l2_gate: Optional[bool] = False
+    override_reason: Optional[str] = None
+
+
+class IPMAInput(BaseModel):
+    structural_model: Dict[str, List[str]]
+    target_construct: str
+    construct_dict: Optional[Dict[str, List[str]]] = None
+    boot_iterations: Optional[int] = 300
     override_l2_gate: Optional[bool] = False
     override_reason: Optional[str] = None
 
@@ -1044,6 +1055,42 @@ async def analyze_structural(request: Request, body: StructuralModelInput):
         raise HTTPException(status_code=500, detail=f"結構模型分析失敗：{e}")
 
 
+@app.post("/analyze/ipma")
+async def analyze_ipma(request: Request, body: IPMAInput):
+    """
+    Importance-Performance Map Analysis: which construct most deserves
+    improvement priority (high total-effect importance, low observed
+    performance). Reuses calc_bootstrapping's direct betas (no new
+    estimation) plus a simple 0-100 rescale of each construct's observed
+    item range -- see calc_ipma's docstring for why "observed" and not a
+    declared theoretical scale.
+    """
+    session = _get_user_session(request)
+    df = session.get("df")
+    if df is None:
+        raise HTTPException(status_code=400, detail="請先上傳資料檔案")
+
+    construct_dict = body.construct_dict or session.get("construct_dict", {})
+    _enforce_l2_gate(df, construct_dict, body.override_l2_gate, body.override_reason, request, session, "analyze_ipma")
+
+    try:
+        result = calc_ipma(df, construct_dict, body.structural_model, body.target_construct, body.boot_iterations)
+        if result.get("error"):
+            raise HTTPException(status_code=400, detail=result["error"])
+        audit_db.log_action(
+            _resolve_user_id(request), "analyze_ipma",
+            dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+            request_params={"structural_model": body.structural_model, "target_construct": body.target_construct},
+            result_summary=result,
+            is_exploratory=False,
+        )
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"IPMA 分析失敗：{e}")
+
+
 # ─── Optimization Engine — Tier 1 ────────────────────────────────
 
 @app.post("/optimize/measurement")
@@ -1453,7 +1500,8 @@ CHAT_SYSTEM_PROMPT = (
     "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性），"
     "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋，"
     "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
-    "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標。"
+    "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標，"
+    "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
     "規則：\n"
     "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
     "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。\n"
@@ -1481,7 +1529,11 @@ CHAT_SYSTEM_PROMPT = (
     "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
     "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
     "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
-    "12. 用繁體中文回覆。"
+    "12. 使用者問「哪個構面該優先改善」時要呼叫 run_ipma。解釋結果時要講清楚：只有「重要性高、表現低」的構面才是優先改善對象，"
+    "重要性高但表現也高、或重要性低不管表現如何，都不是優先目標；重要性是總效果（直接+透過中介路徑的間接效果加總），"
+    "不是統計顯著性。performance 的 0-100 是用這份資料裡實際觀察到的題項最大最小值換算，不是量表的理論範圍"
+    "（工具結果裡的 observed_min/observed_max 就是換算基準），要跟使用者講清楚這個換算基礎，不要講得像絕對客觀的量表分數。\n"
+    "13. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1561,6 +1613,21 @@ CHAT_TOOLS_OPENAI = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_ipma",
+            "description": "執行 IPMA（重要性-表現分析），判斷哪個構面對指定的目標構面（通常是最終依變數，例如行為意圖）重要性高但表現分數低，是優先改善對象。重要性是總效果（直接+透過中介路徑的間接效果加總），表現是題項原始分數換算成 0-100。使用者問「哪個構面該優先改善」時呼叫這個工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_construct": {"type": "string", "description": "要分析的目標構面名稱（結構模型裡的依變數）"},
+                    "boot_iterations": {"type": "integer", "description": "bootstrap 迭代次數，預設 300"},
+                },
+                "required": ["target_construct"],
+            },
+        },
+    },
 ]
 
 CHAT_TOOLS_ANTHROPIC = [
@@ -1586,9 +1653,10 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "(3) analyze_measurement_structural 只執行 L2 測量模型信效度 + L3 結構路徑顯著性（L2 沒過會擋下 L3），"
     "(4) rerun_optimization 執行 L4 結構路徑優化搜尋，"
     "(5) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
-    "(6) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標。\n"
+    "(6) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標，"
+    "(7) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。\n"
     "規則：\n"
-    "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization / run_seminr_validation 四選一），"
+    "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization / run_seminr_validation / run_ipma 五選一），"
     "絕對不要在同一次回覆裡連續呼叫兩個分析工具、也不要自己接著呼叫下一步——做完一步就停下來，"
     "用白話文講解這一步的結果，然後明確問使用者要不要繼續下一步。set_declaration 不算分析工具，需要時可以搭配其他工具一起用。\n"
     "2. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
@@ -1613,7 +1681,11 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
     "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
     "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
-    "12. 用繁體中文回覆。"
+    "12. 使用者問「哪個構面該優先改善」時要呼叫 run_ipma。解釋結果時要講清楚：只有「重要性高、表現低」的構面才是優先改善對象，"
+    "重要性高但表現也高、或重要性低不管表現如何，都不是優先目標；重要性是總效果（直接+透過中介路徑的間接效果加總），"
+    "不是統計顯著性。performance 的 0-100 是用這份資料裡實際觀察到的題項最大最小值換算，不是量表的理論範圍"
+    "（工具結果裡的 observed_min/observed_max 就是換算基準），要跟使用者講清楚這個換算基礎，不要講得像絕對客觀的量表分數。\n"
+    "13. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1637,6 +1709,7 @@ STAGED_CHAT_TOOLS_OPENAI = [
     CHAT_TOOLS_OPENAI[2],  # rerun_optimization, reused as-is
     CHAT_TOOLS_OPENAI[3],  # search_reference_documents, reused as-is
     CHAT_TOOLS_OPENAI[4],  # run_seminr_validation, reused as-is
+    CHAT_TOOLS_OPENAI[5],  # run_ipma, reused as-is
 ]
 
 STAGED_CHAT_TOOLS_ANTHROPIC = [
@@ -1998,6 +2071,36 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     return _trim_seminr_result_for_llm(result)
 
 
+def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案。"}
+    construct_dict = session.get("construct_dict") or {}
+    structural_model = session.get("chat_structural_model") or {}
+    if not construct_dict or not structural_model:
+        return {"error": "還沒有完整的構面與結構路徑宣告，無法執行 IPMA，請先呼叫 set_declaration。"}
+
+    target = str(args.get("target_construct") or "").strip()
+    if not target:
+        return {"error": "沒有帶 target_construct，不知道要分析哪個構面的重要性-表現。"}
+
+    try:
+        result = calc_ipma(df, construct_dict, structural_model, target, boot_iterations=int(args.get("boot_iterations") or 300))
+    except Exception as e:
+        return {"error": f"IPMA 分析失敗：{e}"}
+    if result.get("error"):
+        return result
+
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_run_ipma",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"structural_model": structural_model, "target_construct": target},
+        result_summary=result,
+        is_exploratory=False,
+    )
+    return result
+
+
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
@@ -2013,6 +2116,8 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
         return _tool_exec_search_reference_documents(session, request, args or {})
     if name == "run_seminr_validation":
         return _tool_exec_run_seminr_validation(session, request, args or {})
+    if name == "run_ipma":
+        return _tool_exec_run_ipma(session, request, args or {})
     return {"error": f"未知工具：{name}"}
 
 

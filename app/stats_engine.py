@@ -924,6 +924,91 @@ def calc_r_squared(df: pd.DataFrame, construct_dict: Dict[str, List[str]], struc
     return results
 
 
+# ─────────────────────────────────────────────
+# IPMA (Importance-Performance Map Analysis)
+# ─────────────────────────────────────────────
+
+def calc_total_effects(bootstrapping_results: List[dict], structural_model: Dict[str, List[str]], target: str) -> Dict[str, float]:
+    """
+    Total effect of every construct on `target` via Wright's path-tracing
+    rule: sum, over every directed path from a construct to target, of the
+    product of the direct betas along that path. This is pure arithmetic on
+    calc_bootstrapping()'s already-computed direct betas -- no new
+    estimation, no new model. For a construct with only a direct path to
+    target, this reduces to that direct beta; for a chain (A->B->target),
+    it's beta(A->B) * beta(B->target) plus any direct A->target beta if one
+    is also declared.
+    """
+    direct_betas = {(r["independent"], r["dependent"]): r["beta"] for r in bootstrapping_results}
+    all_constructs = {c for pair in direct_betas for c in pair} | set(structural_model.keys())
+
+    memo: Dict[str, float] = {}
+
+    def effect(source: str, seen: frozenset) -> float:
+        if source == target:
+            return 1.0
+        if source in memo:
+            return memo[source]
+        if source in seen:
+            return 0.0  # defensive cycle guard; a well-formed SEM structural model is a DAG
+        total = 0.0
+        for (indep, dep), beta in direct_betas.items():
+            if indep != source:
+                continue
+            if dep == target:
+                total += beta
+            else:
+                total += beta * effect(dep, seen | {source})
+        memo[source] = total
+        return total
+
+    return {c: round(effect(c, frozenset()), 4) for c in all_constructs if c != target}
+
+
+def calc_ipma(
+    df: pd.DataFrame,
+    construct_dict: Dict[str, List[str]],
+    structural_model: Dict[str, List[str]],
+    target_construct: str,
+    boot_iterations: int = 300,
+) -> dict:
+    """
+    Importance (total effect on target_construct, via calc_total_effects)
+    paired with Performance (each antecedent's mean item score rescaled to
+    0-100). No declared theoretical scale range exists anywhere in this
+    system (nothing asks "is this a 1-5 or 1-7 Likert scale"), so performance
+    is rescaled against the min/max actually OBSERVED across that
+    construct's items in this dataset -- the only defensible basis absent
+    that information. observed_min/observed_max are returned alongside so
+    the researcher can judge whether that assumption holds, the same
+    "state the limitation, don't silently assume" rule used elsewhere
+    (e.g. item_stems when no reference wording is available).
+    """
+    if target_construct not in structural_model:
+        return {"error": f"{target_construct} 不是結構模型裡的依變數，沒有任何構面指向它，無法算重要性。"}
+
+    bootstrapping = calc_bootstrapping(df, construct_dict, structural_model, iterations=boot_iterations)
+    importance = calc_total_effects(bootstrapping, structural_model, target_construct)
+
+    result = {}
+    for construct, effect in importance.items():
+        items = construct_dict.get(construct)
+        if not items or effect == 0:
+            continue
+        values = df[items].to_numpy(dtype=float)
+        observed_min, observed_max = float(values.min()), float(values.max())
+        if observed_max <= observed_min:
+            continue  # no variance to rescale against -- skip rather than divide by zero
+        performance = float((values.mean() - observed_min) / (observed_max - observed_min) * 100)
+        result[construct] = {
+            "importance": effect,
+            "performance": round(performance, 2),
+            "observed_min": observed_min,
+            "observed_max": observed_max,
+        }
+    return {"target_construct": target_construct, "map": result}
+
+
 def calc_deleted_alpha(df: pd.DataFrame, items: List[str]) -> dict:
     """
     Compute Cronbach's α if each item is removed one at a time.
