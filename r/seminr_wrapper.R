@@ -1,6 +1,6 @@
 #!/usr/bin/env Rscript
 # seminr_wrapper.R
-# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations> [mediation_spec_json] [moderation_spec_json]
+# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations> [mediation_spec_json] [moderation_spec_json] [formative_constructs_json]
 # model_spec_json: { measurement: { ConstructName: [items...], ... }, structural: { Dep: [Indep...], ... } }
 # mediation_spec_json (optional, default "[]"): [ { from: "X", through: ["M"], to: "Y" }, ... ] --
 # one specific-indirect-effect test per entry, via seminr's own specific_effect_significance().
@@ -8,6 +8,11 @@
 # one interaction_term() test per entry. Unlike mediation, each of these re-estimates and
 # re-bootstraps its own augmented model (the interaction term must exist at estimation time),
 # so this is the most expensive of the seminr-backed features -- see interaction_term()'s docs.
+# formative_constructs_json (optional, default "[]"): ["ConstructName", ...] -- constructs in
+# this list are built with composite(..., weights = mode_B) (regression/formative weights)
+# instead of the default mode_A (correlation/reflective weights). AVE/alpha don't apply to
+# these; outer_weights + validity.vif_items (both always computed regardless of mode) are
+# the formative-appropriate numbers instead.
 #
 # NOTE on API: this targets seminr >= 2.5.0. estimate_pls()/bootstrap_model() replaced the
 # older pls()/pls_model()/boot() names, composite() takes a plain item vector (no items()
@@ -35,6 +40,7 @@ boot_iterations <- if (length(args) >= 4) as.integer(args[4]) else 200L
 # pre-existing 4-arg caller working unchanged.
 mediation_spec_json <- if (length(args) >= 5) args[5] else "[]"
 moderation_spec_json <- if (length(args) >= 6) args[6] else "[]"
+formative_constructs_json <- if (length(args) >= 7) args[7] else "[]"
 
 suppressPackageStartupMessages({
   if (!requireNamespace("seminr", quietly = TRUE)) install.packages("seminr", repos = "https://cloud.r-project.org")
@@ -64,11 +70,12 @@ matrix_to_nested_list <- function(m) {
 out <- list(
   measurement_loadings = list(),
   reliability = list(),
-  validity = list(htmt = list()),
+  validity = list(htmt = list(), vif_items = list()),
   f_squared = list(),
   paths = list(),
   r_squared = list(),
   vif = list(),
+  weights = list(),
   predictive = list(),
   composite_scores = list(),
   mediation = list(),
@@ -83,14 +90,23 @@ tryCatch({
   if (!is.list(spec) || is.null(spec$measurement) || is.null(spec$structural)) {
     stop("model_spec_json must have 'measurement' and 'structural' lists")
   }
+  formative_constructs <- unlist(fromJSON(formative_constructs_json, simplifyVector = FALSE))
 
-  # Build measurement model
+  # Build measurement model. A construct named in formative_constructs uses
+  # regression (mode_B) weights -- its items are treated as causes of the
+  # construct, not effects of it -- everything else keeps the default
+  # correlation (mode_A) weights, so this is fully backward compatible with
+  # every pre-existing caller that never passes this argument.
   construct_names <- names(spec$measurement)
   construct_list <- list()
   for (nm in construct_names) {
     items_vec <- unlist(spec$measurement[[nm]])
     if (length(items_vec) == 0 || any(is.na(items_vec))) stop(sprintf("Empty items for construct %s", nm))
-    construct_list[[nm]] <- composite(nm, items_vec)
+    if (nm %in% formative_constructs) {
+      construct_list[[nm]] <- composite(nm, items_vec, weights = mode_B)
+    } else {
+      construct_list[[nm]] <- composite(nm, items_vec)
+    }
   }
   measurement_model <- do.call(constructs, construct_list)
 
@@ -138,6 +154,41 @@ tryCatch({
 
   # HTMT (discriminant validity) -- s$validity$htmt is a lower-triangular matrix
   out$validity$htmt <- matrix_to_nested_list(s$validity$htmt)
+
+  # Indicator-level VIF (s$validity$vif_items is a named list of named
+  # vectors, one per construct, keyed by that construct's own item names --
+  # this is always computed by summary() for every construct regardless of
+  # mode, but is the formative-specific collinearity check: high VIF among a
+  # formative construct's own indicators distorts its outer weight estimates,
+  # a concern that doesn't apply the same way to reflective indicators).
+  if (!is.null(s$validity$vif_items)) {
+    for (construct_name in names(s$validity$vif_items)) {
+      vif_vec <- s$validity$vif_items[[construct_name]]
+      out$validity$vif_items[[construct_name]] <- as.list(round(as.numeric(vif_vec), 4))
+      names(out$validity$vif_items[[construct_name]]) <- names(vif_vec)
+    }
+  }
+
+  # Outer weights + bootstrap significance -- the formative-construct
+  # equivalent of loadings for reflective constructs. Same column shape as
+  # bootstrapped_paths, reused with the same parsing.
+  weight_df <- boot_s$bootstrapped_weights
+  if (!is.null(weight_df)) {
+    for (i in seq_len(nrow(weight_df))) {
+      rn <- trimws(rownames(weight_df)[i])  # e.g. "FI1  ->  F"
+      p_value <- as.numeric(weight_df[i, "Bootstrap P Val"])
+      out$weights[[rn]] <- list(
+        weight = round(as.numeric(weight_df[i, "Original Est."]), 4),
+        boot_mean = round(as.numeric(weight_df[i, "Bootstrap Mean"]), 4),
+        std_err = round(as.numeric(weight_df[i, "Bootstrap SD"]), 4),
+        t_stat = round(as.numeric(weight_df[i, "T Stat."]), 4),
+        ci_2_5 = round(as.numeric(weight_df[i, "2.5% CI"]), 4),
+        ci_97_5 = round(as.numeric(weight_df[i, "97.5% CI"]), 4),
+        p_value = round(p_value, 6),
+        significant = !is.na(p_value) && p_value < 0.05
+      )
+    }
+  }
 
   # f-squared effect sizes -- rows = predictor, cols = outcome
   out$f_squared <- matrix_to_nested_list(s$fSquare)

@@ -392,6 +392,7 @@ def optimize_measurement(
     df: pd.DataFrame,
     construct_dict: Dict[str, List[str]],
     structural_model: Optional[Dict[str, List[str]]] = None,
+    formative_constructs: Optional[set] = None,
 ) -> dict:
     """
     Greedy algorithm:
@@ -412,16 +413,39 @@ def optimize_measurement(
     path referencing it would then vanish with no error) or count as a
     Stage-A failure -- it's logged with its own action and passed through
     unchanged instead.
+
+    formative_constructs names constructs whose items CAUSE the construct
+    rather than reflect it (e.g. socioeconomic status formed by education +
+    income + occupation) -- AVE and Cronbach's alpha assume the opposite
+    causal direction (item correlations reflecting a shared common factor)
+    and are methodologically meaningless here, not just inapplicable the way
+    they are for a single item. These are skipped the same way, with their
+    own log action, rather than judged by the wrong criteria. Formative
+    validity (outer weight significance, indicator VIF) is a genuinely
+    different set of statistics computed only by run_seminr_validation
+    (phase 6 of the roadmap) -- this fast Python path has no equivalent, so
+    it can only skip, not substitute a formative-appropriate check.
     """
     referenced = set()
     if structural_model:
         referenced = set(structural_model.keys()) | {v for vs in structural_model.values() for v in vs}
+    formative_constructs = formative_constructs or set()
 
     log = []
     before_dict = {k: v[:] for k, v in construct_dict.items()}
     after_dict = {}
 
     for construct, items in construct_dict.items():
+        if construct in formative_constructs:
+            after_dict[construct] = items[:]
+            log.append({
+                "construct": construct, "action": "⚪ 形成性構面（不適用 AVE/信度判準）",
+                "detail": "此構面宣告為形成性，題項是構面的成因而非效果，AVE/Cronbach's α 不適用；"
+                          "請改用 run_seminr_validation 取得外部權重顯著性與題項 VIF。",
+                "removed_items": [], "final_items": items[:], "final_ave": None,
+                "before_ave": None, "after_ave": None, "low_loading_items": [], "suggestion": None,
+            })
+            continue
         if len(items) < 2:
             after_dict[construct] = items[:]
             if construct in referenced:

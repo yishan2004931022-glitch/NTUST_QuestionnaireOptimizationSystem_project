@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS declarations (
     measurement_model TEXT NOT NULL,
     structural_model TEXT NOT NULL,
     notes TEXT,
-    expected_outcome TEXT
+    expected_outcome TEXT,
+    formative_constructs TEXT
 );
 
 CREATE TABLE IF NOT EXISTS datasets (
@@ -144,6 +145,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE declarations ADD COLUMN expected_outcome TEXT")
         except sqlite3.OperationalError:
             pass
+        try:
+            conn.execute("ALTER TABLE declarations ADD COLUMN formative_constructs TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def _now() -> str:
@@ -157,6 +162,7 @@ def create_declaration(
     label: Optional[str] = None,
     notes: Optional[str] = None,
     expected_outcome: Optional[str] = None,
+    formative_constructs: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     L0: declare the theory BEFORE running analysis. The returned
@@ -171,24 +177,31 @@ def create_declaration(
     doing so would let "what the user wants" bias which samples get
     scrutinized, which is the exact p-hacking risk the L1 data-quality gate
     and the confirmatory/exploratory timestamp above exist to prevent.
+
+    formative_constructs names constructs whose items are causes of the
+    construct, not effects of it -- AVE/Cronbach's alpha are meaningless for
+    them (see optimize_measurement's formative_constructs param). This is
+    purely a declaration of measurement theory, same spirit as
+    measurement_model/structural_model above.
     """
     created_at = _now()
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes, expected_outcome) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes, expected_outcome, formative_constructs) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 user_id, created_at, label,
                 json.dumps(measurement_model, ensure_ascii=False),
                 json.dumps(structural_model, ensure_ascii=False),
                 notes, expected_outcome,
+                json.dumps(formative_constructs, ensure_ascii=False) if formative_constructs else None,
             ),
         )
         decl_id = cur.lastrowid
     return {
         "id": decl_id, "user_id": user_id, "created_at": created_at, "label": label,
         "measurement_model": measurement_model, "structural_model": structural_model, "notes": notes,
-        "expected_outcome": expected_outcome,
+        "expected_outcome": expected_outcome, "formative_constructs": formative_constructs or [],
     }
 
 
@@ -211,6 +224,11 @@ def _declaration_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         # A row read before init_db()'s ALTER TABLE ran on an old DB
         # wouldn't have this column -- default to None rather than KeyError.
         "expected_outcome": row["expected_outcome"] if "expected_outcome" in keys else None,
+        "formative_constructs": (
+            json.loads(row["formative_constructs"])
+            if "formative_constructs" in keys and row["formative_constructs"]
+            else []
+        ),
     }
 
 

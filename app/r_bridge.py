@@ -102,6 +102,7 @@ def run_parallel_only(df, max_factors: int = 10) -> Dict[str, Any]:
 def run_seminr(
     df, measurement: Dict[str, list], structural: Dict[str, list], bootstrap: int = 200,
     mediation: Optional[list] = None, moderation: Optional[list] = None,
+    formative_constructs: Optional[list] = None,
 ) -> Dict[str, Any]:
     """
     Run full PLS-SEM via R seminr:
@@ -117,6 +118,12 @@ def run_seminr(
       each one re-estimates and re-bootstraps its own augmented model (the
       interaction term must exist at estimation time), so this is the most
       expensive of the seminr-backed features -- avoid requesting many at once.
+    - formative_constructs: optional list of construct names to estimate with
+      regression (mode_B) weights instead of the default correlation
+      (mode_A/reflective) weights. AVE/alpha don't apply to these; the
+      response's `weights` (outer weight significance) and
+      `validity.vif_items` (indicator collinearity) are the formative-
+      appropriate numbers instead.
     """
     if not os.path.exists(R_SEMINR_WRAPPER):
         raise RBridgeError(f"seminr wrapper not found at {R_SEMINR_WRAPPER}")
@@ -134,6 +141,7 @@ def run_seminr(
                 _find_rscript(), R_SEMINR_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name, str(int(bootstrap)),
                 json.dumps(mediation or [], ensure_ascii=False),
                 json.dumps(moderation or [], ensure_ascii=False),
+                json.dumps(formative_constructs or [], ensure_ascii=False),
             ]
             proc = _run_r_command(cmd)
             payload_path = tmp_out.name

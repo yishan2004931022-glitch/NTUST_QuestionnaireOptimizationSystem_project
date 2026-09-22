@@ -318,6 +318,7 @@ class SeminrInput(BaseModel):
     bootstrap: Optional[int] = 200
     mediation: Optional[List[Dict[str, object]]] = None
     moderation: Optional[List[Dict[str, object]]] = None
+    formative_constructs: Optional[List[str]] = None
     override_l2_gate: Optional[bool] = False
     override_reason: Optional[str] = None
 
@@ -340,6 +341,7 @@ class DeclarationInput(BaseModel):
     label: Optional[str] = None
     notes: Optional[str] = None
     expected_outcome: Optional[str] = None
+    formative_constructs: Optional[List[str]] = None
 
 
 class TokenIssueInput(BaseModel):
@@ -977,15 +979,17 @@ async def analyze_llm_suggestions(request: Request, body: LLMInput):
 # endpoints must not run against a measurement model that hasn't been
 # validated, unless a human explicitly overrides with a logged reason.
 
-def _check_l2_gate(df, construct_dict: Dict[str, List[str]]):
+def _check_l2_gate(df, construct_dict: Dict[str, List[str]], formative_constructs: Optional[set] = None):
     # Single-item entries (typically demographic/control columns picked up
     # by auto-detection, e.g. "Gender": ["Gender"]) are not latent PLS-SEM
     # constructs and were never meant to be held to an AVE/reliability
     # standard -- checking them here would block analysis on variables the
     # measurement model was never supposed to cover. /analyze/measurement
     # already excludes them the same way; this keeps the two consistent.
+    # formative_constructs are skipped the same way -- AVE/alpha are the
+    # wrong criteria for them, not just inapplicable (see optimize_measurement).
     latent_constructs = {c: items for c, items in construct_dict.items() if len(items) >= 2}
-    result = optimize_measurement(df, latent_constructs)
+    result = optimize_measurement(df, latent_constructs, formative_constructs=formative_constructs)
     blocked = [e["construct"] for e in result["log"] if e["action"] in ("⚠️ 無可救藥", "❌ 計算錯誤")]
     return len(blocked) == 0, blocked
 
@@ -994,8 +998,10 @@ def _enforce_l2_gate(
     df, construct_dict: Dict[str, List[str]],
     override: bool, override_reason: Optional[str],
     request: Request, session: Dict, action: str,
+    formative_constructs: Optional[List[str]] = None,
 ) -> None:
-    passed, blocked = _check_l2_gate(df, construct_dict)
+    formative_constructs = set(formative_constructs or session.get("formative_constructs") or [])
+    passed, blocked = _check_l2_gate(df, construct_dict, formative_constructs)
     if passed:
         return
     if override:
@@ -1410,7 +1416,10 @@ async def analyze_seminr(request: Request, body: SeminrInput):
     if missing:
         raise HTTPException(status_code=400, detail=f"資料檔找不到題項：{missing}")
 
-    _enforce_l2_gate(df, measurement, body.override_l2_gate, body.override_reason, request, session, "analyze_seminr")
+    _enforce_l2_gate(
+        df, measurement, body.override_l2_gate, body.override_reason, request, session, "analyze_seminr",
+        formative_constructs=body.formative_constructs,
+    )
 
     try:
         result = run_seminr(
@@ -1420,6 +1429,7 @@ async def analyze_seminr(request: Request, body: SeminrInput):
             bootstrap=body.bootstrap or 200,
             mediation=body.mediation,
             moderation=body.moderation,
+            formative_constructs=body.formative_constructs,
         )
         response = {"success": True, **result}
         audit_db.log_action(
@@ -1547,7 +1557,15 @@ CHAT_SYSTEM_PROMPT = (
     "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
     "X 對 Y 的影響強弱（顯著為正代表 Z 越高、X 對 Y 的正向效果越強，反之亦然）；不顯著就照實說目前資料看不出調節效果的證據，"
     "不要因為使用者想要有調節效果就暗示或誇大一個不顯著的結果。\n"
-    "15. 用繁體中文回覆。"
+    "15. 使用者說某個構面是形成性的（題項是構面的成因而非效果），或描述構面時提到"
+    "「這些題項理論上不需要互相相關」這類形成性特徵，呼叫 set_declaration 把構面名稱加進 formative_constructs，"
+    "並呼叫 run_seminr_validation 帶上同一份 formative_constructs 清單。"
+    "解釋形成性構面時只能看外部權重顯著性（weights 結果，不顯著的題項才考慮刪除，優先尊重原文獻定義，不要只因為不顯著就建議刪）"
+    "跟題項 VIF（validity.vif_items，大於 3.3 要提醒有共線性疑慮），絕對不能用 AVE 或 Cronbach's α 評論形成性構面——"
+    "這是方法論錯誤，不是判準比較嚴格而已。如果工具結果裡有 formative_constructs_note，"
+    "代表這是快速診斷（run_full_pipeline）算出來的 AVE/α 結果，對其中列出的形成性構面完全不適用，"
+    "要照 note 裡的說明主動提醒使用者這是判準用錯、不是構面真的有問題，並建議改呼叫 run_seminr_validation 取得正確報告。\n"
+    "16. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1572,6 +1590,11 @@ CHAT_TOOLS_OPENAI = [
                     "expected_outcome": {
                         "type": "string",
                         "description": "使用者用一段話描述這份問卷想驗證什麼、預期看到什麼結果。只用於之後解釋結果時對照「符合/不符合預期」，絕對不能拿來決定要不要跑優化搜尋或调整任何分析參數。",
+                    },
+                    "formative_constructs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "宣告成形成性測量的構面名稱清單（題項是構面的成因而非效果，題項之間本來就不需要高度相關）。會合併進既有宣告，之後快速診斷仍會用 AVE/α 判準（已知限制），要驗證形成性構面請呼叫 run_seminr_validation 並帶上這份清單。",
                     },
                 },
             },
@@ -1618,7 +1641,7 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "run_seminr_validation",
-            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數可以同時算中介（間接）效果，選填 moderation 參數可以算調節（交互作用）效果——快速版 L2/L3 診斷都不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測；使用者問「A 是不是透過 M 影響 B」這類中介問題時帶上 mediation 參數；問「Z 會不會影響 X 對 Y 的效果強弱」這類調節問題時帶上 moderation 參數。執行較慢（會跑 R 的 bootstrap），moderation 每一筆都要重新估計整個模型、比 mediation 更慢，不要每次診斷都呼叫，只在真的需要這些指標時才用，一次不要請求太多筆。",
+            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數可以同時算中介（間接）效果，選填 moderation 參數可以算調節（交互作用）效果，選填 formative_constructs 參數可以把指定構面用形成性（構面由題項決定，而非題項反映構面）判準估計，改回傳外部權重顯著性與題項 VIF——快速版 L2/L3 診斷都不會算這些，而且快速版對形成性構面會誤用 AVE/α 判準。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字；使用者說某個構面是形成性的、或討論的題項理論上不需要互相相關時，帶上 formative_constructs；問「A 是不是透過 M 影響 B」時帶上 mediation；問「Z 會不會影響 X 對 Y 的效果強弱」時帶上 moderation。執行較慢（會跑 R 的 bootstrap），moderation 每一筆都要重新估計整個模型、比其他參數更慢，不要每次診斷都呼叫，只在真的需要這些指標時才用，一次不要請求太多筆。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1648,6 +1671,11 @@ CHAT_TOOLS_OPENAI = [
                             },
                             "required": ["iv", "moderator", "dv"],
                         },
+                    },
+                    "formative_constructs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "宣告成形成性測量的構面名稱清單，這些構面會用迴歸權重（mode_B）估計，回傳外部權重顯著性 + 題項 VIF，不是 AVE/信度。",
                     },
                 },
             },
@@ -1735,7 +1763,15 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
     "X 對 Y 的影響強弱（顯著為正代表 Z 越高、X 對 Y 的正向效果越強，反之亦然）；不顯著就照實說目前資料看不出調節效果的證據，"
     "不要因為使用者想要有調節效果就暗示或誇大一個不顯著的結果。\n"
-    "15. 用繁體中文回覆。"
+    "15. 使用者說某個構面是形成性的（題項是構面的成因而非效果），或描述構面時提到"
+    "「這些題項理論上不需要互相相關」這類形成性特徵，呼叫 set_declaration 把構面名稱加進 formative_constructs，"
+    "並呼叫 run_seminr_validation 帶上同一份 formative_constructs 清單。"
+    "解釋形成性構面時只能看外部權重顯著性（weights 結果，不顯著的題項才考慮刪除，優先尊重原文獻定義，不要只因為不顯著就建議刪）"
+    "跟題項 VIF（validity.vif_items，大於 3.3 要提醒有共線性疑慮），絕對不能用 AVE 或 Cronbach's α 評論形成性構面——"
+    "這是方法論錯誤，不是判準比較嚴格而已。如果工具結果裡有 formative_constructs_note，"
+    "代表這是快速診斷（run_full_pipeline）算出來的 AVE/α 結果，對其中列出的形成性構面完全不適用，"
+    "要照 note 裡的說明主動提醒使用者這是判準用錯、不是構面真的有問題，並建議改呼叫 run_seminr_validation 取得正確報告。\n"
+    "16. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1814,6 +1850,7 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
             return {"error": f"這些題項欄位在資料檔裡找不到，沒有套用這次宣告：{missing}{hint}"}
 
     new_expected = args.get("expected_outcome")
+    new_formative = args.get("formative_constructs")
 
     updated = {}
     if new_cd:
@@ -1827,9 +1864,13 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         # Never read this key anywhere that decides what to compute.
         session["expected_outcome"] = new_expected.strip()
         updated["expected_outcome"] = session["expected_outcome"]
+    if new_formative and isinstance(new_formative, list):
+        merged_formative = sorted(set(session.get("formative_constructs") or []) | {str(c) for c in new_formative})
+        session["formative_constructs"] = merged_formative
+        updated["formative_constructs"] = merged_formative
 
     if not updated:
-        return {"error": "沒有帶 construct_dict、structural_model 或 expected_outcome，沒有東西可以更新"}
+        return {"error": "沒有帶 construct_dict、structural_model、expected_outcome 或 formative_constructs，沒有東西可以更新"}
     return {"success": True, **updated}
 
 
@@ -1878,7 +1919,7 @@ def _compute_measurement_structural(session: Dict) -> dict:
         "summary": {"latent_constructs": total_latent, "ave_passed": ave_passed, "alpha_passed": alpha_passed},
     }
 
-    l2_passed, l2_blocked = _check_l2_gate(df, construct_dict)
+    l2_passed, l2_blocked = _check_l2_gate(df, construct_dict, set(session.get("formative_constructs") or []))
 
     structural = None
     if not structural_model:
@@ -1912,6 +1953,18 @@ def _compute_measurement_structural(session: Dict) -> dict:
     expected_outcome = session.get("expected_outcome")
     if expected_outcome:
         result["expected_outcome"] = expected_outcome
+    # This fast path's measurement diagnostics are AVE/alpha-only (reflective
+    # criteria) -- it does not call optimize_measurement()'s formative-aware
+    # skip logic. Surface which declared constructs are formative so the LLM
+    # can flag a criteria mismatch instead of reporting a false "failure"
+    # (see CHAT_SYSTEM_PROMPT / STAGED_CHAT_SYSTEM_PROMPT rule that reads this).
+    formative_constructs = session.get("formative_constructs")
+    if formative_constructs:
+        result["formative_constructs_note"] = {
+            "constructs": formative_constructs,
+            "warning": "以上這幾個構面是形成性宣告，但這個快速診斷只會用反映性判準（AVE/Cronbach's α），"
+                       "對形成性構面不適用、可能顯示不通過。要正確驗證請改用 run_seminr_validation 並帶上 formative_constructs 參數。",
+        }
     return result
 
 
@@ -2039,7 +2092,7 @@ def _tool_exec_search_reference_documents(session: Dict, request: Request, args:
 HTMT_FLAG_THRESHOLD = 0.85  # the stricter of the two common cutoffs (0.85/0.90) in the PLS-SEM literature
 
 
-def _trim_seminr_result_for_llm(result: dict) -> dict:
+def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set] = None) -> dict:
     """
     seminr's full output includes several fields the chat assistant either
     can't use or already has a cheaper equivalent for:
@@ -2050,10 +2103,20 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
     - measurement_loadings/paths duplicate what the fast Python path
       (convergent_validity/calc_bootstrapping) already showed this turn.
     Only validity.htmt, f_squared, predictive (Q2predict), mediation
-    (specific indirect effects) and moderation (interaction terms), when
-    requested, are new information seminr uniquely provides, so those are
-    what get kept. mediation/moderation are passed through as-is -- each is
-    a handful of named rows at most, not bulk data.
+    (specific indirect effects), moderation (interaction terms), vif_items
+    (indicator-level collinearity), and weights (outer weight significance,
+    the formative-construct equivalent of loadings), when requested/present,
+    are new information seminr uniquely provides, so those are what get
+    kept. All of these are passed through as-is -- each is a handful of
+    named rows at most, not bulk data.
+
+    seminr's bootstrapped_weights are computed for every composite regardless
+    of mode (mode_A/reflective composites have correlation "weights" too, in
+    seminr's internal sense) -- so result["weights"] is populated even when
+    nothing was declared formative. Passing formative_constructs here filters
+    it down to only the rows for constructs actually declared formative, so
+    the LLM never sees a "weights" key for a reflective construct and reads
+    AVE/alpha for it as normal instead of mistaking it for formative output.
     """
     htmt = ((result.get("validity") or {}).get("htmt")) or {}
     construct_count = len(htmt)
@@ -2082,6 +2145,18 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
         trimmed["mediation"] = result["mediation"]
     if result.get("moderation"):
         trimmed["moderation"] = result["moderation"]
+    vif_items = ((result.get("validity") or {}).get("vif_items")) or {}
+    if vif_items:
+        trimmed["vif_items"] = vif_items  # indicator-level VIF, flat like htmt/f_squared/predictive above
+    if result.get("weights") and formative_constructs:
+        # Row keys are "<item>  ->  <construct>" (see seminr_wrapper.R) -- keep
+        # only rows whose construct was actually declared formative.
+        formative_weights = {
+            rn: w for rn, w in result["weights"].items()
+            if rn.split("->")[-1].strip() in formative_constructs
+        }
+        if formative_weights:
+            trimmed["weights"] = formative_weights
     return trimmed
 
 
@@ -2104,8 +2179,13 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     if not construct_dict or not structural_model:
         return {"error": "還沒有完整的構面與結構路徑宣告，無法執行區辨效度驗證，請先呼叫 set_declaration。"}
 
+    # A construct declared formative here (or earlier, via set_declaration)
+    # is skipped by the L2 gate rather than judged by AVE/alpha -- the wrong
+    # criteria for it -- and is estimated with regression (mode_B) weights
+    # in the R call below instead of the reflective default.
+    formative_constructs = set(args.get("formative_constructs") or session.get("formative_constructs") or [])
     latent_constructs = {c: items for c, items in construct_dict.items() if len(items) >= 2}
-    l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs)
+    l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs, formative_constructs)
     if not l2_passed:
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
 
@@ -2115,6 +2195,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         result = run_seminr(
             df, measurement=latent_constructs, structural=structural_model,
             bootstrap=int(args.get("bootstrap") or 200), mediation=mediation, moderation=moderation,
+            formative_constructs=sorted(formative_constructs) or None,
         )
     except RBridgeError as e:
         return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
@@ -2127,11 +2208,15 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     audit_db.log_action(
         _resolve_user_id(request), "chat_run_seminr_validation",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
-        request_params={"measurement": latent_constructs, "structural": structural_model, "mediation": mediation, "moderation": moderation},
+        request_params={
+            "measurement": latent_constructs, "structural": structural_model,
+            "mediation": mediation, "moderation": moderation,
+            "formative_constructs": sorted(formative_constructs) if formative_constructs else None,
+        },
         result_summary=result,
         is_exploratory=False,
     )
-    return _trim_seminr_result_for_llm(result)
+    return _trim_seminr_result_for_llm(result, formative_constructs)
 
 
 def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
@@ -2788,11 +2873,14 @@ async def declare(request: Request, body: DeclarationInput):
     declaration = audit_db.create_declaration(
         user_id, body.measurement_model, body.structural_model,
         label=body.label, notes=body.notes, expected_outcome=body.expected_outcome,
+        formative_constructs=body.formative_constructs,
     )
     session = _get_user_session(request)
     session["declaration_id"] = declaration["id"]
     if body.expected_outcome:
         session["expected_outcome"] = body.expected_outcome
+    if body.formative_constructs:
+        session["formative_constructs"] = body.formative_constructs
     return {"success": True, **declaration}
 
 

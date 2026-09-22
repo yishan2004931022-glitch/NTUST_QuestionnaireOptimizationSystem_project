@@ -1671,6 +1671,97 @@ class TestExpectedOutcome:
         assert "expected_outcome" not in opt_result
 
 
+@pytest.fixture
+def noisy_construct_df(synthetic_df):
+    # All 4 items independently generated (no shared latent factor), so this
+    # construct genuinely fails AVE (< 0.5) as a reflective measure -- unlike
+    # EE1-4 in synthetic_df, where 3 of the 4 items still share a strong
+    # common factor and AVE passes overall.
+    df = synthetic_df.copy()
+    np.random.seed(7)
+    n = len(df)
+    df["FI1"] = np.random.normal(0, 1, n)
+    df["FI2"] = np.random.normal(0, 1, n)
+    df["FI3"] = np.random.normal(0, 1, n)
+    df["FI4"] = np.random.normal(0, 1, n)
+    return df
+
+
+class TestFormativeConstructs:
+    def test_optimize_measurement_skips_ave_for_declared_formative_construct(self, noisy_construct_df):
+        # FI1-4 are mutually independent, so as a reflective construct this
+        # fails AVE and would normally trigger item deletion. Declared
+        # formative, it must be passed through untouched instead, logged as
+        # skipped rather than judged.
+        construct_dict = {"FI": ["FI1", "FI2", "FI3", "FI4"]}
+        result = optimize_measurement(noisy_construct_df, construct_dict, formative_constructs={"FI"})
+        entry = result["log"][0]
+        assert entry["action"] == "⚪ 形成性構面（不適用 AVE/信度判準）"
+        assert entry["final_items"] == ["FI1", "FI2", "FI3", "FI4"], "formative items must not be deleted"
+        assert entry["final_ave"] is None
+        assert result["after_construct_dict"]["FI"] == ["FI1", "FI2", "FI3", "FI4"]
+
+    def test_formative_skip_does_not_count_as_l2_failure(self, noisy_construct_df):
+        construct_dict = {"FI": ["FI1", "FI2", "FI3", "FI4"]}
+        l2_passed, l2_blocked = main_module._check_l2_gate(noisy_construct_df, construct_dict, {"FI"})
+        assert l2_passed is True
+        assert l2_blocked == []
+
+    def test_without_formative_declaration_same_construct_fails_l2_as_before(self, noisy_construct_df):
+        # Backward-compatibility check: omitting formative_constructs must
+        # leave pre-Phase-6 behavior (reflective AVE judging) unchanged.
+        construct_dict = {"FI": ["FI1", "FI2", "FI3", "FI4"]}
+        l2_passed, l2_blocked = main_module._check_l2_gate(noisy_construct_df, construct_dict, None)
+        assert l2_passed is False
+        assert "FI" in l2_blocked
+
+    def test_declare_stores_and_returns_formative_constructs(self, construct_dict, structural_model):
+        client = _make_client()
+        r = client.post("/declare", json={
+            "measurement_model": construct_dict,
+            "structural_model": structural_model,
+            "formative_constructs": ["TR"],
+        })
+        assert r.status_code == 200
+        assert r.json()["formative_constructs"] == ["TR"]
+
+    def test_set_declaration_chat_tool_merges_formative_constructs(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"formative_constructs": ["EE"]}),
+        ]))
+        r = client.post("/chat", json={"message": "EE 是形成性構面", "provider": "openai", "api_key": "fake"})
+        assert r.status_code == 200
+        assert r.json()["tool_calls"][0]["result"]["formative_constructs"] == ["EE"]
+
+        # Second call merges rather than overwrites.
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"formative_constructs": ["TR"]}),
+        ]))
+        r2 = client.post("/chat", json={"message": "TR 也是形成性構面", "provider": "openai", "api_key": "fake"})
+        assert set(r2.json()["tool_calls"][0]["result"]["formative_constructs"]) == {"EE", "TR"}
+
+    def test_fast_pipeline_surfaces_formative_note_instead_of_silently_failing(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {
+                "construct_dict": {"EE": ["EE1", "EE2", "EE3", "EE4"]},
+                "formative_constructs": ["EE"],
+            }),
+        ]))
+        client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("run_full_pipeline", {}),
+        ]))
+        r = client.post("/chat", json={"message": "跑分析", "provider": "openai", "api_key": "fake"})
+        result = r.json()["tool_calls"][0]["result"]
+        assert result["formative_constructs_note"]["constructs"] == ["EE"]
+
+
+
 class TestReferenceDocuments:
     def test_upload_requires_prior_declaration(self, synthetic_df):
         client = _make_client()
@@ -1897,6 +1988,25 @@ class TestTrimSeminrResultForLLM:
         trimmed = main_module._trim_seminr_result_for_llm(result)
         assert trimmed["f_squared"] == {"A": {"B": 0.15}}
         assert trimmed["predictive"]["B1"]["q2predict"] == 0.2
+
+    def test_weights_omitted_when_nothing_declared_formative(self):
+        # seminr computes bootstrapped_weights for every composite regardless
+        # of mode_A/mode_B -- without a formative_constructs filter this key
+        # would always leak through and could mislead the LLM into applying
+        # formative (outer-weight) interpretation to a reflective construct.
+        result = self._fake_seminr_result(["A", "B"])
+        result["weights"] = {"A1  ->  A": {"weight": 0.9, "significant": True}}
+        trimmed = main_module._trim_seminr_result_for_llm(result, formative_constructs=None)
+        assert "weights" not in trimmed
+
+    def test_weights_kept_only_for_declared_formative_constructs(self):
+        result = self._fake_seminr_result(["A", "B"])
+        result["weights"] = {
+            "A1  ->  A": {"weight": 0.9, "significant": True},
+            "B1  ->  B": {"weight": 0.5, "significant": False},
+        }
+        trimmed = main_module._trim_seminr_result_for_llm(result, formative_constructs={"A"})
+        assert list(trimmed["weights"].keys()) == ["A1  ->  A"]
 
 
 class TestRunSeminrValidationChatTool:

@@ -481,6 +481,97 @@ class TestModerationAnalysis:
         assert "moderation" not in result
 
 
+class TestFormativeMeasurement:
+    """
+    Phase 6 of the roadmap. composite(..., weights=mode_B) is seminr's own
+    built-in formative-mode estimator. Manually verified once against R
+    directly (see the plan) with 3 independently generated formative items
+    with known true weights 0.5 / 0.3 / 0.1: the recovered outer weight for
+    the near-zero item (FI3) was small (0.142) and not bootstrap-significant
+    (p=0.230), the other two were significant, and all indicator VIFs were
+    near 1.0 (no collinearity, as expected from independent generation).
+    These tests encode that same DGP as an automated case.
+    """
+
+    @pytest.fixture()
+    def formative_df(self):
+        np.random.seed(11)
+        n = 300
+        FI1 = np.random.normal(0, 1, n)
+        FI2 = np.random.normal(0, 1, n)
+        FI3 = np.random.normal(0, 1, n)
+        FI = 0.5 * FI1 + 0.3 * FI2 + 0.1 * FI3 + np.random.normal(0, 0.3, n)
+        FY = 0.5 * FI + np.random.normal(0, 0.7, n)
+        return pd.DataFrame({
+            "FI1": FI1, "FI2": FI2, "FI3": FI3,
+            "Y1": FY + np.random.normal(0, 0.3, n), "Y2": FY + np.random.normal(0, 0.3, n), "Y3": FY + np.random.normal(0, 0.3, n),
+        })
+
+    @pytest.fixture()
+    def formative_construct_dict(self):
+        return {"FI": ["FI1", "FI2", "FI3"], "Y": ["Y1", "Y2", "Y3"]}
+
+    @pytest.fixture()
+    def formative_structural_model(self):
+        return {"Y": ["FI"]}
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_recovers_known_formative_weights_and_vif(self, formative_df, formative_construct_dict, formative_structural_model):
+        _inject_session(formative_df, formative_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": formative_construct_dict,
+            "structural": formative_structural_model,
+            "bootstrap": 300,
+            "formative_constructs": ["FI"],
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+
+        weights = data["weights"]
+        assert weights["FI1  ->  FI"]["significant"] is True
+        assert weights["FI2  ->  FI"]["significant"] is True
+        assert weights["FI3  ->  FI"]["weight"] < weights["FI1  ->  FI"]["weight"], \
+            "true weight 0.1 must recover a smaller outer weight than the 0.5/0.3 items"
+
+        # VIF is only a meaningful diagnostic for the *formative* construct's
+        # own indicators (independently generated here, so should show no
+        # collinearity) -- Y's indicators are deliberately correlated
+        # (reflective, AVE ~0.9) and are expected to show high VIF, which is
+        # normal and not a defect to assert against.
+        fi_vif = data["validity"]["vif_items"]["FI"]
+        for item_vif in fi_vif.values():
+            assert item_vif < 2.0, "independently generated formative items must show no meaningful collinearity"
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_via_chat_tool_with_formative_constructs_param(self, formative_df, formative_construct_dict, formative_structural_model):
+        _inject_session(formative_df, formative_construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = formative_structural_model
+        result = main_module._tool_exec_run_seminr_validation(
+            session, _FakeRequest(), {"bootstrap": 200, "formative_constructs": ["FI"]},
+        )
+        assert "error" not in result
+        assert "FI3  ->  FI" in result["weights"]
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_reflective_declaration_unaffected_when_omitted(self, synthetic_df, construct_dict, structural_model):
+        # Backward-compatibility: omitting formative_constructs must leave
+        # Phase 2/4/5 behavior (reflective AVE/loadings-based estimation via
+        # composite()'s mode_A default) completely unchanged -- HTMT/f_squared
+        # still come back as before, and no formative-only "weights" key is
+        # surfaced when nothing was declared formative.
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {"bootstrap": 100})
+        assert "error" not in result
+        assert "htmt" in result
+        assert "vif_items" in result  # always computed regardless of mode, unaffected either way
+        assert "weights" not in result
+
+
 class TestPlsCompositeScoreEndpoint:
     @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
     def test_pls_composite_is_audited(self, synthetic_df, construct_dict, structural_model):
