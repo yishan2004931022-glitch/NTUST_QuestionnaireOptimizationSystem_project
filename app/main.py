@@ -15,7 +15,7 @@ import os
 import tempfile
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.responses import JSONResponse, Response
@@ -326,6 +326,7 @@ class DeclarationInput(BaseModel):
     structural_model: Dict[str, List[str]]
     label: Optional[str] = None
     notes: Optional[str] = None
+    expected_outcome: Optional[str] = None
 
 
 class TokenIssueInput(BaseModel):
@@ -487,6 +488,72 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=f"檔案解析失敗：{e}")
 
 
+@app.post("/reference-documents")
+async def upload_reference_document(request: Request, file: UploadFile = File(...), user_note: str = Form("")):
+    """
+    Upload literature the researcher designed the questionnaire against
+    (theoretical framework, source scale paper) so the chat assistant can
+    ground rewrite/new-item suggestions in real cited wording instead of
+    inventing it. PDF or plain text only. Tied to the current session's
+    declaration_id -- upload the survey and declare first.
+    """
+    session = _get_user_session(request)
+    declaration_id = session.get("declaration_id")
+    if declaration_id is None:
+        raise HTTPException(status_code=400, detail="請先上傳問卷資料並宣告構面/結構模型，文獻要跟宣告綁在一起。")
+
+    content = await file.read()
+    filename = file.filename or "document"
+
+    if filename.lower().endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+            import io
+            reader = PdfReader(io.BytesIO(content))
+            extracted_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"PDF 解析失敗：{e}")
+    else:
+        try:
+            extracted_text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                extracted_text = content.decode("big5")
+            except Exception:
+                raise HTTPException(status_code=400, detail="檔案編碼無法辨識，請上傳 PDF 或 UTF-8/Big5 純文字檔。")
+
+    if not extracted_text.strip():
+        raise HTTPException(status_code=400, detail="這份檔案抽不出任何文字內容（可能是掃描圖片沒有文字層），無法用於文獻查詢。")
+
+    user_id = _resolve_user_id(request)
+    doc = audit_db.create_reference_document(
+        user_id, declaration_id, filename, extracted_text, user_note=user_note or None,
+    )
+    audit_db.log_action(
+        user_id, "upload_reference_document",
+        declaration_id=declaration_id,
+        request_params={"filename": filename, "user_note": user_note},
+        result_summary={"document_id": doc["id"], "text_length": doc["text_length"]},
+        is_exploratory=False,
+    )
+    return {
+        "success": True,
+        "document_id": doc["id"],
+        "filename": filename,
+        "text_length": doc["text_length"],
+        "message": f"已上傳文獻「{filename}」，共 {doc['text_length']} 字，之後 AI 給題項建議時會參考這份文獻。",
+    }
+
+
+@app.get("/reference-documents")
+async def list_reference_documents_endpoint(request: Request):
+    session = _get_user_session(request)
+    declaration_id = session.get("declaration_id")
+    if declaration_id is None:
+        return {"documents": []}
+    return {"documents": audit_db.list_reference_documents(declaration_id)}
+
+
 @app.post("/session/reset")
 async def session_reset(request: Request):
     """Reset current caller's session."""
@@ -584,12 +651,13 @@ def _llm_prompt_template(construct_dict, convergent, reverse_flags, low_loading_
             "action": "optimize_items",
             "suggestions": [
                 {
-                    "target_item": "string item key",
+                    "target_item": "string item key (for add_item: a short placeholder name, the item doesn't exist as a column yet)",
                     "current_construct": "string",
-                    "action": "delete|rewrite|reverse_code|keep",
-                    "reason": "1-2 sentence evidence-based reason referencing loadings/alpha/AVE/cross-loading/reverse direction",
-                    "suggested_rewrite": "optional proposed wording or direction change, or null when not applicable",
-                    "confidence": "high|medium|low",
+                    "action": "delete|rewrite|reverse_code|keep|add_item",
+                    "reason": "1-2 sentence evidence-based reason referencing loadings/alpha/AVE/cross-loading/reverse direction, or (for add_item) which content-validity gap this fills",
+                    "suggested_rewrite": "proposed wording (rewrite) or new item wording (add_item), or null when not applicable",
+                    "source_citation": "which uploaded reference document this wording is drawn from, or null if none was found/available",
+                    "confidence": "high|medium|low|unverified",
                     "priority": "P0|P1|P2",
                 }
             ],
@@ -604,6 +672,11 @@ def _llm_prompt_template(construct_dict, convergent, reverse_flags, low_loading_
             "If confidence < 0.6, mark action as keep and explain why.",
             "Prefer minimal changes; do not recommend deleting all items in a construct unless it has >3 items and only <0.5 loadings remain.",
             "For reverse items, recommend reverse_code unless wording clearly supports deletion.",
+            "rewrite and add_item suggestions must always use confidence='unverified' -- there is no response data for wording that hasn't been fielded yet, "
+            "so these can never be validated the way delete/keep/reverse_code are against real loadings/AVE.",
+            "Before proposing rewrite or add_item wording, check the uploaded reference documents (search_reference_documents in the chat tools; "
+            "this endpoint receives whatever source_citation the caller already looked up) and quote real wording when available -- "
+            "set source_citation to null and say so in reason when no reference document supports the suggestion, never fabricate a citation.",
         ],
     }
 
@@ -612,14 +685,17 @@ def _llm_prompt_template(construct_dict, convergent, reverse_flags, low_loading_
 
 SUPPORTED_PROVIDERS = {"openai", "anthropic"}
 VALID_ACTIONS = {"optimize_items"}
-SUGGESTION_KEYS = {"target_item", "current_construct", "action", "reason", "suggested_rewrite", "confidence", "priority"}
+SUGGESTION_KEYS = {"target_item", "current_construct", "action", "reason", "suggested_rewrite", "source_citation", "confidence", "priority"}
 
 
 def _build_system_prompt():
     return (
         "You are a PLS-SEM and questionnaire-design assistant. "
         "Reply ONLY with JSON matching the provided response schema. "
-        "Do not invent statistics; use only backend-verified metrics."
+        "Do not invent statistics; use only backend-verified metrics. "
+        "rewrite and add_item suggestions must be marked confidence='unverified' and, when source_citation is "
+        "available in the input, should quote or closely follow that cited wording rather than inventing new phrasing; "
+        "set source_citation to null and say so in reason when none was available -- never fabricate a citation."
     )
 
 
@@ -630,8 +706,8 @@ def _build_user_prompt(payload: dict) -> str:
 def _validate_llm_suggestions(data: dict) -> list:
     suggestions = data.get("suggestions", [])
     cleaned = []
-    allowed_actions = {"delete", "rewrite", "reverse_code", "keep"}
-    allowed_confidence = {"high", "medium", "low"}
+    allowed_actions = {"delete", "rewrite", "reverse_code", "keep", "add_item"}
+    allowed_confidence = {"high", "medium", "low", "unverified"}
     allowed_priority = {"P0", "P1", "P2"}
     for s in suggestions:
         if not isinstance(s, dict):
@@ -642,6 +718,12 @@ def _validate_llm_suggestions(data: dict) -> list:
         confidence = str(s.get("confidence", "medium")).lower()
         if confidence not in allowed_confidence:
             confidence = "medium"
+        # rewrite/add_item wording has no fielded response data behind it --
+        # never let it through labeled with a confidence level that implies
+        # it was checked against real loadings/AVE the way delete/keep/
+        # reverse_code are.
+        if action in ("rewrite", "add_item"):
+            confidence = "unverified"
         priority = str(s.get("priority", "P2")).upper()
         if priority not in allowed_priority:
             priority = "P2"
@@ -651,6 +733,7 @@ def _validate_llm_suggestions(data: dict) -> list:
             "action": action,
             "reason": s.get("reason") or "",
             "suggested_rewrite": s.get("suggested_rewrite"),
+            "source_citation": s.get("source_citation"),
             "confidence": confidence,
             "priority": priority,
         })
@@ -659,6 +742,13 @@ def _validate_llm_suggestions(data: dict) -> list:
 
 def _guardrail_suggestions(suggestions: list, low_loading_map: dict, reverse_map: dict) -> list:
     for idx, s in enumerate(suggestions):
+        if s.get("action") == "add_item":
+            # A brand-new item was never in low_loading_map/reverse_map (it
+            # has no column, no response data) -- the loading/reverse-code
+            # correction logic below doesn't apply and would otherwise
+            # silently overwrite this into "keep", discarding the suggestion.
+            s.setdefault("confidence", "unverified")
+            continue
         item = s.get("target_item")
         loading = low_loading_map.get(item)
         rev = reverse_map.get(item)
@@ -1361,7 +1451,8 @@ CHAT_SYSTEM_PROMPT = (
     "你是 Survey Co-Pilot，協助使用者診斷與優化問卷（PLS-SEM）的助理。"
     "你可以呼叫工具：(1) set_declaration 把使用者對構面/結構路徑的描述轉成結構化宣告，"
     "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性），"
-    "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋。"
+    "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋，"
+    "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據。"
     "規則：\n"
     "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
     "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。\n"
@@ -1378,7 +1469,15 @@ CHAT_SYSTEM_PROMPT = (
     "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
-    "9. 用繁體中文回覆。"
+    "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
+    "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
+    "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
+    "需要重新收集資料才能確認實際表現——不能讓使用者誤以為這種建議已經像刪除/保留既有題項那樣經過真實資料驗證。\n"
+    "10. 工具結果裡如果有 expected_outcome（使用者原本描述的預期結果），解釋結果時要明確講「這符合/不符合你原本的預期」；"
+    "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
+    "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
+    "這樣做等於是在幫使用者做 p-hacking。\n"
+    "11. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1399,6 +1498,10 @@ CHAT_TOOLS_OPENAI = [
                         "type": "object",
                         "description": "依變數構面 -> 自變數構面名稱陣列（結構路徑假設，構面名稱要跟 construct_dict 裡的一致）。",
                         "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "expected_outcome": {
+                        "type": "string",
+                        "description": "使用者用一段話描述這份問卷想驗證什麼、預期看到什麼結果。只用於之後解釋結果時對照「符合/不符合預期」，絕對不能拿來決定要不要跑優化搜尋或调整任何分析參數。",
                     },
                 },
             },
@@ -1427,6 +1530,20 @@ CHAT_TOOLS_OPENAI = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_reference_documents",
+            "description": "在使用者已上傳的文獻（理論框架、量表來源論文）裡做關鍵字搜尋，找到的段落可以直接引用。建議改寫/新增題項前一定要先呼叫這個工具確認有沒有依據。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要搜尋的關鍵字，例如構面名稱、題項內容關鍵字"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 CHAT_TOOLS_ANTHROPIC = [
@@ -1450,7 +1567,8 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "可以呼叫的工具：(1) set_declaration 設定構面/結構路徑宣告，"
     "(2) analyze_data_quality 只執行 L1 資料品質檢測，"
     "(3) analyze_measurement_structural 只執行 L2 測量模型信效度 + L3 結構路徑顯著性（L2 沒過會擋下 L3），"
-    "(4) rerun_optimization 執行 L4 結構路徑優化搜尋。\n"
+    "(4) rerun_optimization 執行 L4 結構路徑優化搜尋，"
+    "(5) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據。\n"
     "規則：\n"
     "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization 三選一），"
     "絕對不要在同一次回覆裡連續呼叫兩個分析工具、也不要自己接著呼叫下一步——做完一步就停下來，"
@@ -1466,7 +1584,15 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
-    "9. 用繁體中文回覆。"
+    "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
+    "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
+    "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
+    "需要重新收集資料才能確認實際表現。\n"
+    "10. 工具結果裡如果有 expected_outcome（使用者原本描述的預期結果），解釋結果時要明確講「這符合/不符合你原本的預期」；"
+    "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
+    "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
+    "這樣做等於是在幫使用者做 p-hacking。\n"
+    "11. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1488,6 +1614,7 @@ STAGED_CHAT_TOOLS_OPENAI = [
         },
     },
     CHAT_TOOLS_OPENAI[2],  # rerun_optimization, reused as-is
+    CHAT_TOOLS_OPENAI[3],  # search_reference_documents, reused as-is
 ]
 
 STAGED_CHAT_TOOLS_ANTHROPIC = [
@@ -1541,6 +1668,8 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
                 )
             return {"error": f"這些題項欄位在資料檔裡找不到，沒有套用這次宣告：{missing}{hint}"}
 
+    new_expected = args.get("expected_outcome")
+
     updated = {}
     if new_cd:
         session["construct_dict"] = _merge_dict_of_lists(session.get("construct_dict"), new_cd)
@@ -1548,9 +1677,14 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     if new_sm:
         session["chat_structural_model"] = _merge_dict_of_lists(session.get("chat_structural_model"), new_sm)
         updated["structural_model"] = session["chat_structural_model"]
+    if new_expected and isinstance(new_expected, str) and new_expected.strip():
+        # Narrative-only, by design -- see create_declaration's docstring.
+        # Never read this key anywhere that decides what to compute.
+        session["expected_outcome"] = new_expected.strip()
+        updated["expected_outcome"] = session["expected_outcome"]
 
     if not updated:
-        return {"error": "沒有帶 construct_dict 或 structural_model，沒有東西可以更新"}
+        return {"error": "沒有帶 construct_dict、structural_model 或 expected_outcome，沒有東西可以更新"}
     return {"success": True, **updated}
 
 
@@ -1625,7 +1759,15 @@ def _compute_measurement_structural(session: Dict) -> dict:
         except Exception as e:
             structural = {"error": str(e)}
 
-    return {"measurement": measurement, "structural": structural}
+    result = {"measurement": measurement, "structural": structural}
+    # Re-surfaced on every result the LLM looks at (not just once at
+    # declaration time) so it can note confirm/contradict in THIS turn's
+    # explanation -- see create_declaration's docstring for why this field
+    # must never be read by anything that decides what to compute.
+    expected_outcome = session.get("expected_outcome")
+    if expected_outcome:
+        result["expected_outcome"] = expected_outcome
+    return result
 
 
 def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) -> dict:
@@ -1732,6 +1874,23 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
     return {"audit_entry_id": entry_id, **result}
 
 
+def _tool_exec_search_reference_documents(session: Dict, request: Request, args: dict) -> dict:
+    declaration_id = session.get("declaration_id")
+    if declaration_id is None:
+        return {"error": "目前沒有宣告 ID，無法查詢文獻（文獻是跟宣告綁在一起的，請先上傳資料或宣告構面）。"}
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"error": "沒有帶 query，不知道要搜尋什麼關鍵字。"}
+
+    matches = audit_db.search_reference_documents(declaration_id, query)
+    if not matches:
+        docs = audit_db.list_reference_documents(declaration_id)
+        if not docs:
+            return {"matches": [], "note": "這個宣告底下沒有任何已上傳的文獻，之後的建議要照實說沒有文獻依據。"}
+        return {"matches": [], "note": f"有 {len(docs)} 份文獻，但沒有找到包含「{query}」的段落，換個關鍵字再試試看，或照實說沒找到。"}
+    return {"matches": matches}
+
+
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
@@ -1743,6 +1902,8 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
         return _tool_exec_analyze_measurement_structural(session, request, args or {})
     if name == "rerun_optimization":
         return _tool_exec_rerun_optimization(session, request, args or {})
+    if name == "search_reference_documents":
+        return _tool_exec_search_reference_documents(session, request, args or {})
     return {"error": f"未知工具：{name}"}
 
 
@@ -2349,10 +2510,12 @@ async def declare(request: Request, body: DeclarationInput):
     user_id = _resolve_user_id(request)
     declaration = audit_db.create_declaration(
         user_id, body.measurement_model, body.structural_model,
-        label=body.label, notes=body.notes,
+        label=body.label, notes=body.notes, expected_outcome=body.expected_outcome,
     )
     session = _get_user_session(request)
     session["declaration_id"] = declaration["id"]
+    if body.expected_outcome:
+        session["expected_outcome"] = body.expected_outcome
     return {"success": True, **declaration}
 
 

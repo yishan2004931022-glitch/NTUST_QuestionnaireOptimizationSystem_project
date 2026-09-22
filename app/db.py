@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS declarations (
     label TEXT,
     measurement_model TEXT NOT NULL,
     structural_model TEXT NOT NULL,
-    notes TEXT
+    notes TEXT,
+    expected_outcome TEXT
 );
 
 CREATE TABLE IF NOT EXISTS datasets (
@@ -101,6 +102,26 @@ CREATE TABLE IF NOT EXISTS optimization_scenarios (
 CREATE INDEX IF NOT EXISTS idx_optimization_session_user ON optimization_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_optimization_message_session ON optimization_messages(optimization_session_id);
 CREATE INDEX IF NOT EXISTS idx_optimization_scenario_session ON optimization_scenarios(optimization_session_id);
+
+-- Literature the researcher designed the questionnaire against (theoretical
+-- frameworks, source scales). Append-only like everything else here -- a
+-- re-upload adds a new row, it never overwrites one. user_note is the
+-- researcher's own short pointer ("this paper's Trust scale is the basis
+-- for TRU1-3") -- that's what's cheap enough to put in every LLM prompt;
+-- extracted_text is the full document, searched on demand via the
+-- search_reference_documents chat tool rather than sent in full every turn.
+CREATE TABLE IF NOT EXISTS reference_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    declaration_id INTEGER REFERENCES declarations(id),
+    uploaded_at TEXT NOT NULL,
+    filename TEXT,
+    extracted_text TEXT NOT NULL,
+    user_note TEXT,
+    file_hash TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reference_documents_declaration ON reference_documents(declaration_id);
 """
 
 
@@ -115,6 +136,14 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _connect() as conn:
         conn.executescript(_SCHEMA)
+        # CREATE TABLE IF NOT EXISTS does not retroactively add columns to a
+        # declarations table that already existed before expected_outcome was
+        # introduced (e.g. a real, already-populated data/audit.db) -- add it
+        # explicitly and ignore the error on a fresh DB where it's already there.
+        try:
+            conn.execute("ALTER TABLE declarations ADD COLUMN expected_outcome TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def _now() -> str:
@@ -127,27 +156,39 @@ def create_declaration(
     structural_model: Dict[str, Any],
     label: Optional[str] = None,
     notes: Optional[str] = None,
+    expected_outcome: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     L0: declare the theory BEFORE running analysis. The returned
     created_at timestamp is the confirmatory/exploratory dividing line.
+
+    expected_outcome is the researcher's own free-text description of what
+    result they expect/are trying to show -- it exists ONLY so the chat
+    assistant can note whether a result confirms or contradicts it when
+    explaining numbers that are already final. It must never be read by
+    anything that decides what to search, drop, or recompute (optimize_unified,
+    optimize_structural_path, rerun_optimization, calc_bootstrapping) --
+    doing so would let "what the user wants" bias which samples get
+    scrutinized, which is the exact p-hacking risk the L1 data-quality gate
+    and the confirmatory/exploratory timestamp above exist to prevent.
     """
     created_at = _now()
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes, expected_outcome) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 user_id, created_at, label,
                 json.dumps(measurement_model, ensure_ascii=False),
                 json.dumps(structural_model, ensure_ascii=False),
-                notes,
+                notes, expected_outcome,
             ),
         )
         decl_id = cur.lastrowid
     return {
         "id": decl_id, "user_id": user_id, "created_at": created_at, "label": label,
         "measurement_model": measurement_model, "structural_model": structural_model, "notes": notes,
+        "expected_outcome": expected_outcome,
     }
 
 
@@ -158,6 +199,7 @@ def get_declaration(declaration_id: int) -> Optional[Dict[str, Any]]:
 
 
 def _declaration_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "user_id": row["user_id"],
@@ -166,6 +208,9 @@ def _declaration_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "measurement_model": json.loads(row["measurement_model"]),
         "structural_model": json.loads(row["structural_model"]),
         "notes": row["notes"],
+        # A row read before init_db()'s ALTER TABLE ran on an old DB
+        # wouldn't have this column -- default to None rather than KeyError.
+        "expected_outcome": row["expected_outcome"] if "expected_outcome" in keys else None,
     }
 
 
@@ -338,3 +383,84 @@ def _optimization_scenario_row(row: sqlite3.Row) -> Dict[str, Any]:
             "created_at": row["created_at"], "label": row["label"],
             "constraints": json.loads(row["constraints"]),
             "result": json.loads(row["result"]) if row["result"] else None, "status": row["status"]}
+
+
+def create_reference_document(
+    user_id: str,
+    declaration_id: Optional[int],
+    filename: Optional[str],
+    extracted_text: str,
+    user_note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Store one uploaded piece of literature (theory/scale source) the
+    researcher designed the questionnaire against. Immutable, append-only --
+    a re-upload of the same or a revised file is a new row, never an update."""
+    file_hash = hashlib.sha256(extracted_text.encode("utf-8")).hexdigest()
+    uploaded_at = _now()
+    with _connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO reference_documents (user_id, declaration_id, uploaded_at, filename, extracted_text, user_note, file_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, declaration_id, uploaded_at, filename, extracted_text, user_note, file_hash),
+        )
+        doc_id = cur.lastrowid
+    return {
+        "id": doc_id, "user_id": user_id, "declaration_id": declaration_id, "uploaded_at": uploaded_at,
+        "filename": filename, "user_note": user_note, "file_hash": file_hash,
+        "text_length": len(extracted_text),
+    }
+
+
+def list_reference_documents(declaration_id: int) -> List[Dict[str, Any]]:
+    """Metadata only (no extracted_text) -- for showing what's on file, not for search."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, user_id, declaration_id, uploaded_at, filename, user_note, file_hash, length(extracted_text) as text_length "
+            "FROM reference_documents WHERE declaration_id = ? ORDER BY id",
+            (declaration_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def search_reference_documents(declaration_id: int, query: str, context_chars: int = 400) -> List[Dict[str, Any]]:
+    """
+    Plain case-insensitive substring search over stored literature text --
+    no embeddings/vector store. A thesis typically cites a handful of scale-
+    source papers, not a corpus, so keyword search is enough; this matches
+    the rest of the codebase's preference for simple heuristics over ML
+    machinery (L1's multi-signal rules, L4's greedy search).
+
+    Returns one entry per match with a text window around the hit so the
+    caller (the LLM) can quote real wording instead of paraphrasing from
+    memory.
+    """
+    if not query or not query.strip():
+        return []
+    needle = query.strip().lower()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, filename, user_note, extracted_text FROM reference_documents WHERE declaration_id = ?",
+            (declaration_id,),
+        ).fetchall()
+
+    matches: List[Dict[str, Any]] = []
+    for row in rows:
+        text = row["extracted_text"] or ""
+        haystack = text.lower()
+        start = 0
+        while True:
+            idx = haystack.find(needle, start)
+            if idx == -1:
+                break
+            window_start = max(0, idx - context_chars // 2)
+            window_end = min(len(text), idx + len(needle) + context_chars // 2)
+            matches.append({
+                "document_id": row["id"],
+                "filename": row["filename"],
+                "user_note": row["user_note"],
+                "excerpt": text[window_start:window_end].strip(),
+            })
+            start = idx + len(needle)
+            if len(matches) >= 10:  # cap so one very repetitive document can't flood the LLM's context
+                return matches
+    return matches

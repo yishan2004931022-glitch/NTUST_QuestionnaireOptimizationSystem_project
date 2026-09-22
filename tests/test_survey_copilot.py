@@ -1576,3 +1576,194 @@ class TestStructuralModelSheet:
         assert body["structural_model"] is None
         assert body["auto_declared"] is False
         assert body["declaration_id"] is None
+
+
+# ─────────────────────────────────────────────
+# Phase: reference documents + expected_outcome
+# ─────────────────────────────────────────────
+
+class TestExpectedOutcome:
+    def test_declare_stores_and_returns_expected_outcome(self, construct_dict, structural_model):
+        client = _make_client()
+        r = client.post("/declare", json={
+            "measurement_model": construct_dict,
+            "structural_model": structural_model,
+            "expected_outcome": "預期 TR 對 PE 有正向顯著影響",
+        })
+        assert r.status_code == 200
+        assert r.json()["expected_outcome"] == "預期 TR 對 PE 有正向顯著影響"
+
+    def test_declare_without_expected_outcome_defaults_to_none(self, construct_dict, structural_model):
+        client = _make_client()
+        r = client.post("/declare", json={
+            "measurement_model": construct_dict,
+            "structural_model": structural_model,
+        })
+        assert r.json()["expected_outcome"] is None
+
+    def test_migration_adds_column_to_a_pre_existing_db_without_it(self, tmp_path, monkeypatch):
+        # Simulates the real data/audit.db, created before expected_outcome
+        # existed: CREATE TABLE IF NOT EXISTS alone would never add the
+        # column to it. init_db()'s ALTER TABLE migration must.
+        import sqlite3
+        db_path = str(tmp_path / "legacy.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE declarations (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, label TEXT, measurement_model TEXT NOT NULL, "
+            "structural_model TEXT NOT NULL, notes TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(audit_db, "DB_PATH", db_path)
+        audit_db.init_db()  # must not raise, and must add the column
+
+        decl = audit_db.create_declaration("u1", {"A": ["A1", "A2"]}, {}, expected_outcome="test")
+        fetched = audit_db.get_declaration(decl["id"])
+        assert fetched["expected_outcome"] == "test"
+
+    def test_set_declaration_chat_tool_stores_expected_outcome(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"expected_outcome": "希望驗證 TR 正向影響 PE"}),
+        ]))
+        r = client.post("/chat", json={"message": "我預期 TR 會正向影響 PE", "provider": "openai", "api_key": "fake"})
+        assert r.status_code == 200
+        assert r.json()["tool_calls"][0]["result"]["expected_outcome"] == "希望驗證 TR 正向影響 PE"
+
+    def test_expected_outcome_resurfaces_in_pipeline_results_not_just_at_declare_time(self, synthetic_df, monkeypatch):
+        # The LLM only sees expected_outcome again if it's re-embedded in
+        # whatever result it's currently looking at -- otherwise it would
+        # only ever be visible on the turn it was first declared.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"expected_outcome": "預期 TR 顯著影響 PE"}),
+        ]))
+        client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("run_full_pipeline", {}),
+        ]))
+        r = client.post("/chat", json={"message": "跑分析", "provider": "openai", "api_key": "fake"})
+        result = r.json()["tool_calls"][0]["result"]
+        assert result.get("expected_outcome") == "預期 TR 顯著影響 PE"
+
+    def test_expected_outcome_is_never_forwarded_to_optimize_unified(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        # The core guardrail: optimize_unified's signature must not even
+        # accept this, so there's no code path that could read it.
+        import inspect
+        params = inspect.signature(optimize_unified).parameters
+        assert "expected_outcome" not in params
+
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"structural_model": structural_model, "expected_outcome": "希望顯著"}),
+            ("rerun_optimization", {}),
+        ]))
+        r = client.post("/chat", json={"message": "重跑優化", "provider": "openai", "api_key": "fake"})
+        opt_result = r.json()["tool_calls"][1]["result"]
+        assert "expected_outcome" not in opt_result
+
+
+class TestReferenceDocuments:
+    def test_upload_requires_prior_declaration(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)  # no declaration_id yet (CSV, no auto-declare)
+        r = client.post("/reference-documents", files={"file": ("lit.txt", b"some literature text", "text/plain")})
+        assert r.status_code == 400
+
+    def test_upload_and_search_plain_text_document(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})
+        _upload_synthetic(client, synthetic_df)
+
+        text = "Trust scale (Mayer et al.): TR1 - I believe this system is trustworthy."
+        r = client.post(
+            "/reference-documents",
+            files={"file": ("trust_scale.txt", text.encode("utf-8"), "text/plain")},
+            data={"user_note": "Trust 量表來源"},
+        )
+        assert r.status_code == 200
+        assert r.json()["text_length"] == len(text)
+
+        docs = client.get("/reference-documents").json()["documents"]
+        assert len(docs) == 1
+        assert docs[0]["filename"] == "trust_scale.txt"
+        assert docs[0]["user_note"] == "Trust 量表來源"
+        assert "extracted_text" not in docs[0], "list endpoint must not leak full text"
+
+    def test_upload_rejects_file_with_no_extractable_text(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})
+        _upload_synthetic(client, synthetic_df)
+        r = client.post("/reference-documents", files={"file": ("empty.txt", b"   \n  ", "text/plain")})
+        assert r.status_code == 400
+
+    def test_search_reference_documents_returns_excerpt_with_citation(self):
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        audit_db.create_reference_document(
+            "u1", decl["id"], "paper.txt",
+            "Section 3: The Trust construct (TRU) is adapted from Mayer, Davis & Schoorman (1995).",
+            user_note="Trust 構面依據",
+        )
+        matches = audit_db.search_reference_documents(decl["id"], "Mayer")
+        assert len(matches) == 1
+        assert matches[0]["filename"] == "paper.txt"
+        assert "Mayer" in matches[0]["excerpt"]
+        assert matches[0]["user_note"] == "Trust 構面依據"
+
+    def test_search_reference_documents_no_match_returns_empty(self):
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        audit_db.create_reference_document("u1", decl["id"], "paper.txt", "irrelevant text here")
+        assert audit_db.search_reference_documents(decl["id"], "nonexistent keyword") == []
+
+    def test_chat_tool_reports_no_documents_when_none_uploaded(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        client = _make_client()
+        r = client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})
+        declaration_id = r.json()["id"]
+        _upload_synthetic(client, synthetic_df)
+        # /upload doesn't overwrite an existing declaration_id in the session
+        assert main_module._inprocess_sessions
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["declaration_id"] = declaration_id
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("search_reference_documents", {"query": "trust"}),
+        ]))
+        r = client.post("/chat", json={"message": "有沒有文獻支持 TR 這個構面？", "provider": "openai", "api_key": "fake"})
+        result = r.json()["tool_calls"][0]["result"]
+        assert result["matches"] == []
+        assert "沒有任何已上傳的文獻" in result["note"]
+
+
+class TestLLMSuggestionsAddItem:
+    def test_validate_accepts_add_item_and_forces_unverified_confidence(self):
+        cleaned = main_module._validate_llm_suggestions({
+            "suggestions": [{
+                "target_item": "NEW_ITEM_1", "current_construct": "TR", "action": "add_item",
+                "reason": "content validity gap", "suggested_rewrite": "I feel the system is reliable.",
+                "source_citation": "Mayer et al. 1995", "confidence": "high", "priority": "P1",
+            }]
+        })
+        assert cleaned[0]["action"] == "add_item"
+        assert cleaned[0]["confidence"] == "unverified", "add_item must never inherit a real-data confidence level"
+        assert cleaned[0]["source_citation"] == "Mayer et al. 1995"
+
+    def test_validate_forces_unverified_confidence_for_rewrite_too(self):
+        cleaned = main_module._validate_llm_suggestions({
+            "suggestions": [{"target_item": "TR1", "action": "rewrite", "confidence": "high"}]
+        })
+        assert cleaned[0]["confidence"] == "unverified"
+
+    def test_guardrail_does_not_overwrite_add_item_suggestions(self):
+        suggestions = [{
+            "target_item": "NEW_ITEM_1", "current_construct": "TR", "action": "add_item",
+            "reason": "fills a content-validity gap", "suggested_rewrite": "New item wording",
+        }]
+        result = main_module._guardrail_suggestions(suggestions, low_loading_map={}, reverse_map={})
+        assert result[0]["action"] == "add_item", "guardrail must not reclassify add_item into keep/delete/etc"
+        assert result[0]["suggested_rewrite"] == "New item wording"
