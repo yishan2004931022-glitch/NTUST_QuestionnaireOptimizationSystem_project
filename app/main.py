@@ -317,6 +317,7 @@ class SeminrInput(BaseModel):
     structural: Optional[Dict[str, List[str]]] = None
     bootstrap: Optional[int] = 200
     mediation: Optional[List[Dict[str, object]]] = None
+    moderation: Optional[List[Dict[str, object]]] = None
     override_l2_gate: Optional[bool] = False
     override_reason: Optional[str] = None
 
@@ -1418,6 +1419,7 @@ async def analyze_seminr(request: Request, body: SeminrInput):
             structural=structural,
             bootstrap=body.bootstrap or 200,
             mediation=body.mediation,
+            moderation=body.moderation,
         )
         response = {"success": True, **result}
         audit_db.log_action(
@@ -1540,7 +1542,12 @@ CHAT_SYSTEM_PROMPT = (
     "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
     "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
     "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
-    "14. 用繁體中文回覆。"
+    "14. 使用者問「Z 會不會影響 X 對 Y 的效果強弱」這類調節（干擾）問題時，呼叫 run_seminr_validation 並帶上 moderation 參數"
+    "（[{\"iv\": X, \"moderator\": Z, \"dv\": Y}]）。moderation 每一筆都要重新估計整個模型，比 mediation 慢很多，"
+    "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
+    "X 對 Y 的影響強弱（顯著為正代表 Z 越高、X 對 Y 的正向效果越強，反之亦然）；不顯著就照實說目前資料看不出調節效果的證據，"
+    "不要因為使用者想要有調節效果就暗示或誇大一個不顯著的結果。\n"
+    "15. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1611,7 +1618,7 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "run_seminr_validation",
-            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數還可以同時算中介（間接）效果——快速版 L2/L3 診斷都不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測；使用者問「A 是不是透過 M 影響 B」這類中介問題時也呼叫這個工具、帶上 mediation 參數。執行較慢（會跑 R 的 bootstrap），不要每次診斷都呼叫，只在真的需要這些指標時才用。",
+            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數可以同時算中介（間接）效果，選填 moderation 參數可以算調節（交互作用）效果——快速版 L2/L3 診斷都不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測；使用者問「A 是不是透過 M 影響 B」這類中介問題時帶上 mediation 參數；問「Z 會不會影響 X 對 Y 的效果強弱」這類調節問題時帶上 moderation 參數。執行較慢（會跑 R 的 bootstrap），moderation 每一筆都要重新估計整個模型、比 mediation 更慢，不要每次診斷都呼叫，只在真的需要這些指標時才用，一次不要請求太多筆。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1627,6 +1634,19 @@ CHAT_TOOLS_OPENAI = [
                                 "to": {"type": "string", "description": "依變數構面名稱"},
                             },
                             "required": ["from", "through", "to"],
+                        },
+                    },
+                    "moderation": {
+                        "type": "array",
+                        "description": "要檢定的調節效果清單，每一筆是一個特定的交互作用假設。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "iv": {"type": "string", "description": "被調節的自變數構面名稱"},
+                                "moderator": {"type": "string", "description": "調節變數構面名稱"},
+                                "dv": {"type": "string", "description": "依變數構面名稱"},
+                            },
+                            "required": ["iv", "moderator", "dv"],
                         },
                     },
                 },
@@ -1710,7 +1730,12 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
     "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
     "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
-    "14. 用繁體中文回覆。"
+    "14. 使用者問「Z 會不會影響 X 對 Y 的效果強弱」這類調節（干擾）問題時，呼叫 run_seminr_validation 並帶上 moderation 參數"
+    "（[{\"iv\": X, \"moderator\": Z, \"dv\": Y}]）。moderation 每一筆都要重新估計整個模型，比 mediation 慢很多，"
+    "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
+    "X 對 Y 的影響強弱（顯著為正代表 Z 越高、X 對 Y 的正向效果越強，反之亦然）；不顯著就照實說目前資料看不出調節效果的證據，"
+    "不要因為使用者想要有調節效果就暗示或誇大一個不顯著的結果。\n"
+    "15. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -2024,10 +2049,11 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
       (_strip_optimize_bulk_fields exists for the same reason).
     - measurement_loadings/paths duplicate what the fast Python path
       (convergent_validity/calc_bootstrapping) already showed this turn.
-    Only validity.htmt, f_squared, predictive (Q2predict), and mediation
-    (specific indirect effects, when requested) are new information seminr
-    uniquely provides, so those are what get kept. mediation is passed
-    through as-is -- it's a handful of named rows at most, not bulk data.
+    Only validity.htmt, f_squared, predictive (Q2predict), mediation
+    (specific indirect effects) and moderation (interaction terms), when
+    requested, are new information seminr uniquely provides, so those are
+    what get kept. mediation/moderation are passed through as-is -- each is
+    a handful of named rows at most, not bulk data.
     """
     htmt = ((result.get("validity") or {}).get("htmt")) or {}
     construct_count = len(htmt)
@@ -2054,6 +2080,8 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
     }
     if result.get("mediation"):
         trimmed["mediation"] = result["mediation"]
+    if result.get("moderation"):
+        trimmed["moderation"] = result["moderation"]
     return trimmed
 
 
@@ -2082,10 +2110,11 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
 
     mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
+    moderation = args.get("moderation")  # optional [{iv, moderator, dv}, ...] -- see interaction_term
     try:
         result = run_seminr(
             df, measurement=latent_constructs, structural=structural_model,
-            bootstrap=int(args.get("bootstrap") or 200), mediation=mediation,
+            bootstrap=int(args.get("bootstrap") or 200), mediation=mediation, moderation=moderation,
         )
     except RBridgeError as e:
         return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
@@ -2098,7 +2127,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     audit_db.log_action(
         _resolve_user_id(request), "chat_run_seminr_validation",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
-        request_params={"measurement": latent_constructs, "structural": structural_model, "mediation": mediation},
+        request_params={"measurement": latent_constructs, "structural": structural_model, "mediation": mediation, "moderation": moderation},
         result_summary=result,
         is_exploratory=False,
     )

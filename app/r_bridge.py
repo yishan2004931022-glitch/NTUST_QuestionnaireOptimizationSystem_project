@@ -101,7 +101,7 @@ def run_parallel_only(df, max_factors: int = 10) -> Dict[str, Any]:
 
 def run_seminr(
     df, measurement: Dict[str, list], structural: Dict[str, list], bootstrap: int = 200,
-    mediation: Optional[list] = None,
+    mediation: Optional[list] = None, moderation: Optional[list] = None,
 ) -> Dict[str, Any]:
     """
     Run full PLS-SEM via R seminr:
@@ -112,6 +112,11 @@ def run_seminr(
     - mediation: optional list of {"from": str, "through": [str, ...], "to": str}
       specific-indirect-effect requests, computed on the same bootstrapped
       model (no extra bootstrap run) via seminr's specific_effect_significance().
+    - moderation: optional list of {"iv": str, "moderator": str, "dv": str}
+      interaction requests, via seminr's interaction_term(). Unlike mediation,
+      each one re-estimates and re-bootstraps its own augmented model (the
+      interaction term must exist at estimation time), so this is the most
+      expensive of the seminr-backed features -- avoid requesting many at once.
     """
     if not os.path.exists(R_SEMINR_WRAPPER):
         raise RBridgeError(f"seminr wrapper not found at {R_SEMINR_WRAPPER}")
@@ -128,6 +133,7 @@ def run_seminr(
             cmd = [
                 _find_rscript(), R_SEMINR_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name, str(int(bootstrap)),
                 json.dumps(mediation or [], ensure_ascii=False),
+                json.dumps(moderation or [], ensure_ascii=False),
             ]
             proc = _run_r_command(cmd)
             payload_path = tmp_out.name

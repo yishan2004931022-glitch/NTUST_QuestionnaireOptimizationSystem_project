@@ -393,6 +393,94 @@ class TestMediationAnalysis:
         assert "mediation" not in result
 
 
+class TestModerationAnalysis:
+    """
+    Phase 5 of the roadmap. interaction_term() is seminr's own built-in
+    moderation mechanism (product-indicator method). Manually verified once
+    against R directly (see the plan) with a synthetic X, Z, Y where the
+    data-generating process has a known interaction coefficient (0.4): the
+    recovered interaction path was significant (p<0.001), same sign, and
+    comparable magnitude (0.464). These tests encode that same DGP as an
+    automated case.
+    """
+
+    @pytest.fixture()
+    def moderation_df(self):
+        np.random.seed(7)
+        n = 400
+        FX = np.random.normal(0, 1, n)
+        FZ = np.random.normal(0, 1, n)
+        FY = 0.3 * FX + 0.2 * FZ + 0.4 * (FX * FZ) + np.random.normal(0, 0.7, n)
+        return pd.DataFrame({
+            "X1": FX + np.random.normal(0, 0.3, n), "X2": FX + np.random.normal(0, 0.3, n), "X3": FX + np.random.normal(0, 0.3, n),
+            "Z1": FZ + np.random.normal(0, 0.3, n), "Z2": FZ + np.random.normal(0, 0.3, n), "Z3": FZ + np.random.normal(0, 0.3, n),
+            "Y1": FY + np.random.normal(0, 0.3, n), "Y2": FY + np.random.normal(0, 0.3, n), "Y3": FY + np.random.normal(0, 0.3, n),
+        })
+
+    @pytest.fixture()
+    def moderation_construct_dict(self):
+        return {"X": ["X1", "X2", "X3"], "Z": ["Z1", "Z2", "Z3"], "Y": ["Y1", "Y2", "Y3"]}
+
+    @pytest.fixture()
+    def moderation_structural_model(self):
+        return {"Y": ["X", "Z"]}
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_recovers_known_interaction_effect(self, moderation_df, moderation_construct_dict, moderation_structural_model):
+        _inject_session(moderation_df, moderation_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": moderation_construct_dict,
+            "structural": moderation_structural_model,
+            "bootstrap": 200,
+            "moderation": [{"iv": "X", "moderator": "Z", "dv": "Y"}],
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+
+        mod = data["moderation"]["X*Z->Y"]
+        assert not mod.get("error")
+        assert mod["beta"] > 0  # true interaction coefficient (0.4) is positive
+        assert mod["significant"] is True
+        assert mod["p_value"] < 0.05
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_bad_construct_name_reports_error_without_failing_whole_request(self, moderation_df, moderation_construct_dict, moderation_structural_model):
+        _inject_session(moderation_df, moderation_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": moderation_construct_dict,
+            "structural": moderation_structural_model,
+            "bootstrap": 100,
+            "moderation": [{"iv": "DOES_NOT_EXIST", "moderator": "Z", "dv": "Y"}],
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+        mod = data["moderation"]["DOES_NOT_EXIST*Z->Y"]
+        assert mod.get("error")
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_via_chat_tool_with_moderation_param(self, moderation_df, moderation_construct_dict, moderation_structural_model):
+        _inject_session(moderation_df, moderation_construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = moderation_structural_model
+        result = main_module._tool_exec_run_seminr_validation(
+            session, _FakeRequest(), {"bootstrap": 100, "moderation": [{"iv": "X", "moderator": "Z", "dv": "Y"}]},
+        )
+        assert "error" not in result
+        assert "X*Z->Y" in result["moderation"]
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_no_moderation_param_omits_key_backward_compatibly(self, synthetic_df, construct_dict, structural_model):
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {"bootstrap": 100})
+        assert "moderation" not in result
+
+
 class TestPlsCompositeScoreEndpoint:
     @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
     def test_pls_composite_is_audited(self, synthetic_df, construct_dict, structural_model):
