@@ -300,6 +300,99 @@ class TestRunSeminrValidationChatTool:
         assert "R" in result["error"]
 
 
+class TestMediationAnalysis:
+    """
+    Phase 4 of the roadmap. specific_effect_significance() is seminr's own
+    built-in mediation test (Zhao, Lynch & Chen 2010), not a new formula --
+    manually verified once against R directly (see the plan) that its point
+    estimate for a specific indirect effect equals the product of the two
+    direct path betas within rounding. These tests encode that same check
+    as an automated case, using a synthetic A->M->B chain with known
+    (if noisy) generating coefficients.
+    """
+
+    @pytest.fixture()
+    def mediation_df(self):
+        np.random.seed(42)
+        n = 300
+        FA = np.random.normal(0, 1, n)
+        FM = 0.6 * FA + np.random.normal(0, 0.8, n)
+        FB = 0.5 * FM + np.random.normal(0, 0.8, n)
+        return pd.DataFrame({
+            "A1": FA + np.random.normal(0, 0.3, n), "A2": FA + np.random.normal(0, 0.3, n), "A3": FA + np.random.normal(0, 0.3, n),
+            "M1": FM + np.random.normal(0, 0.3, n), "M2": FM + np.random.normal(0, 0.3, n), "M3": FM + np.random.normal(0, 0.3, n),
+            "B1": FB + np.random.normal(0, 0.3, n), "B2": FB + np.random.normal(0, 0.3, n), "B3": FB + np.random.normal(0, 0.3, n),
+        })
+
+    @pytest.fixture()
+    def mediation_construct_dict(self):
+        return {"A": ["A1", "A2", "A3"], "M": ["M1", "M2", "M3"], "B": ["B1", "B2", "B3"]}
+
+    @pytest.fixture()
+    def mediation_structural_model(self):
+        return {"M": ["A"], "B": ["A", "M"]}
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_indirect_effect_matches_product_of_direct_betas(self, mediation_df, mediation_construct_dict, mediation_structural_model):
+        _inject_session(mediation_df, mediation_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": mediation_construct_dict,
+            "structural": mediation_structural_model,
+            "bootstrap": 200,
+            "mediation": [{"from": "A", "through": ["M"], "to": "B"}],
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+
+        direct_am = data["paths"]["A  ->  M"]["beta"]
+        direct_mb = data["paths"]["M  ->  B"]["beta"]
+        indirect = data["mediation"]["A->M->B"]
+        assert not indirect.get("error")
+        assert indirect["beta"] == pytest.approx(direct_am * direct_mb, abs=0.02)
+        assert indirect["significant"] is True  # generating coefficients (0.6, 0.5) are both far from zero
+        assert indirect["p_value"] < 0.05
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_bad_construct_name_reports_error_without_failing_whole_request(self, mediation_df, mediation_construct_dict, mediation_structural_model):
+        _inject_session(mediation_df, mediation_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": mediation_construct_dict,
+            "structural": mediation_structural_model,
+            "bootstrap": 100,
+            "mediation": [{"from": "DOES_NOT_EXIST", "through": ["M"], "to": "B"}],
+        })
+        assert r.status_code == 200  # the request itself must still succeed
+        data = r.json()
+        assert not data.get("error")  # the overall seminr run isn't affected by one bad mediation request
+        med = data["mediation"]["DOES_NOT_EXIST->M->B"]
+        assert med.get("error")
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_via_chat_tool_with_mediation_param(self, mediation_df, mediation_construct_dict, mediation_structural_model):
+        _inject_session(mediation_df, mediation_construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = mediation_structural_model
+        result = main_module._tool_exec_run_seminr_validation(
+            session, _FakeRequest(), {"bootstrap": 100, "mediation": [{"from": "A", "through": ["M"], "to": "B"}]},
+        )
+        assert "error" not in result
+        assert "A->M->B" in result["mediation"]
+        assert result["mediation"]["A->M->B"]["beta"] > 0
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_no_mediation_param_omits_key_backward_compatibly(self, synthetic_df, construct_dict, structural_model):
+        # Every pre-existing caller of run_seminr()/_tool_exec_run_seminr_validation
+        # (Phase 2) never passes mediation -- confirm nothing changed for them.
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {"bootstrap": 100})
+        assert "mediation" not in result
+
+
 class TestPlsCompositeScoreEndpoint:
     @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
     def test_pls_composite_is_audited(self, synthetic_df, construct_dict, structural_model):

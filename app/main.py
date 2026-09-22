@@ -316,6 +316,7 @@ class SeminrInput(BaseModel):
     measurement: Optional[Dict[str, List[str]]] = None
     structural: Optional[Dict[str, List[str]]] = None
     bootstrap: Optional[int] = 200
+    mediation: Optional[List[Dict[str, object]]] = None
     override_l2_gate: Optional[bool] = False
     override_reason: Optional[str] = None
 
@@ -1416,6 +1417,7 @@ async def analyze_seminr(request: Request, body: SeminrInput):
             measurement=measurement,
             structural=structural,
             bootstrap=body.bootstrap or 200,
+            mediation=body.mediation,
         )
         response = {"success": True, **result}
         audit_db.log_action(
@@ -1533,7 +1535,12 @@ CHAT_SYSTEM_PROMPT = (
     "重要性高但表現也高、或重要性低不管表現如何，都不是優先目標；重要性是總效果（直接+透過中介路徑的間接效果加總），"
     "不是統計顯著性。performance 的 0-100 是用這份資料裡實際觀察到的題項最大最小值換算，不是量表的理論範圍"
     "（工具結果裡的 observed_min/observed_max 就是換算基準），要跟使用者講清楚這個換算基礎，不要講得像絕對客觀的量表分數。\n"
-    "13. 用繁體中文回覆。"
+    "13. 使用者問「A 是不是透過 M 影響 B」這類中介問題時，呼叫 run_seminr_validation 並帶上 mediation 參數"
+    "（[{\"from\": A, \"through\": [M], \"to\": B}]）。解釋時要同時報告直接效果（A→B，來自 paths/bootstrapping）"
+    "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
+    "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
+    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
+    "14. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1604,11 +1611,24 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "run_seminr_validation",
-            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力——快速版 L2/L3 診斷不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測。執行較慢（會跑 R 的 bootstrap），不要每次診斷都呼叫，只在真的要判斷區辨效度時才用。",
+            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數還可以同時算中介（間接）效果——快速版 L2/L3 診斷都不會算這些。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字，不能只憑交叉負荷量目測；使用者問「A 是不是透過 M 影響 B」這類中介問題時也呼叫這個工具、帶上 mediation 參數。執行較慢（會跑 R 的 bootstrap），不要每次診斷都呼叫，只在真的需要這些指標時才用。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "bootstrap": {"type": "integer", "description": "bootstrap 迭代次數，預設 200"},
+                    "mediation": {
+                        "type": "array",
+                        "description": "要檢定的中介路徑清單，每一筆是一個特定的間接效果假設。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from": {"type": "string", "description": "自變數構面名稱"},
+                                "through": {"type": "array", "items": {"type": "string"}, "description": "中介構面名稱（依序），通常只有一個"},
+                                "to": {"type": "string", "description": "依變數構面名稱"},
+                            },
+                            "required": ["from", "through", "to"],
+                        },
+                    },
                 },
             },
         },
@@ -1685,7 +1705,12 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "重要性高但表現也高、或重要性低不管表現如何，都不是優先目標；重要性是總效果（直接+透過中介路徑的間接效果加總），"
     "不是統計顯著性。performance 的 0-100 是用這份資料裡實際觀察到的題項最大最小值換算，不是量表的理論範圍"
     "（工具結果裡的 observed_min/observed_max 就是換算基準），要跟使用者講清楚這個換算基礎，不要講得像絕對客觀的量表分數。\n"
-    "13. 用繁體中文回覆。"
+    "13. 使用者問「A 是不是透過 M 影響 B」這類中介問題時，呼叫 run_seminr_validation 並帶上 mediation 參數"
+    "（[{\"from\": A, \"through\": [M], \"to\": B}]）。解釋時要同時報告直接效果（A→B，來自 paths/bootstrapping）"
+    "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
+    "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
+    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
+    "14. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1999,8 +2024,10 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
       (_strip_optimize_bulk_fields exists for the same reason).
     - measurement_loadings/paths duplicate what the fast Python path
       (convergent_validity/calc_bootstrapping) already showed this turn.
-    Only validity.htmt, f_squared, and predictive (Q2predict) are new
-    information seminr uniquely provides, so those are what get kept.
+    Only validity.htmt, f_squared, predictive (Q2predict), and mediation
+    (specific indirect effects, when requested) are new information seminr
+    uniquely provides, so those are what get kept. mediation is passed
+    through as-is -- it's a handful of named rows at most, not bulk data.
     """
     htmt = ((result.get("validity") or {}).get("htmt")) or {}
     construct_count = len(htmt)
@@ -2020,11 +2047,14 @@ def _trim_seminr_result_for_llm(result: dict) -> dict:
                 "完整矩陣可透過 /analyze/seminr 查詢。"
             ),
         }
-    return {
+    trimmed = {
         **htmt_out,
         "f_squared": result.get("f_squared"),
         "predictive": result.get("predictive"),
     }
+    if result.get("mediation"):
+        trimmed["mediation"] = result["mediation"]
+    return trimmed
 
 
 def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict) -> dict:
@@ -2051,8 +2081,12 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     if not l2_passed:
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
 
+    mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
     try:
-        result = run_seminr(df, measurement=latent_constructs, structural=structural_model, bootstrap=int(args.get("bootstrap") or 200))
+        result = run_seminr(
+            df, measurement=latent_constructs, structural=structural_model,
+            bootstrap=int(args.get("bootstrap") or 200), mediation=mediation,
+        )
     except RBridgeError as e:
         return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
     except Exception as e:
@@ -2064,7 +2098,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     audit_db.log_action(
         _resolve_user_id(request), "chat_run_seminr_validation",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
-        request_params={"measurement": latent_constructs, "structural": structural_model},
+        request_params={"measurement": latent_constructs, "structural": structural_model, "mediation": mediation},
         result_summary=result,
         is_exploratory=False,
     )

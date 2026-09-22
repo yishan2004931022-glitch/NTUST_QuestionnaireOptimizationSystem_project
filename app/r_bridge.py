@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -99,13 +99,19 @@ def run_parallel_only(df, max_factors: int = 10) -> Dict[str, Any]:
     return run_efa(df, max_factors=max_factors)
 
 
-def run_seminr(df, measurement: Dict[str, list], structural: Dict[str, list], bootstrap: int = 200) -> Dict[str, Any]:
+def run_seminr(
+    df, measurement: Dict[str, list], structural: Dict[str, list], bootstrap: int = 200,
+    mediation: Optional[list] = None,
+) -> Dict[str, Any]:
     """
     Run full PLS-SEM via R seminr:
     - measurement loadings
     - reliability (alpha, rhoA, CR, AVE)
     - path coefficients + significance
     - R^2 / VIF
+    - mediation: optional list of {"from": str, "through": [str, ...], "to": str}
+      specific-indirect-effect requests, computed on the same bootstrapped
+      model (no extra bootstrap run) via seminr's specific_effect_significance().
     """
     if not os.path.exists(R_SEMINR_WRAPPER):
         raise RBridgeError(f"seminr wrapper not found at {R_SEMINR_WRAPPER}")
@@ -119,7 +125,10 @@ def run_seminr(df, measurement: Dict[str, list], structural: Dict[str, list], bo
             df.to_csv(tmp_csv.name, index=False)
             with open(tmp_spec.name, "w", encoding="utf-8") as f:
                 json.dump(spec, f, ensure_ascii=False)
-            cmd = [_find_rscript(), R_SEMINR_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name, str(int(bootstrap))]
+            cmd = [
+                _find_rscript(), R_SEMINR_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name, str(int(bootstrap)),
+                json.dumps(mediation or [], ensure_ascii=False),
+            ]
             proc = _run_r_command(cmd)
             payload_path = tmp_out.name
         finally:

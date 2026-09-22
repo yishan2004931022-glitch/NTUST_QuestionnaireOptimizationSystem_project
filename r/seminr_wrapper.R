@@ -1,7 +1,9 @@
 #!/usr/bin/env Rscript
 # seminr_wrapper.R
-# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations>
+# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations> [mediation_spec_json]
 # model_spec_json: { measurement: { ConstructName: [items...], ... }, structural: { Dep: [Indep...], ... } }
+# mediation_spec_json (optional, default "[]"): [ { from: "X", through: ["M"], to: "Y" }, ... ] --
+# one specific-indirect-effect test per entry, via seminr's own specific_effect_significance().
 #
 # NOTE on API: this targets seminr >= 2.5.0. estimate_pls()/bootstrap_model() replaced the
 # older pls()/pls_model()/boot() names, composite() takes a plain item vector (no items()
@@ -24,6 +26,10 @@ csv_path <- args[1]
 json_path <- args[2]
 model_spec_json <- args[3]
 boot_iterations <- if (length(args) >= 4) as.integer(args[4]) else 200L
+# Optional 5th arg: JSON list of mediation requests, e.g.
+# '[{"from":"TE","through":["ATT"],"to":"BI"}]'. Default "[]" keeps every
+# pre-existing 4-arg caller working unchanged.
+mediation_spec_json <- if (length(args) >= 5) args[5] else "[]"
 
 suppressPackageStartupMessages({
   if (!requireNamespace("seminr", quietly = TRUE)) install.packages("seminr", repos = "https://cloud.r-project.org")
@@ -60,6 +66,7 @@ out <- list(
   vif = list(),
   predictive = list(),
   composite_scores = list(),
+  mediation = list(),
   error = NULL
 )
 
@@ -166,6 +173,40 @@ tryCatch({
       out$vif[[dep]] <- as.list(round(as.numeric(vif_vec), 4))
       names(out$vif[[dep]]) <- names(vif_vec)
     }
+  }
+
+  # Mediation: specific_effect_significance() operates on the already-
+  # bootstrapped model (no re-estimation), so this piggybacks on the same
+  # boot_results computed above rather than needing its own subprocess call.
+  # Each request is independently tryCatch'd -- a typo'd construct name in
+  # one mediation request must not blow up every other result in this
+  # response.
+  mediation_requests <- fromJSON(mediation_spec_json, simplifyVector = FALSE)
+  for (req in mediation_requests) {
+    from_construct <- req$from
+    through_constructs <- unlist(req$through)
+    to_construct <- req$to
+    path_key <- paste(c(from_construct, through_constructs, to_construct), collapse = "->")
+    med_result <- tryCatch({
+      eff <- specific_effect_significance(boot_results, from = from_construct, through = through_constructs, to = to_construct, alpha = 0.05)
+      row <- eff[1, ]
+      beta <- as.numeric(row["Original Est."])
+      p_value <- as.numeric(row["Bootstrap P Val"])
+      list(
+        beta = round(beta, 4),
+        boot_mean = round(as.numeric(row["Bootstrap Mean"]), 4),
+        std_err = round(as.numeric(row["Bootstrap SD"]), 4),
+        t_stat = round(as.numeric(row["T Stat."]), 4),
+        ci_2_5 = round(as.numeric(row["2.5% CI"]), 4),
+        ci_97_5 = round(as.numeric(row["97.5% CI"]), 4),
+        p_value = round(p_value, 6),
+        significant = !is.na(p_value) && p_value < 0.05,
+        error = NULL
+      )
+    }, error = function(e) {
+      list(error = paste("mediation path", path_key, "failed:", e$message))
+    })
+    out$mediation[[path_key]] <- med_result
   }
 
   # Q2predict / PLSpredict (Shmueli et al. 2019 out-of-sample procedure).
