@@ -319,6 +319,7 @@ class SeminrInput(BaseModel):
     mediation: Optional[List[Dict[str, object]]] = None
     moderation: Optional[List[Dict[str, object]]] = None
     formative_constructs: Optional[List[str]] = None
+    higher_order: Optional[Dict[str, Dict[str, object]]] = None
     override_l2_gate: Optional[bool] = False
     override_reason: Optional[str] = None
 
@@ -342,6 +343,7 @@ class DeclarationInput(BaseModel):
     notes: Optional[str] = None
     expected_outcome: Optional[str] = None
     formative_constructs: Optional[List[str]] = None
+    higher_order_constructs: Optional[Dict[str, Dict[str, object]]] = None
 
 
 class TokenIssueInput(BaseModel):
@@ -994,6 +996,27 @@ def _check_l2_gate(df, construct_dict: Dict[str, List[str]], formative_construct
     return len(blocked) == 0, blocked
 
 
+def _validate_higher_order_spec(higher_order: Dict[str, dict], known_constructs: set) -> str:
+    """
+    Checks a higher_order spec ({name: {"dimensions": [...], "formative": bool}})
+    references real, already-declared first-order constructs before it ever
+    reaches R -- seminr's own error for an unknown dimension name is a bare
+    "subscript out of bounds" with no construct name in it, unhelpful for a
+    user (or an LLM) to act on. Returns an empty string if valid, otherwise
+    a human-readable description of the problem.
+    """
+    for name, entry in higher_order.items():
+        dims = list(entry.get("dimensions") or [])
+        if len(dims) < 2:
+            return f"{name} 至少需要 2 個一階構面才能組成二階構面"
+        missing = [d for d in dims if d not in known_constructs]
+        if missing:
+            return f"{name} 引用了不存在的一階構面：{missing}"
+        if name in dims:
+            return f"{name} 不能把自己列為自己的一階構面"
+    return ""
+
+
 def _enforce_l2_gate(
     df, construct_dict: Dict[str, List[str]],
     override: bool, override_reason: Optional[str],
@@ -1416,6 +1439,11 @@ async def analyze_seminr(request: Request, body: SeminrInput):
     if missing:
         raise HTTPException(status_code=400, detail=f"資料檔找不到題項：{missing}")
 
+    if body.higher_order:
+        bad_dims = _validate_higher_order_spec(body.higher_order, set(measurement.keys()))
+        if bad_dims:
+            raise HTTPException(status_code=400, detail=f"高階構面設定有問題：{bad_dims}")
+
     _enforce_l2_gate(
         df, measurement, body.override_l2_gate, body.override_reason, request, session, "analyze_seminr",
         formative_constructs=body.formative_constructs,
@@ -1430,6 +1458,7 @@ async def analyze_seminr(request: Request, body: SeminrInput):
             mediation=body.mediation,
             moderation=body.moderation,
             formative_constructs=body.formative_constructs,
+            higher_order=body.higher_order,
         )
         response = {"success": True, **result}
         audit_db.log_action(
@@ -1565,7 +1594,15 @@ CHAT_SYSTEM_PROMPT = (
     "這是方法論錯誤，不是判準比較嚴格而已。如果工具結果裡有 formative_constructs_note，"
     "代表這是快速診斷（run_full_pipeline）算出來的 AVE/α 結果，對其中列出的形成性構面完全不適用，"
     "要照 note 裡的說明主動提醒使用者這是判準用錯、不是構面真的有問題，並建議改呼叫 run_seminr_validation 取得正確報告。\n"
-    "16. 用繁體中文回覆。"
+    "16. 使用者描述的一個構面其實是由幾個子面向組成的更抽象概念（例如「服務品質」由「可靠性」「回應性」「保證性」等"
+    "幾個子構面共同組成），這是二階/高階構面，呼叫 set_declaration 把它加進 higher_order_constructs"
+    "（{構面名稱: {dimensions: [一階構面名稱...], formative: true/false}}），並呼叫 run_seminr_validation 帶上同一份設定。"
+    "dimensions 裡放的必須是已經宣告好的一階構面名稱，不是題項欄位名稱；formative 決定一階構面之間是形成性（各自獨立的子面向"
+    "共同組成一個綜合指標，用 true）還是反映性（互相高度相關、共同反映一個更抽象的一般因子，預設 false）關係，"
+    "不確定就照使用者的理論描述判斷，不確定就直接問。工具結果裡的 higher_order_constructs 說明哪些構面是二階的："
+    "解釋這種構面的信度/權重時，要講清楚這是「一階構面之間」的關係，不是題項層級的關係；"
+    "這種構面沒有 Q2predict 數字是正常的（seminr 沒有二階模型的樣本外預測方法，不是計算失敗），不要當成錯誤或缺陷提出來。\n"
+    "17. 用繁體中文回覆。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1595,6 +1632,20 @@ CHAT_TOOLS_OPENAI = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "宣告成形成性測量的構面名稱清單（題項是構面的成因而非效果，題項之間本來就不需要高度相關）。會合併進既有宣告，之後快速診斷仍會用 AVE/α 判準（已知限制），要驗證形成性構面請呼叫 run_seminr_validation 並帶上這份清單。",
+                    },
+                    "higher_order_constructs": {
+                        "type": "object",
+                        "description": "宣告二階/高階構面：{ 二階構面名稱: { dimensions: [一階構面名稱...], formative: true|false } }。"
+                                       "dimensions 裡的每個名稱都必須是 construct_dict 裡已經存在的一階構面（不是題項欄位名稱）。"
+                                       "formative 預設 false（反映性二階，例如多個高度相關子構面共同反映一個更抽象的一般因子）；"
+                                       "true 為形成性二階（例如由幾個獨立不同的子面向共同組成一個綜合指標）。會合併進既有宣告。",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "dimensions": {"type": "array", "items": {"type": "string"}},
+                                "formative": {"type": "boolean"},
+                            },
+                        },
                     },
                 },
             },
@@ -1641,7 +1692,7 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "run_seminr_validation",
-            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數可以同時算中介（間接）效果，選填 moderation 參數可以算調節（交互作用）效果，選填 formative_constructs 參數可以把指定構面用形成性（構面由題項決定，而非題項反映構面）判準估計，改回傳外部權重顯著性與題項 VIF——快速版 L2/L3 診斷都不會算這些，而且快速版對形成性構面會誤用 AVE/α 判準。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字；使用者說某個構面是形成性的、或討論的題項理論上不需要互相相關時，帶上 formative_constructs；問「A 是不是透過 M 影響 B」時帶上 mediation；問「Z 會不會影響 X 對 Y 的效果強弱」時帶上 moderation。執行較慢（會跑 R 的 bootstrap），moderation 每一筆都要重新估計整個模型、比其他參數更慢，不要每次診斷都呼叫，只在真的需要這些指標時才用，一次不要請求太多筆。",
+            "description": "執行完整 R/seminr 引擎，取得 HTMT 區辨效度、f-squared 效果量、Q2predict 樣本外預測力，選填 mediation 參數可以同時算中介（間接）效果，選填 moderation 參數可以算調節（交互作用）效果，選填 formative_constructs 參數可以把指定構面用形成性（構面由題項決定，而非題項反映構面）判準估計，改回傳外部權重顯著性與題項 VIF，選填 higher_order 參數可以把幾個一階構面組成一個二階/高階構面——快速版 L2/L3 診斷都不會算這些，而且快速版對形成性構面會誤用 AVE/α 判準、完全不認得二階構面。建議合併/拆分構面之前一定要先呼叫這個工具取得真實 HTMT 數字；使用者說某個構面是形成性的、或討論的題項理論上不需要互相相關時，帶上 formative_constructs；使用者描述的構面其實是由幾個子面向/子構面組成的更抽象概念時，帶上 higher_order；問「A 是不是透過 M 影響 B」時帶上 mediation；問「Z 會不會影響 X 對 Y 的效果強弱」時帶上 moderation。執行較慢（會跑 R 的 bootstrap），moderation 每一筆都要重新估計整個模型、比其他參數更慢，不要每次診斷都呼叫，只在真的需要這些指標時才用，一次不要請求太多筆。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1676,6 +1727,19 @@ CHAT_TOOLS_OPENAI = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "宣告成形成性測量的構面名稱清單，這些構面會用迴歸權重（mode_B）估計，回傳外部權重顯著性 + 題項 VIF，不是 AVE/信度。",
+                    },
+                    "higher_order": {
+                        "type": "object",
+                        "description": "{ 二階構面名稱: { dimensions: [一階構面名稱...], formative: true|false } }。"
+                                       "dimensions 裡的名稱必須是已宣告的一階構面名稱，不是題項欄位名稱。"
+                                       "二階構面本身也可以出現在 structural_model 的路徑裡（取代原本個別一階構面的位置）。",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "dimensions": {"type": "array", "items": {"type": "string"}},
+                                "formative": {"type": "boolean"},
+                            },
+                        },
                     },
                 },
             },
@@ -1771,7 +1835,15 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "這是方法論錯誤，不是判準比較嚴格而已。如果工具結果裡有 formative_constructs_note，"
     "代表這是快速診斷（run_full_pipeline）算出來的 AVE/α 結果，對其中列出的形成性構面完全不適用，"
     "要照 note 裡的說明主動提醒使用者這是判準用錯、不是構面真的有問題，並建議改呼叫 run_seminr_validation 取得正確報告。\n"
-    "16. 用繁體中文回覆。"
+    "16. 使用者描述的一個構面其實是由幾個子面向組成的更抽象概念（例如「服務品質」由「可靠性」「回應性」「保證性」等"
+    "幾個子構面共同組成），這是二階/高階構面，呼叫 set_declaration 把它加進 higher_order_constructs"
+    "（{構面名稱: {dimensions: [一階構面名稱...], formative: true/false}}），並呼叫 run_seminr_validation 帶上同一份設定。"
+    "dimensions 裡放的必須是已經宣告好的一階構面名稱，不是題項欄位名稱；formative 決定一階構面之間是形成性（各自獨立的子面向"
+    "共同組成一個綜合指標，用 true）還是反映性（互相高度相關、共同反映一個更抽象的一般因子，預設 false）關係，"
+    "不確定就照使用者的理論描述判斷，不確定就直接問。工具結果裡的 higher_order_constructs 說明哪些構面是二階的："
+    "解釋這種構面的信度/權重時，要講清楚這是「一階構面之間」的關係，不是題項層級的關係；"
+    "這種構面沒有 Q2predict 數字是正常的（seminr 沒有二階模型的樣本外預測方法，不是計算失敗），不要當成錯誤或缺陷提出來。\n"
+    "17. 用繁體中文回覆。"
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
@@ -1851,6 +1923,7 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
 
     new_expected = args.get("expected_outcome")
     new_formative = args.get("formative_constructs")
+    new_higher_order = args.get("higher_order_constructs")
 
     updated = {}
     if new_cd:
@@ -1868,9 +1941,18 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         merged_formative = sorted(set(session.get("formative_constructs") or []) | {str(c) for c in new_formative})
         session["formative_constructs"] = merged_formative
         updated["formative_constructs"] = merged_formative
+    if new_higher_order and isinstance(new_higher_order, dict):
+        known_constructs = set(session.get("construct_dict", {}).keys()) | set(new_cd.keys())
+        bad = _validate_higher_order_spec(new_higher_order, known_constructs)
+        if bad:
+            return {"error": f"高階構面設定有問題，沒有套用這次宣告：{bad}"}
+        merged_higher_order = dict(session.get("higher_order_constructs") or {})
+        merged_higher_order.update(new_higher_order)
+        session["higher_order_constructs"] = merged_higher_order
+        updated["higher_order_constructs"] = merged_higher_order
 
     if not updated:
-        return {"error": "沒有帶 construct_dict、structural_model、expected_outcome 或 formative_constructs，沒有東西可以更新"}
+        return {"error": "沒有帶 construct_dict、structural_model、expected_outcome、formative_constructs 或 higher_order_constructs，沒有東西可以更新"}
     return {"success": True, **updated}
 
 
@@ -2157,6 +2239,13 @@ def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set
         }
         if formative_weights:
             trimmed["weights"] = formative_weights
+    if result.get("higher_order_constructs"):
+        # Tells the LLM which constructs are second-order and what their
+        # dimensions are, so it reads that construct's reliability/weights as
+        # describing the relationship BETWEEN DIMENSIONS, not raw survey
+        # items -- and knows why Q2predict has no entry for it (seminr has no
+        # published out-of-sample procedure for higher-order models).
+        trimmed["higher_order_constructs"] = result["higher_order_constructs"]
     return trimmed
 
 
@@ -2185,6 +2274,18 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     # in the R call below instead of the reflective default.
     formative_constructs = set(args.get("formative_constructs") or session.get("formative_constructs") or [])
     latent_constructs = {c: items for c, items in construct_dict.items() if len(items) >= 2}
+
+    # A higher-order construct (session["higher_order_constructs"] or this
+    # call's own args) has no items of its own -- it's built entirely from
+    # other constructs' dimensions -- so it must never be passed to the L2
+    # gate (which would treat it as a construct with 0 items and error) or
+    # judged for AVE; only its first-order dimensions go through that gate.
+    higher_order = args.get("higher_order") or session.get("higher_order_constructs") or None
+    if higher_order:
+        bad = _validate_higher_order_spec(higher_order, set(latent_constructs.keys()))
+        if bad:
+            return {"error": f"高階構面設定有問題：{bad}"}
+
     l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs, formative_constructs)
     if not l2_passed:
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
@@ -2196,6 +2297,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
             df, measurement=latent_constructs, structural=structural_model,
             bootstrap=int(args.get("bootstrap") or 200), mediation=mediation, moderation=moderation,
             formative_constructs=sorted(formative_constructs) or None,
+            higher_order=higher_order,
         )
     except RBridgeError as e:
         return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
@@ -2212,6 +2314,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
             "measurement": latent_constructs, "structural": structural_model,
             "mediation": mediation, "moderation": moderation,
             "formative_constructs": sorted(formative_constructs) if formative_constructs else None,
+            "higher_order": higher_order,
         },
         result_summary=result,
         is_exploratory=False,
@@ -2870,10 +2973,15 @@ async def declare(request: Request, body: DeclarationInput):
     it will be linked on the next /upload.
     """
     user_id = _resolve_user_id(request)
+    if body.higher_order_constructs:
+        bad = _validate_higher_order_spec(body.higher_order_constructs, set(body.measurement_model.keys()))
+        if bad:
+            raise HTTPException(status_code=400, detail=f"高階構面設定有問題：{bad}")
     declaration = audit_db.create_declaration(
         user_id, body.measurement_model, body.structural_model,
         label=body.label, notes=body.notes, expected_outcome=body.expected_outcome,
         formative_constructs=body.formative_constructs,
+        higher_order_constructs=body.higher_order_constructs,
     )
     session = _get_user_session(request)
     session["declaration_id"] = declaration["id"]
@@ -2881,6 +2989,8 @@ async def declare(request: Request, body: DeclarationInput):
         session["expected_outcome"] = body.expected_outcome
     if body.formative_constructs:
         session["formative_constructs"] = body.formative_constructs
+    if body.higher_order_constructs:
+        session["higher_order_constructs"] = body.higher_order_constructs
     return {"success": True, **declaration}
 
 

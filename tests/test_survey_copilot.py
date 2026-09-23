@@ -1761,6 +1761,108 @@ class TestFormativeConstructs:
         assert result["formative_constructs_note"]["constructs"] == ["EE"]
 
 
+class TestHigherOrderConstructs:
+    def test_validate_spec_accepts_valid_declaration(self):
+        assert main_module._validate_higher_order_spec(
+            {"Q": {"dimensions": ["D1", "D2"], "formative": False}}, {"D1", "D2", "Y"},
+        ) == ""
+
+    def test_validate_spec_rejects_single_dimension(self):
+        err = main_module._validate_higher_order_spec({"Q": {"dimensions": ["D1"]}}, {"D1", "D2"})
+        assert "Q" in err
+
+    def test_validate_spec_rejects_unknown_dimension(self):
+        err = main_module._validate_higher_order_spec(
+            {"Q": {"dimensions": ["D1", "TYPO"]}}, {"D1", "D2"},
+        )
+        assert "TYPO" in err
+
+    def test_validate_spec_rejects_self_reference(self):
+        err = main_module._validate_higher_order_spec(
+            {"Q": {"dimensions": ["D1", "Q"]}}, {"D1", "Q"},
+        )
+        assert "Q" in err
+
+    def test_declare_stores_and_returns_higher_order_constructs(self, construct_dict, structural_model):
+        client = _make_client()
+        r = client.post("/declare", json={
+            "measurement_model": construct_dict,
+            "structural_model": structural_model,
+            "higher_order_constructs": {"Q": {"dimensions": ["TR", "PE"], "formative": False}},
+        })
+        assert r.status_code == 200
+        assert r.json()["higher_order_constructs"] == {"Q": {"dimensions": ["TR", "PE"], "formative": False}}
+
+    def test_declare_rejects_unknown_dimension(self, construct_dict, structural_model):
+        client = _make_client()
+        r = client.post("/declare", json={
+            "measurement_model": construct_dict,
+            "structural_model": structural_model,
+            "higher_order_constructs": {"Q": {"dimensions": ["TR", "DOES_NOT_EXIST"]}},
+        })
+        assert r.status_code == 400
+
+    def test_migration_adds_column_to_a_pre_existing_db_without_it(self, tmp_path, monkeypatch):
+        import sqlite3
+        db_path = str(tmp_path / "legacy2.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE declarations (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, label TEXT, measurement_model TEXT NOT NULL, "
+            "structural_model TEXT NOT NULL, notes TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(audit_db, "DB_PATH", db_path)
+        audit_db.init_db()  # must not raise, and must add the column
+
+        decl = audit_db.create_declaration(
+            "u1", {"D1": ["D1_1", "D1_2"], "D2": ["D2_1", "D2_2"]}, {},
+            higher_order_constructs={"Q": {"dimensions": ["D1", "D2"], "formative": False}},
+        )
+        fetched = audit_db.get_declaration(decl["id"])
+        assert fetched["higher_order_constructs"] == {"Q": {"dimensions": ["D1", "D2"], "formative": False}}
+
+    def test_set_declaration_chat_tool_merges_higher_order_constructs(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {
+                "construct_dict": {"TR": ["TR1", "TR2", "TR3", "TR4"], "PE": ["PE1", "PE2", "PE3", "PE4"]},
+                "higher_order_constructs": {"Q": {"dimensions": ["TR", "PE"], "formative": False}},
+            }),
+        ]))
+        r = client.post("/chat", json={"message": "Q 是由 TR 和 PE 組成的二階構面", "provider": "openai", "api_key": "fake"})
+        assert r.status_code == 200
+        assert r.json()["tool_calls"][0]["result"]["higher_order_constructs"] == {
+            "Q": {"dimensions": ["TR", "PE"], "formative": False}
+        }
+
+    def test_set_declaration_chat_tool_rejects_unknown_dimension(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {
+                "construct_dict": {"TR": ["TR1", "TR2", "TR3", "TR4"]},
+                "higher_order_constructs": {"Q": {"dimensions": ["TR", "TYPO"]}},
+            }),
+        ]))
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+        assert "error" in r.json()["tool_calls"][0]["result"]
+
+    def test_run_seminr_validation_rejects_higher_order_referencing_undeclared_dimension(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"] = {"TR": ["TR1", "TR2", "TR3", "TR4"], "PE": ["PE1", "PE2", "PE3", "PE4"]}
+        session["chat_structural_model"] = {"PE": ["TR"]}
+        result = main_module._tool_exec_run_seminr_validation(
+            session, None, {"higher_order": {"Q": {"dimensions": ["TR", "TYPO"]}}},
+        )
+        assert "error" in result
+        assert "TYPO" in result["error"]
+
 
 class TestReferenceDocuments:
     def test_upload_requires_prior_declaration(self, synthetic_df):

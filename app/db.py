@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS declarations (
     structural_model TEXT NOT NULL,
     notes TEXT,
     expected_outcome TEXT,
-    formative_constructs TEXT
+    formative_constructs TEXT,
+    higher_order_constructs TEXT
 );
 
 CREATE TABLE IF NOT EXISTS datasets (
@@ -149,6 +150,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE declarations ADD COLUMN formative_constructs TEXT")
         except sqlite3.OperationalError:
             pass
+        try:
+            conn.execute("ALTER TABLE declarations ADD COLUMN higher_order_constructs TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def _now() -> str:
@@ -163,6 +168,7 @@ def create_declaration(
     notes: Optional[str] = None,
     expected_outcome: Optional[str] = None,
     formative_constructs: Optional[List[str]] = None,
+    higher_order_constructs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     L0: declare the theory BEFORE running analysis. The returned
@@ -183,18 +189,24 @@ def create_declaration(
     them (see optimize_measurement's formative_constructs param). This is
     purely a declaration of measurement theory, same spirit as
     measurement_model/structural_model above.
+
+    higher_order_constructs is {name: {"dimensions": [first-order construct
+    names...], "formative": bool}} -- a second-order construct built from
+    other, already-declared first-order constructs (see run_seminr's
+    higher_order param). Also purely a measurement-theory declaration.
     """
     created_at = _now()
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes, expected_outcome, formative_constructs) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO declarations (user_id, created_at, label, measurement_model, structural_model, notes, expected_outcome, formative_constructs, higher_order_constructs) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 user_id, created_at, label,
                 json.dumps(measurement_model, ensure_ascii=False),
                 json.dumps(structural_model, ensure_ascii=False),
                 notes, expected_outcome,
                 json.dumps(formative_constructs, ensure_ascii=False) if formative_constructs else None,
+                json.dumps(higher_order_constructs, ensure_ascii=False) if higher_order_constructs else None,
             ),
         )
         decl_id = cur.lastrowid
@@ -202,6 +214,7 @@ def create_declaration(
         "id": decl_id, "user_id": user_id, "created_at": created_at, "label": label,
         "measurement_model": measurement_model, "structural_model": structural_model, "notes": notes,
         "expected_outcome": expected_outcome, "formative_constructs": formative_constructs or [],
+        "higher_order_constructs": higher_order_constructs or {},
     }
 
 
@@ -228,6 +241,11 @@ def _declaration_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
             json.loads(row["formative_constructs"])
             if "formative_constructs" in keys and row["formative_constructs"]
             else []
+        ),
+        "higher_order_constructs": (
+            json.loads(row["higher_order_constructs"])
+            if "higher_order_constructs" in keys and row["higher_order_constructs"]
+            else {}
         ),
     }
 

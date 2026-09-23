@@ -1,6 +1,6 @@
 #!/usr/bin/env Rscript
 # seminr_wrapper.R
-# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations> [mediation_spec_json] [moderation_spec_json] [formative_constructs_json]
+# Usage: Rscript seminr_wrapper.R <csv_path> <json_output_path> <model_spec_json> <boot_iterations> [mediation_spec_json] [moderation_spec_json] [formative_constructs_json] [higher_order_spec_json]
 # model_spec_json: { measurement: { ConstructName: [items...], ... }, structural: { Dep: [Indep...], ... } }
 # mediation_spec_json (optional, default "[]"): [ { from: "X", through: ["M"], to: "Y" }, ... ] --
 # one specific-indirect-effect test per entry, via seminr's own specific_effect_significance().
@@ -13,6 +13,16 @@
 # instead of the default mode_A (correlation/reflective weights). AVE/alpha don't apply to
 # these; outer_weights + validity.vif_items (both always computed regardless of mode) are
 # the formative-appropriate numbers instead.
+# higher_order_spec_json (optional, default "{}"): { ConstructName: { dimensions: ["D1","D2",...],
+# formative: true|false }, ... } -- builds a second-order construct from first-order constructs
+# already present in model_spec_json$measurement, via seminr's higher_composite(..., method =
+# two_stage) (Becker et al., 2012). formative:true uses mode_B (regression) weights on the
+# first-order dimensions (a formative second-order construct, e.g. an index formed by distinct
+# sub-dimensions); default/false uses mode_A (correlation) weights (a reflective second-order
+# construct, e.g. a general factor reflected by correlated sub-dimensions). NOTE: seminr's
+# higher_reflective() is documented as CBSEM-only, not PLS -- this system only ever calls
+# estimate_pls(), so higher_composite() (which supports both modes via the two-stage method)
+# is the only higher-order path used here, never higher_reflective().
 #
 # NOTE on API: this targets seminr >= 2.5.0. estimate_pls()/bootstrap_model() replaced the
 # older pls()/pls_model()/boot() names, composite() takes a plain item vector (no items()
@@ -41,6 +51,7 @@ boot_iterations <- if (length(args) >= 4) as.integer(args[4]) else 200L
 mediation_spec_json <- if (length(args) >= 5) args[5] else "[]"
 moderation_spec_json <- if (length(args) >= 6) args[6] else "[]"
 formative_constructs_json <- if (length(args) >= 7) args[7] else "[]"
+higher_order_spec_json <- if (length(args) >= 8) args[8] else "{}"
 
 suppressPackageStartupMessages({
   if (!requireNamespace("seminr", quietly = TRUE)) install.packages("seminr", repos = "https://cloud.r-project.org")
@@ -80,6 +91,7 @@ out <- list(
   composite_scores = list(),
   mediation = list(),
   moderation = list(),
+  higher_order_constructs = list(),
   error = NULL
 )
 
@@ -91,6 +103,7 @@ tryCatch({
     stop("model_spec_json must have 'measurement' and 'structural' lists")
   }
   formative_constructs <- unlist(fromJSON(formative_constructs_json, simplifyVector = FALSE))
+  higher_order_spec <- fromJSON(higher_order_spec_json, simplifyVector = FALSE)
 
   # Build measurement model. A construct named in formative_constructs uses
   # regression (mode_B) weights -- its items are treated as causes of the
@@ -108,7 +121,46 @@ tryCatch({
       construct_list[[nm]] <- composite(nm, items_vec)
     }
   }
+
+  # Second-order (higher-order) constructs: built from first-order constructs
+  # already declared above, via seminr's own higher_composite(..., method =
+  # two_stage) (Becker et al., 2012). higher_reflective() exists in seminr
+  # too but its own docs say it's CBSEM-only, not PLS -- this file only ever
+  # calls estimate_pls(), so higher_composite() (which supports both
+  # reflective/mode_A and formative/mode_B weighting of the dimensions via
+  # the two-stage method) is the only higher-order path used here.
+  # do.call(constructs, ...) does not require dimension constructs to appear
+  # before the higher-order construct that references them in construct_list
+  # -- order was verified not to matter.
+  for (nm in names(higher_order_spec)) {
+    entry <- higher_order_spec[[nm]]
+    dims <- unlist(entry$dimensions)
+    if (length(dims) < 2) stop(sprintf("Higher-order construct %s needs at least 2 dimensions", nm))
+    missing_dims <- setdiff(dims, construct_names)
+    if (length(missing_dims) > 0) {
+      stop(sprintf("Higher-order construct %s references undeclared dimension(s): %s", nm, paste(missing_dims, collapse = ", ")))
+    }
+    is_formative <- isTRUE(entry$formative)
+    if (is_formative) {
+      construct_list[[nm]] <- higher_composite(nm, dims, method = two_stage, weights = mode_B)
+    } else {
+      construct_list[[nm]] <- higher_composite(nm, dims, method = two_stage)
+    }
+  }
+
   measurement_model <- do.call(constructs, construct_list)
+
+  # Echo back which constructs are second-order and their dimensions, so the
+  # caller (and ultimately the LLM) knows to read that construct's
+  # reliability/weights as describing the RELATIONSHIP BETWEEN DIMENSIONS,
+  # not between raw survey items -- a different thing than every other
+  # construct in the same output.
+  for (nm in names(higher_order_spec)) {
+    out$higher_order_constructs[[nm]] <- list(
+      dimensions = as.list(unlist(higher_order_spec[[nm]]$dimensions)),
+      formative = isTRUE(higher_order_spec[[nm]]$formative)
+    )
+  }
 
   # Build structural paths: relationships() wraps one or more paths(from=, to=) calls.
   path_calls <- list()

@@ -572,6 +572,133 @@ class TestFormativeMeasurement:
         assert "weights" not in result
 
 
+class TestHigherOrderConstructs:
+    """
+    Phase 8 of the roadmap. higher_composite(..., method=two_stage) is
+    seminr's own built-in second-order estimator (Becker et al., 2012).
+    seminr's higher_reflective() is documented as CBSEM-only, not PLS, so
+    higher_composite() (which supports both mode_A/reflective and
+    mode_B/formative weighting of the dimensions) is the only higher-order
+    path usable in this PLS-only system.
+
+    Manually verified once against R directly (see the plan) with a
+    synthetic second-order construct Q formed by two first-order reflective
+    dimensions D1, D2 (true loadings 0.8, 0.7 on Q) predicting an outcome Y
+    (true path coefficient 0.5): recovered dimension loadings/weights on Q
+    were both large and significant, and the Q -> Y path recovered at 0.46-
+    0.49 across reruns, matching the true 0.5 within sampling noise. Also
+    confirmed seminr's predict_pls has no published Q2predict procedure for
+    higher-order models and degrades to an empty `predictive` rather than
+    erroring -- already handled by the wrapper's existing tryCatch around
+    that block, so no separate code path was needed for it.
+    """
+
+    @pytest.fixture()
+    def hoc_df(self):
+        np.random.seed(3)
+        n = 300
+        FQ = np.random.normal(0, 1, n)
+        FD1 = 0.8 * FQ + np.random.normal(0, 0.5, n)
+        FD2 = 0.7 * FQ + np.random.normal(0, 0.5, n)
+        FY = 0.5 * FQ + np.random.normal(0, 0.8, n)
+        return pd.DataFrame({
+            "D1_1": FD1 + np.random.normal(0, 0.3, n), "D1_2": FD1 + np.random.normal(0, 0.3, n), "D1_3": FD1 + np.random.normal(0, 0.3, n),
+            "D2_1": FD2 + np.random.normal(0, 0.3, n), "D2_2": FD2 + np.random.normal(0, 0.3, n), "D2_3": FD2 + np.random.normal(0, 0.3, n),
+            "Y1": FY + np.random.normal(0, 0.3, n), "Y2": FY + np.random.normal(0, 0.3, n), "Y3": FY + np.random.normal(0, 0.3, n),
+        })
+
+    @pytest.fixture()
+    def hoc_construct_dict(self):
+        return {"D1": ["D1_1", "D1_2", "D1_3"], "D2": ["D2_1", "D2_2", "D2_3"], "Y": ["Y1", "Y2", "Y3"]}
+
+    @pytest.fixture()
+    def hoc_structural_model(self):
+        return {"Y": ["Q"]}
+
+    @pytest.fixture()
+    def hoc_spec(self):
+        return {"Q": {"dimensions": ["D1", "D2"], "formative": False}}
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_recovers_known_second_order_structure(self, hoc_df, hoc_construct_dict, hoc_structural_model, hoc_spec):
+        _inject_session(hoc_df, hoc_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": hoc_construct_dict,
+            "structural": hoc_structural_model,
+            "bootstrap": 300,
+            "higher_order": hoc_spec,
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+
+        path = data["paths"]["Q  ->  Y"]
+        assert 0.3 < path["beta"] < 0.65  # true coefficient is 0.5
+        assert path["p_value"] < 0.05
+
+        assert data["higher_order_constructs"] == {"Q": {"dimensions": ["D1", "D2"], "formative": False}}
+
+        # Both dimensions must load meaningfully onto Q -- the reflective
+        # (mode_A default) case, so this shows up as ordinary loadings/
+        # reliability on Q, not the weights table (that's the formative case).
+        assert data["reliability"]["Q"]["ave"] > 0.5
+
+        # Q2predict has no published procedure for higher-order models in
+        # seminr -- must degrade to empty, not error or fabricate a number.
+        assert data["predictive"] == {} or data["predictive"] == []
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_formative_second_order_recovers_dimension_weights(self, hoc_df, hoc_construct_dict, hoc_structural_model):
+        _inject_session(hoc_df, hoc_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": hoc_construct_dict,
+            "structural": hoc_structural_model,
+            "bootstrap": 300,
+            "higher_order": {"Q": {"dimensions": ["D1", "D2"], "formative": True}},
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert not data.get("error")
+
+        weights = data["weights"]
+        assert weights["D1  ->  Q"]["significant"] is True
+        assert weights["D2  ->  Q"]["significant"] is True
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_bad_dimension_name_rejected_before_reaching_r(self, hoc_df, hoc_construct_dict, hoc_structural_model):
+        _inject_session(hoc_df, hoc_construct_dict)
+        client = TestClient(app)
+        r = client.post("/analyze/seminr", json={
+            "measurement": hoc_construct_dict,
+            "structural": hoc_structural_model,
+            "bootstrap": 100,
+            "higher_order": {"Q": {"dimensions": ["D1", "DOES_NOT_EXIST"]}},
+        })
+        assert r.status_code == 400
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_via_chat_tool_with_higher_order_param(self, hoc_df, hoc_construct_dict, hoc_structural_model, hoc_spec):
+        _inject_session(hoc_df, hoc_construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = hoc_structural_model
+        result = main_module._tool_exec_run_seminr_validation(
+            session, _FakeRequest(), {"bootstrap": 200, "higher_order": hoc_spec},
+        )
+        assert "error" not in result
+        assert result["higher_order_constructs"] == hoc_spec
+
+    @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
+    def test_no_higher_order_param_omits_key_backward_compatibly(self, synthetic_df, construct_dict, structural_model):
+        _inject_session(synthetic_df, construct_dict)
+        session = _inprocess_sessions["user_session_default"]
+        session["chat_structural_model"] = structural_model
+        result = main_module._tool_exec_run_seminr_validation(session, _FakeRequest(), {"bootstrap": 100})
+        assert "error" not in result
+        assert "higher_order_constructs" not in result
+
+
 class TestPlsCompositeScoreEndpoint:
     @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
     def test_pls_composite_is_audited(self, synthetic_df, construct_dict, structural_model):

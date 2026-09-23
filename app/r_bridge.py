@@ -102,7 +102,7 @@ def run_parallel_only(df, max_factors: int = 10) -> Dict[str, Any]:
 def run_seminr(
     df, measurement: Dict[str, list], structural: Dict[str, list], bootstrap: int = 200,
     mediation: Optional[list] = None, moderation: Optional[list] = None,
-    formative_constructs: Optional[list] = None,
+    formative_constructs: Optional[list] = None, higher_order: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     """
     Run full PLS-SEM via R seminr:
@@ -124,6 +124,17 @@ def run_seminr(
       response's `weights` (outer weight significance) and
       `validity.vif_items` (indicator collinearity) are the formative-
       appropriate numbers instead.
+    - higher_order: optional {construct_name: {"dimensions": [c1, c2, ...],
+      "formative": bool}} -- builds a second-order construct from first-order
+      constructs already declared in `measurement`, via seminr's
+      higher_composite(..., method=two_stage). "formative": true estimates
+      the dimensions with regression (mode_B) weights; default/false uses
+      correlation (mode_A) weights. That construct's reliability/weights in
+      the response describe the relationship BETWEEN DIMENSIONS, not raw
+      items -- a different thing than every other construct in the same
+      response. Q2predict is not defined for higher-order models (seminr has
+      no published procedure for it) and is silently omitted rather than
+      computed incorrectly, same as any other predict_pls failure.
     """
     if not os.path.exists(R_SEMINR_WRAPPER):
         raise RBridgeError(f"seminr wrapper not found at {R_SEMINR_WRAPPER}")
@@ -142,6 +153,7 @@ def run_seminr(
                 json.dumps(mediation or [], ensure_ascii=False),
                 json.dumps(moderation or [], ensure_ascii=False),
                 json.dumps(formative_constructs or [], ensure_ascii=False),
+                json.dumps(higher_order or {}, ensure_ascii=False),
             ]
             proc = _run_r_command(cmd)
             payload_path = tmp_out.name
