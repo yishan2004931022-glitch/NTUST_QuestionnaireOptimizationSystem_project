@@ -3,6 +3,7 @@
 import streamlit as st
 
 from api_client import BACKEND_URL, get, session_id
+from components.ai_assistant import render_ai_assistant
 
 st.set_page_config(page_title="Survey Co-Pilot", page_icon="📋", layout="wide")
 
@@ -45,3 +46,5 @@ st.markdown(
 
 with st.expander("目前這個瀏覽器分頁的 session ID（除錯用）"):
     st.code(session_id())
+
+render_ai_assistant()
