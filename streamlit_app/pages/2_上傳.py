@@ -7,6 +7,31 @@ from api_client import is_error, parse_line_dict, post_file, post_json, show_dia
 st.set_page_config(page_title="上傳 | Survey Co-Pilot", page_icon="📤", layout="wide")
 st.title("📤 上傳問卷資料")
 
+with st.expander("📋 檔案格式說明（第一次上傳請先看這裡）"):
+    st.markdown(
+        "**檔案格式**：CSV 或 Excel（.xlsx），每一列 = 一位受訪者，每一欄 = 一道題目或一個變數。\n\n"
+        "⚠️ 任何一列只要有欄位是空白，那一整列會被自動排除，上傳後請確認筆數符合預期。"
+    )
+    st.markdown("---")
+    st.markdown("**① 最低限度：欄位名稱用「字母 + 數字」**")
+    st.code("TR1, TR2, TR3, PE1, PE2, PE3, ...", language=None)
+    st.caption("系統會自動把開頭字母相同的欄位歸成同一個構面（TR1/TR2/TR3 → 構面「TR」）。可以跑全部分析，但 AI 討論題目時只能講代號。")
+
+    st.markdown("**② 建議：欄位名稱改成「構面 - 完整題目」**")
+    st.code("信任 - 我相信這個系統是可以信賴的。\n信任 - 這個系統不會誤導我。", language=None)
+    st.caption("一樣會自動分組，但 AI 討論低負荷題項、建議刪改題目時，可以直接引用你寫的題目文字。")
+
+    st.markdown("**③ 加分：Excel 檔多加一個「structural_model」工作表**")
+    st.caption("兩欄，欄名固定要叫 `dependent`（依變數構面）跟 `independent`（自變數構面），一列一條路徑：")
+    st.dataframe(
+        {"dependent": ["態度", "態度", "使用意向"], "independent": ["信任", "效能期望", "態度"]},
+        hide_index=True, width="stretch",
+    )
+    st.caption("上傳後系統會自動讀到這個工作表、直接建立好結構路徑宣告。只有 .xlsx 支援，CSV 不行。沒有附在同一個檔案裡的話，也可以用下面的補充上傳。")
+
+    st.markdown("**其他可以加的欄位**")
+    st.caption("性別、年齡、教育程度等人口統計欄位可以直接放（不用加數字），系統會自動判斷成「單一變數」而非構面，之後可以用在調節分析。")
+
 uploaded = st.file_uploader("選擇 CSV 或 Excel 檔案", type=["csv", "xlsx"])
 st.caption(
     "如果是 .xlsx，且檔案裡有另一個叫 `structural_model` 的工作表（欄位為 `dependent`／`independent`，"

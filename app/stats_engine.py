@@ -4,6 +4,7 @@ Survey Co-Pilot — Statistics Engine
 PLS-SEM computation + AI Optimization Engine (Two-Tier Loop)
 """
 
+import os
 import pandas as pd
 import numpy as np
 import statsmodels.api as sm
@@ -1133,10 +1134,18 @@ def build_model_diagram_dot(
 
     latent = {c: items for c, items in (construct_dict or {}).items() if len(items) >= 2}
 
+    # Helvetica has no CJK glyphs -- construct/item labels in Traditional
+    # Chinese (the LLM's own reply language, per the chat system prompt)
+    # rendered as empty boxes with it. "Noto Sans CJK TC" is the fontconfig
+    # family name the Dockerfile's `fonts-noto-cjk` package actually
+    # registers on the Linux deployment; overridable via env var in case a
+    # given environment's font is named differently (verified this renders
+    # correctly both there and via Pango's fallback matching on Windows).
+    diagram_font = os.environ.get("DIAGRAM_FONT", "Noto Sans CJK TC")
     g = graphviz.Digraph("model")
-    g.attr(rankdir="LR", fontname="Helvetica", nodesep="0.3", ranksep="1.0")
-    g.attr("node", fontname="Helvetica")
-    g.attr("edge", fontname="Helvetica")
+    g.attr(rankdir="LR", fontname=diagram_font, nodesep="0.3", ranksep="1.0")
+    g.attr("node", fontname=diagram_font)
+    g.attr("edge", fontname=diagram_font)
 
     for construct, items in latent.items():
         item_lines = [", ".join(items[i:i + 4]) for i in range(0, len(items), 4)]

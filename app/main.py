@@ -395,6 +395,7 @@ class OptimizationDiscussionStartInput(BaseModel):
 class DiagramInput(BaseModel):
     construct_dict: Optional[Dict[str, List[str]]] = None
     structural_model: Optional[Dict[str, List[str]]] = None
+    include_png: Optional[bool] = False
 
 
 # ─── Upload ──────────────────────────────────────────────────────
@@ -2935,7 +2936,18 @@ def _resolve_diagram_inputs(request: Request, body: "DiagramInput"):
 async def diagram(request: Request, body: DiagramInput):
     construct_dict, structural_model = _resolve_diagram_inputs(request, body)
     dot = build_model_diagram_dot(construct_dict, structural_model)
-    return {"dot": dot, "constructs": len(construct_dict), "has_structural": bool(structural_model)}
+    result = {"dot": dot, "constructs": len(construct_dict), "has_structural": bool(structural_model)}
+    if body.include_png:
+        # Lets a caller that wants both the inline chart (from `dot`) and a
+        # downloadable PNG get both in one round trip instead of also
+        # calling /diagram/image separately -- /diagram/image itself is
+        # kept as-is for any caller that only ever wants the PNG.
+        try:
+            import base64
+            result["png_base64"] = base64.b64encode(render_diagram_png(dot)).decode("ascii")
+        except Exception as e:
+            result["png_error"] = f"圖表渲染失敗：{e}"
+    return result
 
 
 @app.post("/diagram/image")

@@ -92,11 +92,11 @@ def post_json(path: str, payload: Dict[str, Any], timeout: int = 120) -> Dict[st
     return _handle(resp)
 
 
-def post_file(path: str, filename: str, file_bytes: bytes, timeout: int = 60) -> Dict[str, Any]:
+def post_file(path: str, filename: str, file_bytes: bytes, timeout: int = 60, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     try:
         resp = requests.post(
             f"{BACKEND_URL}{path}", headers=_headers(),
-            files={"file": (filename, file_bytes)}, timeout=timeout,
+            files={"file": (filename, file_bytes)}, data=data, timeout=timeout,
         )
     except requests.RequestException as e:
         return {"__error__": True, "detail": f"連不到後端服務：{e}"}
@@ -130,16 +130,54 @@ def show_error(data: Dict[str, Any]) -> None:
 
 
 def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]] = None, key: str = "diagram") -> None:
-    """Render the construct/structural diagram plus a PNG download button. Shared by every page that shows one, so the download wiring only exists in one place."""
-    payload = {"construct_dict": construct_dict, "structural_model": structural_model or None}
-    diagram = post_json("/diagram", payload)
-    if is_error(diagram):
-        show_error(diagram)
-        return
+    """Render the construct/structural diagram plus a PNG download button.
+
+    Two performance fixes on top of the plain "call the API and draw
+    whatever comes back" version:
+    1. One backend call (include_png=True) instead of two -- /diagram used
+       to be called separately from /diagram/image just to get PNG bytes
+       for the download button.
+    2. Result cached in st.session_state, keyed by the actual
+       construct_dict/structural_model content. Streamlit reruns this whole
+       page top-to-bottom on every chat message (st.chat_input has no way
+       to scope a rerun to just the widget that changed), so without this
+       cache the diagram was being fetched from the backend on every single
+       chat turn even when the declared model hadn't changed since the last
+       draw -- st.fragment does NOT fix this specific case, since chat_input
+       lives outside any fragment and its submission still triggers a full
+       app rerun that re-executes every fragment anyway.
+
+    Shared by every page that shows one, so the download wiring and the
+    cache both only exist in one place.
+    """
+    import hashlib
+    import json as _json
+
+    cache_key_src = _json.dumps(
+        {"c": construct_dict, "s": structural_model or None}, sort_keys=True, ensure_ascii=False,
+    )
+    cache_key = f"_diagram_cache_{hashlib.sha256(cache_key_src.encode('utf-8')).hexdigest()}"
+
+    diagram = st.session_state.get(cache_key)
+    if diagram is None:
+        payload = {"construct_dict": construct_dict, "structural_model": structural_model or None, "include_png": True}
+        diagram = post_json("/diagram", payload)
+        if is_error(diagram):
+            show_error(diagram)
+            return
+        # Evict older cached diagrams first -- a session that tries many
+        # different construct/structural combinations shouldn't accumulate
+        # an unbounded number of PNG blobs in st.session_state.
+        old_keys = [k for k in st.session_state if k.startswith("_diagram_cache_") and k != cache_key]
+        for k in old_keys:
+            del st.session_state[k]
+        st.session_state[cache_key] = diagram
+
     st.graphviz_chart(diagram["dot"])
 
-    png = post_json_for_bytes("/diagram/image", payload)
-    if not is_error(png):
+    if diagram.get("png_base64"):
+        import base64
+        png = base64.b64decode(diagram["png_base64"])
         st.download_button("下載架構圖（PNG）", data=png, file_name="construct_diagram.png", mime="image/png", key=key)
 
 
@@ -272,7 +310,115 @@ def render_structural(structural: Optional[Dict]) -> None:
             show_table([{"依變數": r.get("dependent"), "R²": r.get("R2"), "解釋力等級": r.get("level")} for r in structural.get("r_squared", [])])
 
 
+def render_seminr_validation(result: Dict) -> None:
+    """Render a run_seminr_validation()-shaped result: HTMT + f-squared +
+    Q2predict always present, mediation/moderation/weights/vif_items/
+    higher_order_constructs only when requested/relevant (phases 2-6, 8)."""
+    if result.get("htmt"):
+        with st.expander("HTMT（區辨效度）", expanded=True):
+            rows = [
+                {"構面 A": a, "構面 B": b, "HTMT": v}
+                for a, cols in result["htmt"].items() for b, v in cols.items()
+            ]
+            show_table(rows)
+            st.caption("嚴格門檻 0.85／寬鬆門檻 0.90，超過代表兩個構面區辨效度不足。")
+    if result.get("htmt_flagged"):
+        with st.expander("HTMT（僅列出超過門檻的配對）", expanded=True):
+            show_table([{"配對": " / ".join(f["pair"]), "HTMT": f["htmt"]} for f in result["htmt_flagged"]])
+            st.caption(result.get("note", ""))
+
+    if result.get("f_squared"):
+        with st.expander("f²（效果量）"):
+            rows = [
+                {"前因構面": a, "依變數構面": b, "f²": v}
+                for a, cols in result["f_squared"].items() for b, v in cols.items()
+            ]
+            show_table(rows)
+
+    if result.get("predictive"):
+        with st.expander("Q²predict（樣本外預測力）"):
+            show_table([
+                {"題項": k, "Q²predict": v.get("q2predict"), "贏過線性基準": "✅" if v.get("beats_lm_benchmark") else "—"}
+                for k, v in result["predictive"].items()
+            ])
+
+    if result.get("mediation"):
+        st.markdown("**中介（間接效果）分析**")
+        show_table([
+            {"路徑": path, "間接效果": v.get("beta"), "p": v.get("p_value"),
+             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            for path, v in result["mediation"].items() if not v.get("error")
+        ])
+
+    if result.get("moderation"):
+        st.markdown("**調節（交互作用）分析**")
+        show_table([
+            {"路徑": path, "β": v.get("beta"), "p": v.get("p_value"),
+             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            for path, v in result["moderation"].items() if not v.get("error")
+        ])
+
+    if result.get("weights"):
+        st.markdown("**形成性構面：外部權重顯著性**")
+        st.caption("形成性構面請看這裡（權重顯著性 + 題項 VIF），不要用 AVE/α 判斷。")
+        show_table([
+            {"題項 → 構面": k, "權重": v.get("weight"), "p": v.get("p_value"),
+             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            for k, v in result["weights"].items()
+        ])
+
+    if result.get("vif_items"):
+        with st.expander("題項 VIF（共線性，形成性構面適用）"):
+            rows = [{"構面": c, "題項": item, "VIF": v} for c, items in result["vif_items"].items() for item, v in items.items()]
+            show_table(rows)
+            st.caption("VIF > 3.3 要留意共線性問題。")
+
+    if result.get("higher_order_constructs"):
+        st.markdown("**二階／高階構面**")
+        for name, info in result["higher_order_constructs"].items():
+            kind = "形成性" if info.get("formative") else "反映性"
+            st.caption(f"🔷 {name}（{kind}）由一階構面組成：{', '.join(info.get('dimensions', []))}")
+
+
+def render_ipma(result: Dict) -> None:
+    """Render a run_ipma()-shaped result: importance/performance per antecedent construct."""
+    ipma_map = result.get("map", {})
+    if not ipma_map:
+        st.caption("（沒有可用的 IPMA 結果）")
+        return
+    st.caption(f"目標構面：{result.get('target_construct')} — 重要性=總效果，表現=題項分數用本資料觀察到的範圍換算成 0-100")
+    show_table([
+        {"前因構面": c, "重要性（總效果）": v.get("importance"), "表現（0-100）": v.get("performance")}
+        for c, v in ipma_map.items()
+    ])
+    st.caption("優先改善對象是「重要性高、表現低」的構面。")
+
+
+def render_reference_search(result: Dict) -> None:
+    """Render a search_reference_documents()-shaped result: quoted excerpts, or an honest no-match note."""
+    matches = result.get("matches", [])
+    if not matches:
+        st.caption(result.get("note", "沒有找到相關文獻段落。"))
+        return
+    for m in matches:
+        with st.container(border=True):
+            note = f"　（{m['user_note']}）" if m.get("user_note") else ""
+            st.caption(f"📄 {m.get('filename')}{note}")
+            st.write(f"「...{m.get('excerpt')}...」")
+
+
 def render_data_quality_caption(data_quality: Optional[Dict]) -> None:
     if not data_quality or data_quality.get("error"):
         return
     st.caption(f"資料品質（L1）：{data_quality.get('flagged_count', 0)} / {data_quality.get('total_respondents', 0)} 份樣本被標記需複查")
+
+
+def upload_reference_document(filename: str, file_bytes: bytes, user_note: str = "") -> Dict[str, Any]:
+    """Upload literature (PDF or plain text) the questionnaire was designed
+    against, tied to the current session's declaration -- see
+    POST /reference-documents in app/main.py."""
+    return post_file("/reference-documents", filename, file_bytes, data={"user_note": user_note})
+
+
+def list_reference_documents() -> Dict[str, Any]:
+    return get("/reference-documents")

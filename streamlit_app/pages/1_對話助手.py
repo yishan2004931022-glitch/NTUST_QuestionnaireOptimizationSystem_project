@@ -14,8 +14,9 @@ ARCHITECTURE.md for the reasoning if that changes later.
 import streamlit as st
 
 from api_client import (
-    is_error, post_file, post_json, render_data_quality_caption, render_measurement,
-    render_optimize_result, render_structural, show_diagram, show_error,
+    is_error, list_reference_documents, post_file, post_json, render_data_quality_caption,
+    render_ipma, render_measurement, render_optimize_result, render_reference_search,
+    render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
 
 st.set_page_config(page_title="對話助手 | Survey Co-Pilot", page_icon="🗨️", layout="wide")
@@ -32,6 +33,32 @@ st.session_state.setdefault(turns_key, [])
 # ─── Sidebar: upload, live diagram, reset ─────────────────────────────
 with st.sidebar:
     st.subheader("📤 上傳問卷資料")
+
+    with st.expander("📋 檔案格式說明（第一次上傳請先看這裡）"):
+        st.markdown(
+            "**檔案格式**：CSV 或 Excel（.xlsx），每一列 = 一位受訪者，每一欄 = 一道題目或一個變數。\n\n"
+            "⚠️ 任何一列只要有欄位是空白，那一整列會被自動排除，上傳後請確認筆數符合預期。"
+        )
+        st.markdown("---")
+        st.markdown("**① 最低限度：欄位名稱用「字母 + 數字」**")
+        st.code("TR1, TR2, TR3, PE1, PE2, PE3, ...", language=None)
+        st.caption("系統會自動把開頭字母相同的欄位歸成同一個構面（TR1/TR2/TR3 → 構面「TR」）。可以跑全部分析，但 AI 討論題目時只能講代號。")
+
+        st.markdown("**② 建議：欄位名稱改成「構面 - 完整題目」**")
+        st.code("信任 - 我相信這個系統是可以信賴的。\n信任 - 這個系統不會誤導我。", language=None)
+        st.caption("一樣會自動分組，但 AI 討論低負荷題項、建議刪改題目時，可以直接引用你寫的題目文字。")
+
+        st.markdown("**③ 加分：Excel 檔多加一個「structural_model」工作表**")
+        st.caption("兩欄，欄名固定要叫 `dependent`（依變數構面）跟 `independent`（自變數構面），一列一條路徑：")
+        st.dataframe(
+            {"dependent": ["態度", "態度", "使用意向"], "independent": ["信任", "效能期望", "態度"]},
+            hide_index=True, width="stretch",
+        )
+        st.caption("上傳後系統會自動讀到這個工作表、直接建立好結構路徑宣告，不用再打字跟 AI 講一次因果關係。只有 .xlsx 支援，CSV 不行（CSV 只能有一個工作表）。")
+
+        st.markdown("**其他可以加的欄位**")
+        st.caption("性別、年齡、教育程度等人口統計欄位可以直接放（不用加數字），系統會自動判斷成「單一變數」而非構面，之後可以用在調節分析（例如「年齡會不會改變 A 對 B 的影響力」）。")
+
     uploaded = st.file_uploader("CSV 或 Excel", type=["csv", "xlsx"], key="chat_uploader")
     if uploaded is not None:
         fingerprint = (uploaded.name, uploaded.size)
@@ -63,6 +90,38 @@ with st.sidebar:
                     lines.append("接下來可以跟我說結構路徑要怎麼設定（例如：「信任會影響有用性和易用性」），或直接說「用這個分組開始分析」。")
                 st.session_state[turns_key].append({"role": "assistant", "content": "\n".join(lines)})
                 st.rerun()
+
+    st.divider()
+    st.subheader("📚 上傳參考文獻")
+    st.caption("上傳設計問卷時依據的理論文獻或量表來源（PDF 或純文字），AI 建議刪改/新增題項前會先在這裡查證引用依據。需要先上傳問卷資料並完成宣告。")
+    ref_file = st.file_uploader("PDF 或文字檔", type=["pdf", "txt"], key="ref_doc_uploader")
+    ref_note = st.text_input("備註（選填，例如：Trust 量表出處）", key="ref_doc_note")
+    if ref_file is not None:
+        fingerprint = (ref_file.name, ref_file.size)
+        if st.session_state.get("ref_doc_last_uploaded") != fingerprint:
+            if st.button("上傳這份文獻", key="ref_doc_upload_btn"):
+                with st.spinner("上傳並解析中..."):
+                    result = upload_reference_document(ref_file.name, ref_file.getvalue(), ref_note)
+                if is_error(result):
+                    show_error(result)
+                else:
+                    st.session_state["ref_doc_last_uploaded"] = fingerprint
+                    st.session_state.pop("ref_docs_cache", None)
+                    st.success(f"已上傳「{ref_file.name}」（{result.get('text_length', 0)} 字元）")
+                    st.rerun()
+
+    # Cached across reruns -- this list only ever changes right after a
+    # successful upload (invalidated above), not on every chat message, so
+    # there's no need to re-fetch it on every one of this page's full-script
+    # reruns the way the plain call below used to.
+    if "ref_docs_cache" not in st.session_state:
+        st.session_state["ref_docs_cache"] = list_reference_documents()
+    docs = st.session_state["ref_docs_cache"]
+    if not is_error(docs) and docs.get("documents"):
+        with st.expander(f"已上傳的文獻（{len(docs['documents'])} 份）"):
+            for d in docs["documents"]:
+                note = f"　備註：{d['user_note']}" if d.get("user_note") else ""
+                st.caption(f"📄 {d.get('filename')}（{d.get('text_length', 0)} 字元）{note}")
 
     st.divider()
     st.subheader("構面／結構路徑圖")
@@ -107,6 +166,12 @@ def _render_tool_call(name: str, result: dict) -> None:
             if result.get("audit_entry_id"):
                 st.caption(f"審計紀錄 #{result['audit_entry_id']}")
             render_optimize_result(result)
+        elif name == "run_seminr_validation":
+            render_seminr_validation(result)
+        elif name == "run_ipma":
+            render_ipma(result)
+        elif name == "search_reference_documents":
+            render_reference_search(result)
 
 
 if not st.session_state[turns_key]:
