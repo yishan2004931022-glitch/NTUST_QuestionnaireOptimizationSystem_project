@@ -197,6 +197,7 @@ st.rerun()
 自動偵測到的構面分組：TRU: TRU1, TRU2, TRU3；PE: …
 [這份檔案裡也附了結構路徑宣告：ATT ← TRU, PE…]
 [系統已經自動建立宣告 #3（時間戳記：…），作為驗證性分析的基準點。]
+[欄位只有代號時：這份資料的欄位只有代號，沒有構面的中文名稱、定義或題目文字；除非我之後說明，回答時一律只用代號（例如 TRU、PE、EE），不要推測或補上它們代表什麼]
 之後的對話請根據這份已上傳的資料回答，不用再問我有沒有上傳資料。
 ```
 
@@ -446,7 +447,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 | 10 | 有 `expected_outcome` 時要說明符合／不符合預期；但這**絕不能**成為呼叫 `rerun_optimization` 或調整參數的理由，唯一正當理由是使用者主動要求。「下一步建議」也不能主動提議用優化搜尋讓不顯著路徑變顯著；回覆裡不能出現內部工具名稱 | 幫使用者 p-hacking；把內部術語丟給使用者（09-29 實測：AI 主動建議「用 rerun_optimization 讓 TRU→ATT 顯著」） |
 | 11 | 建議合併／拆分構面前一定先取得真實 HTMT；未超過 0.85（寬鬆 0.90）就不能建議；沒有 R 要照實說 | 憑交叉負荷目測下結論 |
 | 12 | IPMA：只有重要性高、表現低才是優先目標；重要性是總效果不是顯著性；表現是用觀察範圍換算，要說明 | 誤讀 IPMA |
-| 13 | 中介：帶 `mediation` 參數；同時報告直接與間接效果；判讀完全中介／部分中介／無證據，不能自己另外算 | 只報一半數字、自己算 |
+| 13 | 中介：帶 `mediation` 參數；同時報告直接與間接效果；判讀完全中介／部分中介／無證據，不能自己另外算。**模型裡沒有 A→B 直接路徑時，要說明無法判定完全或部分中介並建議加上直接路徑，不能直接說成完全中介**；各段係數用同一次 R 結果的 paths，不混用快速版；橫斷面資料不說成因果或「策略非常有效」 | 只報一半數字、自己算；把模型設定當成檢定結果、混用兩個引擎的數字、因果誇大（09-29 實測） |
 | 14 | 調節：帶 `moderation` 參數；一次最多 1–2 筆；看交互作用項是否顯著；不顯著就照實說，不能因為使用者想要就誇大 | 迎合使用者 |
 | 15 | 形成性構面：加進 `formative_constructs` 並呼叫 R 版；只看外部權重顯著性與題項 VIF（>3.3 提醒）；絕不能用 AVE/α；看到 `formative_constructs_note` 要主動說明是判準用錯 | 方法論錯誤 |
 | 16 | 高階構面：加進 `higher_order_constructs` 並呼叫 R 版；dimensions 是一階構面名稱；信度／權重描述一階構面之間；沒有 Q²predict 屬正常 | 誤讀二階構面、把正常現象當錯誤 |
@@ -568,6 +569,7 @@ AI 依規則 6 必須在回覆裡照實說明失敗與原因。
 |---|---|
 | `test_chat_requires_api_key`、`test_chat_rejects_empty_message` | 請求驗證 |
 | `test_upload_seeds_chat_history_so_first_message_has_grounding`、`test_reupload_replaces_chat_history_not_appends` | 上傳種子訊息 |
+| `test_upload_seed_says_code_only_headers_have_no_meaning` | 欄位只有代號時，種子訊息會說明沒有構面名稱 |
 | `test_set_declaration_merges_not_overwrites`、`…_rejects_unknown_columns`、`…_hints_when_construct_names_used_as_items`、`…_splits_items_joined_into_one_string`、`…_creates_declaration_once_theory_is_complete`、`…_keeps_existing_declaration` | 宣告工具（含自動宣告） |
 | `test_repeated_identical_tool_call_is_not_re_executed` | 重複呼叫攔截 |
 | `test_overloaded_model_falls_back_and_stays_on_fallback`、`test_non_retryable_error_does_not_fall_back` | 自動換模型 |

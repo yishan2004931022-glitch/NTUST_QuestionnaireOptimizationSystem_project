@@ -1090,6 +1090,19 @@ class TestChatEndpoint:
         assert "survey.csv" in hist[0]["content"]
         assert "TR" in hist[0]["content"]
 
+    def test_upload_seed_says_code_only_headers_have_no_meaning(self, synthetic_df):
+        # Live: with TE1/OE1-style headers the model kept glossing TE as
+        # 「技術期望/效能」 despite a system-prompt rule; the seed now states
+        # the fact. "構面 - 題目" headers carry real names, so no such note.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        assert "只有代號" in client.get("/chat/history").json()["history"][0]["content"]
+
+        worded = synthetic_df.rename(columns=lambda c: f"{c[:2]} - 題目{c}")
+        client = _make_client()
+        _upload_synthetic(client, worded)
+        assert "只有代號" not in client.get("/chat/history").json()["history"][0]["content"]
+
     def test_reupload_replaces_chat_history_not_appends(self, synthetic_df):
         client = _make_client()
         _upload_synthetic(client, synthetic_df)

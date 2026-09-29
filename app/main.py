@@ -473,6 +473,16 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             )
         if auto_declaration:
             chat_seed += f"。系統已經自動建立宣告 #{auto_declaration['id']}（時間戳記：{auto_declaration['created_at']}），作為驗證性分析的基準點。"
+        if not calc_item_stems(construct_dict):
+            # Code-only headers (TE1, OE2...) carry no construct meaning. A
+            # prompt rule alone didn't stop Gemini from glossing TE as
+            # 「技術期望/效能」 -- stating the fact in the conversation itself does.
+            chat_seed += (
+                "。這份資料的欄位只有代號，沒有構面的中文名稱、定義或題目文字；"
+                "除非我之後說明，回答時一律只用代號（例如 "
+                + "、".join(list(construct_dict)[:3])
+                + "），不要推測或補上它們代表什麼"
+            )
         chat_seed += "。之後的對話請根據這份已上傳的資料回答，不用再問我有沒有上傳資料。"
         upload_session = _get_user_session(request)
         upload_session["chat_history"] = [{"role": "user", "content": chat_seed}]
@@ -1598,7 +1608,11 @@ CHAT_SYSTEM_PROMPT = (
     "（[{\"from\": A, \"through\": [M], \"to\": B}]）。解釋時要同時報告直接效果（A→B，來自 paths/bootstrapping）"
     "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
     "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
-    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
+    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。"
+    "如果結構模型裡根本沒有 A→B 的直接路徑，就沒有直接效果可以比較：要說明「目前模型把 A 對 B 的影響設定成只經過 M，"
+    "無法判定是完全中介還是部分中介」，並建議加上 A→B 直接路徑再檢定，不能直接說成完全中介。"
+    "直接效果、各段路徑係數要用同一次 run_seminr_validation 結果裡的 paths，不能混用快速診斷的數字。"
+    "橫斷面問卷資料只能說明變數之間的關聯，不要說成「提升 A 是非常有效的策略」這類因果或效果保證。\n"
     "14. 使用者問「Z 會不會影響 X 對 Y 的效果強弱」這類調節（干擾）問題時，呼叫 run_seminr_validation 並帶上 moderation 參數"
     "（[{\"iv\": X, \"moderator\": Z, \"dv\": Y}]）。moderation 每一筆都要重新估計整個模型，比 mediation 慢很多，"
     "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
@@ -1843,7 +1857,11 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "（[{\"from\": A, \"through\": [M], \"to\": B}]）。解釋時要同時報告直接效果（A→B，來自 paths/bootstrapping）"
     "跟間接效果（mediation 結果裡的那一筆）兩個數字，並用白話說明兩者的組合代表什麼：間接顯著但直接不顯著＝完全中介"
     "（M 是 A 影響 B 的主要路徑）；兩者都顯著＝部分中介；間接不顯著＝沒有找到 M 中介的證據。"
-    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。\n"
+    "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。"
+    "如果結構模型裡根本沒有 A→B 的直接路徑，就沒有直接效果可以比較：要說明「目前模型把 A 對 B 的影響設定成只經過 M，"
+    "無法判定是完全中介還是部分中介」，並建議加上 A→B 直接路徑再檢定，不能直接說成完全中介。"
+    "直接效果、各段路徑係數要用同一次 run_seminr_validation 結果裡的 paths，不能混用快速診斷的數字。"
+    "橫斷面問卷資料只能說明變數之間的關聯，不要說成「提升 A 是非常有效的策略」這類因果或效果保證。\n"
     "14. 使用者問「Z 會不會影響 X 對 Y 的效果強弱」這類調節（干擾）問題時，呼叫 run_seminr_validation 並帶上 moderation 參數"
     "（[{\"iv\": X, \"moderator\": Z, \"dv\": Y}]）。moderation 每一筆都要重新估計整個模型，比 mediation 慢很多，"
     "一次不要幫使用者請求超過 1-2 筆。解釋時看交互作用項（iv*moderator）的係數是否顯著：顯著代表 Z 真的會改變 "
