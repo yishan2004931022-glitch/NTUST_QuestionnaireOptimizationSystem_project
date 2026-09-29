@@ -105,7 +105,14 @@ with st.sidebar:
                         lines.append(f"（系統已自動建立宣告 #{result.get('declaration_id')}，作為驗證性分析的時間基準點，不用再另外宣告一次。）")
                 else:
                     lines.append("接下來可以跟我說結構路徑要怎麼設定（例如：「信任會影響有用性和易用性」），或直接說「用這個分組開始分析」。")
-                st.session_state[turns_key].append({"role": "assistant", "content": "\n".join(lines)})
+                # Consecutive bullets stay one list; everything else gets a blank line --
+                # with a single "\n", Markdown folds a sentence that follows a list into
+                # the last bullet and runs the opening sentences together.
+                content = "".join(
+                    ("\n" if l.startswith("- ") and lines[i - 1].startswith("- ") else "\n\n") + l if i else l
+                    for i, l in enumerate(lines)
+                )
+                st.session_state[turns_key].append({"role": "assistant", "content": content})
                 st.rerun()
 
     st.divider()

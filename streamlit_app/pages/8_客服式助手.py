@@ -102,7 +102,14 @@ with st.sidebar:
                     lines += [f"- {dep} ← {', '.join(indeps)}" for dep, indeps in result["structural_model"].items()]
                     if result.get("auto_declared"):
                         lines.append(f"（系統已自動建立宣告 #{result.get('declaration_id')}。）")
-                st.session_state[TURNS_KEY].append({"role": "assistant", "content": "\n".join(lines)})
+                # Consecutive bullets stay one list; everything else gets a blank line --
+                # with a single "\n", Markdown folds a sentence that follows a list into
+                # the last bullet and runs the opening sentences together.
+                content = "".join(
+                    ("\n" if l.startswith("- ") and lines[i - 1].startswith("- ") else "\n\n") + l if i else l
+                    for i, l in enumerate(lines)
+                )
+                st.session_state[TURNS_KEY].append({"role": "assistant", "content": content})
                 st.rerun()
 
     st.divider()
