@@ -1212,6 +1212,73 @@ class TestChatEndpoint:
         second_result = r.json()["tool_calls"][1]["result"]
         assert second_result["error"].startswith("你剛剛已經用完全相同的參數")
 
+    @staticmethod
+    def _fake_openai_by_model(monkeypatch, behavior):
+        """Install a fake AsyncOpenAI whose create() looks up behavior[model]:
+        an int raises a provider error with that status_code, "tool" returns
+        one set_declaration tool call, anything else is the final reply text.
+        Returns the list of models create() was called with, in order."""
+        import openai as openai_module
+
+        calls = []
+
+        class _ProviderError(Exception):
+            def __init__(self, status_code):
+                super().__init__(f"status {status_code}")
+                self.status_code = status_code
+
+        class _Completions:
+            async def create(self, **kwargs):
+                model = kwargs["model"]
+                calls.append(model)
+                spec = behavior[model]
+                if isinstance(spec, int):
+                    raise _ProviderError(spec)
+                if spec == "tool" and calls.count(model) == 1:
+                    tc = type("TC", (), {"id": "c0", "function": type("F", (), {
+                        "name": "set_declaration", "arguments": json.dumps({"structural_model": {"C2": ["C1"]}}),
+                    })()})()
+                    message = type("M", (), {"content": None, "tool_calls": [tc]})()
+                else:
+                    message = type("M", (), {"content": f"reply from {model}", "tool_calls": None})()
+                return type("Completion", (), {"choices": [type("Choice", (), {"message": message})()]})()
+
+        class FakeAsyncOpenAI:
+            def __init__(self, *a, **kw):
+                self.chat = type("Chat", (), {"completions": _Completions()})()
+
+        monkeypatch.setattr(openai_module, "AsyncOpenAI", FakeAsyncOpenAI)
+        return calls
+
+    def test_overloaded_model_falls_back_and_stays_on_fallback(self, synthetic_df, monkeypatch):
+        # Gemini's free tier regularly 503s ("model is currently experiencing
+        # high demand") or 429s per model. The next model in
+        # LLM_FALLBACK_MODELS should answer instead, and later iterations of
+        # the same tool-calling turn should go straight to it rather than
+        # re-hitting the overloaded primary every time.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setenv("LLM_FALLBACK_MODELS", "busy, backup")
+        calls = self._fake_openai_by_model(monkeypatch, {"primary": 503, "busy": 429, "backup": "tool"})
+
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake", "model": "primary"})
+        assert r.status_code == 200
+        assert r.json()["reply"] == "reply from backup"
+        assert calls == ["primary", "busy", "backup", "backup"]
+
+    def test_non_retryable_error_does_not_fall_back(self, synthetic_df, monkeypatch):
+        # A 400/401/404 is a request or config problem (bad key, retired
+        # model name) that another model won't fix -- surface it instead of
+        # silently masking it by answering from a fallback.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setenv("LLM_FALLBACK_MODELS", "backup")
+        calls = self._fake_openai_by_model(monkeypatch, {"primary": 404, "backup": "reply"})
+
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake", "model": "primary"})
+        assert r.status_code == 500
+        assert calls == ["primary"]
+
     def test_trim_tool_result_for_llm_strips_respondent_list(self):
         # A 185-respondent dataset's per-row L1 breakdown alone measured
         # ~9000 tokens serialized -- large enough to trip a provider's

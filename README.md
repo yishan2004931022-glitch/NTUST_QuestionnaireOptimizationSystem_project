@@ -128,6 +128,8 @@ LLM_API_KEY=sk-...
 
 - `provider` 只接受 `openai`、`anthropic`
 - 若呼叫端未帶 `api_key`，後端會 fallback 成 guardrailed 建議，不會中斷
+- Gemini 免費 API（OpenAI 相容端點）：`LLM_PROVIDER=openai`、`LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`、`LLM_MODEL=gemini-3-flash-preview`
+- `LLM_FALLBACK_MODELS`（選填，逗號分隔）：主模型回 429（頻率/額度上限）或 5xx（例如 Gemini 的「模型目前需求量過高」503）時，依序改用這些備用模型；同一輪工具呼叫之後會留在接手的模型上。僅 `openai` provider 路徑支援
 
 ### /analyze/efa
 

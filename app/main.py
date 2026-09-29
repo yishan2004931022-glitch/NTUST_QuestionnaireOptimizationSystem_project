@@ -825,9 +825,8 @@ async def _call_llm(provider: str, api_key: str, model: str, system_prompt: str,
     if provider == "openai":
         from openai import AsyncOpenAI as OpenAI
         client = OpenAI(api_key=api_key or "", base_url=base_url or None)
-        req_model = model or "gpt-4o-mini"
-        completion = await client.chat.completions.create(
-            model=req_model,
+        completion, _ = await _openai_create_with_fallback(
+            client, _llm_model_chain(model or "gpt-4o-mini"),
             temperature=float(temperature),
             max_tokens=int(max_tokens),
             response_format={"type": "json_object"},
@@ -2474,9 +2473,47 @@ def _friendly_llm_error(exc: Exception) -> str:
     never forward str(exc) to the client; log it server-side instead."""
     logger.warning("LLM call failed: %s", exc)
     status = getattr(exc, "status_code", None)
-    if status in (429, 413):
-        return "目前這段對話內容有點多，AI 一次讀不完（LLM 服務的流量/長度限制）。建議開新的對話重新開始，或把問題拆成比較短的幾句話再試一次。"
+    if status == 413:
+        return "目前這段對話內容有點多，AI 一次讀不完（LLM 服務的長度限制）。建議開新的對話重新開始，或把問題拆成比較短的幾句話再試一次。"
+    if status == 429:
+        return "AI 服務的使用頻率或額度到上限了（免費方案每分鐘可呼叫的次數有限），請等一分鐘左右再試一次。"
     return "LLM 服務暫時無法回應，請稍後再試一次；如果一直發生，麻煩告訴系統管理員。"
+
+
+# Provider-side "try again later" statuses worth retrying on a different
+# model: 429 (per-model rate/quota limit -- Gemini's free tier counts it per
+# model, so another model usually still has headroom) and 5xx (Gemini's
+# "model is currently experiencing high demand" is a 503). Anything else
+# (400/401/404...) is a request/config problem another model won't fix.
+FALLBACK_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _llm_model_chain(primary: str) -> List[str]:
+    """primary, then LLM_FALLBACK_MODELS (comma-separated) in order, deduped."""
+    chain = [primary]
+    for m in os.environ.get("LLM_FALLBACK_MODELS", "").split(","):
+        m = m.strip()
+        if m and m not in chain:
+            chain.append(m)
+    return chain
+
+
+async def _openai_create_with_fallback(client, models: List[str], **kwargs):
+    """chat.completions.create on models[0], falling through the rest on a
+    FALLBACK_STATUSES error. Returns (completion, model_used); callers pass
+    model_used back as models[0] on later calls in the same turn so a
+    multi-step tool loop stays on the model that is actually answering
+    instead of re-hitting the overloaded one every iteration."""
+    last_exc = None
+    for m in models:
+        try:
+            return await client.chat.completions.create(model=m, **kwargs), m
+        except Exception as e:
+            if getattr(e, "status_code", None) not in FALLBACK_STATUSES:
+                raise
+            logger.warning("LLM model %s unavailable (%s), trying next fallback", m, getattr(e, "status_code", None))
+            last_exc = e
+    raise last_exc
 
 
 MAX_CHAT_TOOL_ITERATIONS = 4
@@ -2525,15 +2562,16 @@ async def _call_llm_chat(
     if provider == "openai":
         from openai import AsyncOpenAI as OpenAI
         client = OpenAI(api_key=api_key or "", base_url=base_url or None)
-        req_model = model or "gpt-4o-mini"
+        models = _llm_model_chain(model or "gpt-4o-mini")
         convo = [{"role": "system", "content": system_prompt}] + list(messages)
         seen_calls = set()
 
         for _ in range(MAX_CHAT_TOOL_ITERATIONS):
-            completion = await client.chat.completions.create(
-                model=req_model, temperature=float(temperature), max_tokens=int(max_tokens),
+            completion, used = await _openai_create_with_fallback(
+                client, models, temperature=float(temperature), max_tokens=int(max_tokens),
                 tools=tools_openai, messages=convo,
             )
+            models = models[models.index(used):]
             msg = completion.choices[0].message
             if not msg.tool_calls:
                 return msg.content or "", tool_results
