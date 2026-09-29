@@ -1170,6 +1170,51 @@ class TestChatEndpoint:
         assert first["construct_dict"]["TR"][:3] == ["TR1", "TR2", "TR3"]
         assert "TR1, NOPE" in second["error"]
 
+    def test_set_declaration_creates_declaration_once_theory_is_complete(self, synthetic_df, monkeypatch):
+        # A CSV upload has no structural_model sheet, so no declaration gets
+        # auto-created at upload time. When the paths then arrive through
+        # chat, the first complete theory must become the L0 declaration --
+        # otherwise there's no confirmatory timestamp and reference-document
+        # upload (keyed on declaration_id) is refused.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        assert client.post(
+            "/reference-documents", files={"file": ("lit.txt", b"trust scale", "text/plain")},
+        ).status_code == 400
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", self._fake_llm([
+            ("set_declaration", {"expected_outcome": "TR 正向影響 PE"}),  # no paths yet -> nothing declared
+            ("set_declaration", {"structural_model": {"PE": ["TR"]}}),
+            ("set_declaration", {"structural_model": {"EE": ["TR"]}}),   # already declared -> not re-declared
+        ]))
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+        first, second, third = (tc["result"] for tc in r.json()["tool_calls"])
+        assert "declaration_id" not in first
+        declaration_id = second["declaration_id"]
+        assert "declaration_id" not in third
+        assert r.json()["declaration_id"] == declaration_id
+
+        declaration = client.get(f"/declare/{declaration_id}").json()
+        assert declaration["structural_model"] == {"PE": ["TR"]}
+        assert declaration["expected_outcome"] == "TR 正向影響 PE"
+
+        assert client.post(
+            "/reference-documents", files={"file": ("lit.txt", b"trust scale", "text/plain")},
+        ).status_code == 200
+
+    def test_set_declaration_keeps_existing_declaration(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        manual = client.post("/declare", json={
+            "measurement_model": {"TR": ["TR1", "TR2"]}, "structural_model": {"PE": ["TR"]},
+        }).json()
+        monkeypatch.setattr(main_module, "_call_llm_chat", self._fake_llm([
+            ("set_declaration", {"structural_model": {"EE": ["TR"]}}),
+        ]))
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+        assert "declaration_id" not in r.json()["tool_calls"][0]["result"]
+        assert r.json()["declaration_id"] == manual["id"]
+
     def test_repeated_identical_tool_call_is_not_re_executed(self, synthetic_df, monkeypatch):
         # If the model blindly retries the exact same failing tool call
         # instead of correcting course, the dedupe guard in _call_llm_chat

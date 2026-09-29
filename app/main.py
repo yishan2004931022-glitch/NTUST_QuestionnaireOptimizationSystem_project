@@ -1986,6 +1986,27 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
 
     if not updated:
         return {"error": "沒有帶 construct_dict、structural_model、expected_outcome、formative_constructs 或 higher_order_constructs，沒有東西可以更新"}
+
+    # Same rule as /upload's auto-declaration: the first time this session
+    # holds a complete theory (constructs + structural paths) and nothing
+    # has been declared yet, record it as the L0 declaration. Without this,
+    # a CSV upload whose paths were only ever given through chat never got
+    # a declaration_id -- no confirmatory timestamp, and reference-document
+    # upload/search (both keyed on declaration_id) refused to work. Like
+    # every declaration it's immutable: later chat edits update the session
+    # only, never this row.
+    if session.get("declaration_id") is None and session.get("construct_dict") and session.get("chat_structural_model"):
+        declaration = audit_db.create_declaration(
+            _resolve_user_id(request), session["construct_dict"], session["chat_structural_model"],
+            label="自動宣告（對話中首次設定完整構面與結構路徑時建立）",
+            notes="由對話助手的 set_declaration 工具自動產生；之後在對話中的修改只更新 session，不會改寫這筆宣告。",
+            expected_outcome=session.get("expected_outcome"),
+            formative_constructs=session.get("formative_constructs"),
+            higher_order_constructs=session.get("higher_order_constructs"),
+        )
+        session["declaration_id"] = declaration["id"]
+        updated["declaration_id"] = declaration["id"]
+        updated["declaration_created_at"] = declaration["created_at"]
     return {"success": True, **updated}
 
 
@@ -2722,6 +2743,7 @@ async def chat(request: Request, body: ChatInput):
         "tool_calls": tool_results,
         "construct_dict": session.get("construct_dict"),
         "structural_model": session.get("chat_structural_model"),
+        "declaration_id": session.get("declaration_id"),
     }
 
 
@@ -2787,6 +2809,7 @@ async def chat_staged(request: Request, body: ChatInput):
         "tool_calls": tool_results,
         "construct_dict": session.get("construct_dict"),
         "structural_model": session.get("chat_structural_model"),
+        "declaration_id": session.get("declaration_id"),
     }
 
 

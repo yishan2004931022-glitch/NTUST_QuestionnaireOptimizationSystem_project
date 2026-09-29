@@ -171,6 +171,8 @@ def _render_tool_call(name: str, result: dict) -> None:
             if result.get("structural_model"):
                 st.caption("已更新結構路徑宣告")
                 st.json(result["structural_model"])
+            if result.get("declaration_id"):
+                st.info(f"已建立宣告 #{result['declaration_id']}（{result.get('declaration_created_at', '')}），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告。")
         elif name == "run_full_pipeline":
             render_data_quality_caption(result.get("data_quality"))
             if result.get("measurement"):
@@ -220,4 +222,6 @@ if prompt:
             st.session_state["construct_dict"] = answer["construct_dict"]
         if answer.get("structural_model"):
             st.session_state["declared_structural_model"] = answer["structural_model"]
+        if answer.get("declaration_id"):
+            st.session_state["declaration_id"] = answer["declaration_id"]
     st.rerun()

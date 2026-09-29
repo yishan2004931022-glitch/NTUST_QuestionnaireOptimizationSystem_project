@@ -111,7 +111,7 @@
 | 1 | 展開「檔案格式說明」 | 格式規則與範例（見 3.3） | — |
 | 2 | 上傳 CSV / XLSX | 等待「上傳並解析中...」→ 聊天室出現一則助手訊息：「✅ 已上傳『檔名』：N 筆資料、M 個欄位」＋每個構面的題項清單；檔案附結構路徑時再列出路徑，並說明「這組路徑已經直接生效」「系統已自動建立宣告 #id」；沒有路徑時提示「接下來可以跟我說結構路徑要怎麼設定」 | `POST /upload`（見 4.2）。這則訊息是**前端直接組出來的**，不經過 LLM，所以馬上出現、不花額度 |
 | 3 | 看側邊欄 | 構面／結構路徑圖；每個構面一個節點，題項列在節點裡；中文正常顯示 | `POST /diagram`（`include_png=true`），依模型內容雜湊快取，模型沒變就不重抓 |
-| 4 | 說明結構路徑（檔案已附可略過） | AI 回覆設定了哪些路徑；聊天泡泡下方出現一個框：「已更新結構路徑宣告」＋JSON；側邊欄架構圖自動畫出箭頭 | 工具 `set_declaration` |
+| 4 | 說明結構路徑（檔案已附可略過） | AI 回覆設定了哪些路徑；聊天泡泡下方出現一個框：「已更新結構路徑宣告」＋JSON；這個 session 還沒有宣告時，框裡再出現「已建立宣告 #id（時間），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告」；側邊欄架構圖自動畫出箭頭 | 工具 `set_declaration`；第一次湊齊構面＋路徑時自動寫入資料庫宣告 |
 | 5 | 「開始分析」 | AI 的白話摘要，下面接著工具結果框：L1 一行（「資料品質（L1）：14 / 185 份樣本被標記需複查」）、L2 指標卡（構面數、AVE 過關 x/y、α 過關 x/y）＋每個構面的 α/AVE/CR 表＋低負荷題項警示、L3 路徑表（β、t、p、🟢/🔴）＋可展開的 VIF 與 R² | 工具 `run_full_pipeline` |
 | 6 | 進階提問（見 3.4） | AI 解讀＋對應結果框 | 工具 `run_seminr_validation`、`run_ipma`、`search_reference_documents` |
 | 7 | 要求重跑優化 | Stage A 通過／未通過橫幅與構面明細；Stage B 三張指標卡（原始已顯著、搜尋後達顯著、未能顯著）＋每條路徑的狀態；「原始 JSON（除錯用）」展開區；「審計紀錄 #id」 | 工具 `rerun_optimization` |
@@ -160,7 +160,7 @@
 
 - **欄位用「構面 - 題目」命名**，AI 才能討論題目內容；否則只能講代號。
 - **一次講清楚依變數與自變數**，例如「A 受 B、C 影響」，比「A 由 B、C 組成」清楚（後者可能被理解成題項）。
-- **Excel 附 `structural_model` 工作表**，可以同時省去說明路徑、並自動建立宣告（這也是文獻搜尋能用的前提，見 14）。
+- **Excel 附 `structural_model` 工作表**，可以省去說明路徑，上傳當下就建立宣告。只上傳 CSV 也沒關係：在對話裡第一次說清楚路徑時，系統會自動建立宣告，之後就能上傳與搜尋文獻。
 - **免費 LLM 額度有限**：每模型每分鐘約 5 次請求，一輪對話可能用掉 2–4 次，連續快問容易撞上限，等一分鐘即可。
 - **寫進論文的數字**：Python 快速版負責探索；定案後請 AI「用 R 完整版驗證」（`run_seminr_validation`）或到「測量結構診斷」頁勾選 R 完整版。
 
@@ -280,7 +280,7 @@ seen_calls = {}
 | 前置 | 有上傳資料時才驗證題項 |
 | 處理步驟 | ① 題項被黏成一個字串（`"SI1, SI2, SI3"`）且每段都是真實欄位 → 拆開（分隔符 `, ， 、 ; ；`）② 題項不在資料欄位中 → 回錯誤、**整筆不套用**；若不存在的名稱其實是構面名稱，錯誤訊息附提示「請放進 structural_model」③ 高階構面：維度必須是已知構面、至少 2 個、不能自我引用 ④ 與 session 既有宣告**合併**（不是覆蓋） |
 | 寫入 | session 的 `construct_dict`、`chat_structural_model`、`expected_outcome`、`formative_constructs`、`higher_order_constructs` |
-| 注意 | **不會**寫進資料庫 `declarations` 表，也不會產生新的 `declaration_id`（見 14） |
+| 自動宣告 | 這個 session **還沒有** `declaration_id`，且處理完後同時有構面與結構路徑時，呼叫 `audit_db.create_declaration()` 寫入資料庫（連同當下的預期結果、形成性與高階構面），把新 ID 存進 session，回傳 `declaration_id` 與 `declaration_created_at`。已經有宣告（上傳時自動建立或 `/declare` 手動建立）就不會再建。宣告不可修改：之後在對話中的調整只更新 session，不會改寫這筆宣告 |
 | 回傳 | `{success: true, 有更新的欄位…}` 或 `{error}` |
 
 ### 5.2 `run_full_pipeline` — L1＋L2＋L3 一次跑完
@@ -405,7 +405,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 | `demographic_columns` | `/upload` | 單一變數欄位 |
 | `chat_structural_model` | `/upload`（檔案帶路徑）、`set_declaration` | 結構路徑 |
 | `expected_outcome`、`formative_constructs`、`higher_order_constructs` | `set_declaration` | 其他宣告 |
-| `dataset_id`、`declaration_id` | `/upload` | 資料庫 ID |
+| `dataset_id`、`declaration_id` | `/upload`；`declaration_id` 也可能由 `set_declaration` 自動宣告寫入 | 資料庫 ID |
 | `chat_history` | `/upload`（種子）、`/chat` | `{role, content}` 純文字對話，不含工具中間訊息 |
 | `last_pipeline_result` | 工具 | 最近一次 L1–L4 結果，給摘要用 |
 | `optimized_construct_dict` | `rerun_optimization` | Stage A 純化後的構面 |
@@ -564,7 +564,7 @@ AI 依規則 6 必須在回覆裡照實說明失敗與原因。
 |---|---|
 | `test_chat_requires_api_key`、`test_chat_rejects_empty_message` | 請求驗證 |
 | `test_upload_seeds_chat_history_so_first_message_has_grounding`、`test_reupload_replaces_chat_history_not_appends` | 上傳種子訊息 |
-| `test_set_declaration_merges_not_overwrites`、`…_rejects_unknown_columns`、`…_hints_when_construct_names_used_as_items`、`…_splits_items_joined_into_one_string` | 宣告工具 |
+| `test_set_declaration_merges_not_overwrites`、`…_rejects_unknown_columns`、`…_hints_when_construct_names_used_as_items`、`…_splits_items_joined_into_one_string`、`…_creates_declaration_once_theory_is_complete`、`…_keeps_existing_declaration` | 宣告工具（含自動宣告） |
 | `test_repeated_identical_tool_call_is_not_re_executed` | 重複呼叫攔截 |
 | `test_overloaded_model_falls_back_and_stays_on_fallback`、`test_non_retryable_error_does_not_fall_back` | 自動換模型 |
 | `test_trim_tool_result_for_llm_strips_respondent_list`、`…_strips_stage_b_drop_log`、`TestTrimSeminrResultForLLM` | 結果瘦身 |
@@ -581,7 +581,7 @@ AI 依規則 6 必須在回覆裡照實說明失敗與原因。
 
 | 限制 | 影響 | 建議 |
 |---|---|---|
-| 對話裡 `set_declaration` 只更新 session，不寫進資料庫宣告表、不產生 `declaration_id` | 只上傳 CSV、靠對話設定路徑時，沒有宣告 ID → **文獻搜尋與文獻上傳不能用**；也沒有驗證性分析的時間戳記 | 用 XLSX 附 `structural_model` 工作表（上傳即自動宣告），或先在「上傳」頁附結構路徑 `.txt` |
+| 資料庫宣告只記錄第一次湊齊的理論 | 之後在對話中修改構面或路徑，分析會用新設定，但驗證性分析的基準點仍是第一筆宣告（宣告刻意不可修改）；第一筆宣告之後才補充的預期結果、形成性或高階構面，也不會補寫進去 | 想以新理論為基準時，用 `/declare` 另建一筆宣告；稽核紀錄會保留先後順序 |
 | 重新上傳會清空後端 session（只保留 `declaration_id`） | 之前在對話裡設定的結構路徑、預期結果、形成性／高階構面、對話紀錄都會消失（這是刻意的：新資料不該默默套用舊設定） | 畫面會插入分隔線說明哪些設定已清除、側邊欄舊路徑會被清掉；需要時重新跟 AI 說明設定 |
 | 快速版用 AVE/α 判斷形成性構面 | `run_full_pipeline` 會顯示形成性構面「未通過」 | AI 會依 `formative_constructs_note` 說明；請改用 R 版 |
 | Python 版 bootstrap 未固定亂數種子 | p 值貼近 0.05 的路徑，每次結論可能不同（實測 TRU→ATT：0.050／0.060） | 論文數字用 R 版或提高 bootstrap 次數 |
