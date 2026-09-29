@@ -1,414 +1,709 @@
 # Survey Co-Pilot — 完整系統技術報告
 
-> 撰寫日期：2026-09-23　涵蓋範圍：整個系統（L0-L6 統計核心 + LLM 對話助理 + 8 階段功能路線圖）
-
-本文件是目前為止最完整的一份系統說明，整合並取代 `ARCHITECTURE.md`／`PROFESSOR_REPORT.md`／`DEVELOPMENT_LOG.md` 三份文件中仍然正確的內容，並補上這三份文件都還沒涵蓋的 LLM 對話助理層與 8 階段功能路線圖（形成性測量、二階構面等）。三份舊文件保留不刪，但技術細節請以本文件為準。
+> 最後更新：2026-09-29　涵蓋範圍：整體系統技術架構、使用者體驗 pipeline、技術 pipeline（L0–L6）、LLM 對話助理、8 階段功能路線圖、部署與本機開發
+>
+> 本文件是系統的**唯一完整說明**，技術細節一律以本文件為準。`ARCHITECTURE.md`／`PROFESSOR_REPORT.md` 部分內容已過時，保留作歷史參考；`DEVELOPMENT_LOG.md` 保存決策歷程；`README.md` 是安裝與 API 快速手冊。
 
 ---
 
 ## 目錄
 
 1. [系統定位與核心設計原則](#1-系統定位與核心設計原則)
-2. [整體架構圖](#2-整體架構圖)
-3. [L0–L6 分層架構](#3-l0l6-分層架構)
-4. [雙引擎設計：Python 近似版 vs. R/seminr 完整版](#4-雙引擎設計)
-5. [完整 API 端點清單](#5-完整-api-端點清單)
+2. [整體技術架構](#2-整體技術架構)
+3. [使用者體驗 Pipeline](#3-使用者體驗-pipeline)
+4. [技術 Pipeline：每一步後端實際做了什麼](#4-技術-pipeline每一步後端實際做了什麼)
+5. [雙引擎設計：Python 近似版 vs. R/seminr 完整版](#5-雙引擎設計)
 6. [LLM 對話助理架構](#6-llm-對話助理架構)
-7. [資料庫結構](#7-資料庫結構)
-8. [R 整合層細節](#8-r-整合層細節)
-9. [8 階段功能路線圖](#9-8-階段功能路線圖)
-10. [前端（Streamlit）](#10-前端streamlit)
-11. [部署架構](#11-部署架構)
-12. [已知限制與刻意排除的範疇](#12-已知限制與刻意排除的範疇)
+7. [資料流與儲存](#7-資料流與儲存)
+8. [完整 API 端點清單](#8-完整-api-端點清單)
+9. [R 整合層細節](#9-r-整合層細節)
+10. [8 階段功能路線圖](#10-8-階段功能路線圖)
+11. [前端（Streamlit）頁面一覽](#11-前端streamlit頁面一覽)
+12. [部署與本機開發](#12-部署與本機開發)
+13. [已知限制與刻意排除的範疇](#13-已知限制與刻意排除的範疇)
 
 ---
 
 ## 1. 系統定位與核心設計原則
 
-Survey Co-Pilot 是一套 PLS-SEM（偏最小平方法結構方程模型）問卷診斷與優化系統，目標是「處理各種不同的問卷，都能精準正確地提供優化建議」。系統不是單純算統計數字的工具，而是把三篇方法論文獻的建議直接寫成程式碼層級的強制規則：
+Survey Co-Pilot 是一套 **PLS-SEM（偏最小平方法結構方程模型）問卷診斷與優化系統**。使用者上傳已回收的問卷資料，系統依序做資料品質檢查、測量模型信效度、結構路徑顯著性、進階分析（HTMT、中介、調節、IPMA…）與優化建議，並提供一個 LLM 對話助理，讓不熟統計的使用者用自然語言完成整套流程。
 
-**原則一：測量模型是結構模型的硬性前提**（Hair et al., *A Primer on PLS-SEM*）
-測量模型（信度、收斂效度）沒過關，結構模型分析會被直接擋下（HTTP 403），除非使用者明確登記理由強制略過，而這個略過動作會完整寫入不可竄改的稽核紀錄。
+系統不是單純「算數字」的工具，而是把三篇方法論文獻的建議寫成**程式碼層級的強制規則**：
 
-**原則二：排除任何一筆樣本需要「統計 + 實質」雙重理由**（Curran, 2016）
-系統不會只憑一個統計影響力指標（如 Cook's Distance）就判定某筆資料有問題。L1 層用多訊號收斂偵測標記「疑似隨意作答」樣本；L4 優化引擎要排除樣本時，必須同時滿足「統計上有影響力」與「L1 已標記」兩個條件，缺一不可。
+| 原則 | 文獻 | 在系統裡的具體機制 |
+|---|---|---|
+| **一、測量模型是結構模型的硬性前提** | Hair et al., *A Primer on PLS-SEM* | 測量模型（L2）沒過關，結構分析（L3）與 IPMA 直接回傳 HTTP 403；要強制執行必須登記理由，並以「探索性」寫入稽核紀錄 |
+| **二、排除樣本需要「統計＋實質」雙重理由** | Curran, 2016 | L1 用多訊號收斂偵測疑似隨意作答；L4 要刪樣本時，必須同時「Cook's Distance 影響力大」**且**「L1 已標記」 |
+| **三、驗證性與探索性必須明確區分** | Simmons, Nelson & Simonsohn, 2011 | L0 宣告蓋時間戳記作為分界點；之後任何「搜尋顯著性」的動作都標記 `is_exploratory=1`；「預期結果」在架構上無法影響任何計算 |
 
-**原則三：驗證性與探索性分析必須明確區分**（Simmons, Nelson & Simonsohn, 2011, *False-Positive Psychology*）
-使用者必須在跑任何分析前，先用「宣告」機制記錄理論假設（構面、題項、路徑）並蓋上時間戳記，作為驗證性分析的基準點。此後任何「搜尋顯著性」的動作，都在稽核紀錄裡被明確標記為探索性（`is_exploratory=1`），與原始宣告清楚分開。
-
-這三個原則貫穿整個系統，包括後來加上的 LLM 對話助理——助理的每一條系統提示規則，幾乎都是在把這些原則翻譯成「AI 該怎麼做」的具體行為（例如：規則 10 明確禁止 AI 因為結果「不符合使用者期待」就主動觸發重新優化，這正是原則三的直接體現）。
-
----
-
-## 2. 整體架構圖
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         使用者（瀏覽器）                           │
-└───────────────────────────────┬───────────────────────────────────┘
-                                 │ HTTP
-                                 ▼
-┌─────────────────────────────────────────────────────────────────┐
-│  Streamlit 前端（streamlit_app/）— 8 個頁面                        │
-│  landing／對話助手／上傳／資料品質／測量結構診斷／                    │
-│  優化模擬器／審計歷程／情境比較／(實驗性)客服式助手                    │
-│  共用 api_client.py：session-id、渲染元件、錯誤處理                 │
-└───────────────────────────────┬───────────────────────────────────┘
-                                 │ HTTP + x-api-key
-                                 ▼
-┌─────────────────────────────────────────────────────────────────┐
-│           Python / FastAPI 主服務（app/main.py，~3000 行）          │
-│                                                                   │
-│  api_key_guard 中介層（除了 /health /docs /session/issue|revoke   │
-│  |switch 之外，每個路徑都要驗證 x-api-key）                        │
-│                                                                   │
-│  ┌─────────────┐  ┌──────────────┐  ┌───────────────────────┐   │
-│  │ L0 宣告層    │  │ L1-L3 分析    │  │ L4 優化引擎            │   │
-│  │ /declare    │  │ /analyze/*   │  │ /optimize/*           │   │
-│  └─────────────┘  └──────┬───────┘  └───────────┬───────────┘   │
-│                          │                       │               │
-│                          ▼                       ▼               │
-│              app/stats_engine.py（Python 近似引擎，~1160 行）      │
-│              cronbach / AVE / CR / cross-loadings / bootstrap /  │
-│              VIF / R² / IPMA 路徑追蹤 / L1 多訊號偵測 / Stage A-B  │
-│                          │                                       │
-│  ┌───────────────────────┴───────────────────────────────┐      │
-│  │  LLM 對話助理層（/chat, /chat/staged）                    │      │
-│  │  CHAT_TOOLS_OPENAI(6) / STAGED_CHAT_TOOLS_OPENAI(8)     │      │
-│  │  _call_llm_chat：OpenAI / Anthropic 雙分支              │      │
-│  │  （Groq／Gemini 透過 base_url 假裝成 OpenAI 相容端點）    │      │
-│  │  _inprocess_sessions（記憶體內 session）                 │      │
-│  └──────────────────────────────────────────────────────────┘   │
-│                          │                                       │
-│              app/r_bridge.py（run_efa / run_seminr）              │
-│                          │ subprocess 呼叫（每次重啟 R）           │
-│                          ▼                                       │
-└──────────────────────────┼─────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              R 統計運算核心（r/*.R，選用、較嚴謹）                   │
-│  efa_wrapper.R  — psych::fa.parallel + fa()（EFA + 因子保留數）    │
-│  seminr_wrapper.R — seminr::estimate_pls/bootstrap_model          │
-│    HTMT / f² / Q²predict / mediation / moderation /              │
-│    formative(mode_B) / higher_composite(二階構面)                 │
-└─────────────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    SQLite（app/db.py，WAL 模式）                   │
-│  declarations（不可變）／datasets（不可變）／audit_log（只增不改）   │
-│  reference_documents（文獻，只增不改）                              │
-│  optimization_sessions／messages（L6，不可變快照+對話）              │
-│  optimization_scenarios（L6，唯一可 UPDATE 的表：模擬結果回寫）      │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-**部署時的實際容器邊界**：上圖的 FastAPI 主服務與 R 核心其實跑在**同一個 Docker 容器**內（`Dockerfile` 同時裝了 Python 與 R），R 是用 subprocess 方式被呼叫，不是獨立服務；Streamlit 前端是**另一個容器**，透過 Docker 內部 DNS（`http://api:8000`）呼叫後端。
+LLM 對話助理的 17 條系統提示規則，幾乎都是把這三個原則翻成「AI 該怎麼做」（例如規則 10 禁止 AI 因為結果不符預期就主動觸發優化，避免 p-hacking）。另外一條貫穿全系統的紀律是：**LLM 永遠不能自己產生統計數字**，所有數字都必須來自工具（真正的統計函式）的回傳結果。
 
 ---
 
-## 3. L0–L6 分層架構
+## 2. 整體技術架構
 
-| 層級 | 名稱 | 功能 | 對應原則 |
+### 2.1 架構圖
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                           使用者（瀏覽器）                               │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ HTTP
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  Streamlit 前端（streamlit_app/）                                       │
+│  首頁（含側邊欄 AI 快速問答）＋ 8 個頁面：                                │
+│  1 對話助手／2 上傳／3 資料品質／4 測量結構診斷／5 優化模擬器／            │
+│  6 審計歷程／7 情境比較／8 客服式助手（實驗）                              │
+│  api_client.py：x-session-id、x-api-key、共用渲染元件、錯誤處理           │
+│  components/ai_assistant.py：側邊欄 AI 快速問答                          │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ HTTP（x-session-id + x-api-key）
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  Python / FastAPI 主服務（app/main.py）                                 │
+│  api_key_guard 中介層：/health /docs /session/issue|revoke|switch 以外    │
+│  的路徑都要驗證 x-api-key（API_KEY 未設定時不檢查）                         │
+│                                                                        │
+│  ┌──────────┐ ┌──────────────┐ ┌─────────────┐ ┌──────────────────┐  │
+│  │ 上傳/L0   │ │ L1–L3 分析    │ │ L4 優化引擎  │ │ L6 後續優化討論    │  │
+│  │ /upload  │ │ /analyze/*   │ │ /optimize/* │ │ /optimization-*  │  │
+│  │ /declare │ │ L2 關卡 403   │ │ Stage A → B │ │ 快照/方案/模擬     │  │
+│  └──────────┘ └──────┬───────┘ └──────┬──────┘ └──────────────────┘  │
+│                      ▼                ▼                                 │
+│          app/stats_engine.py（Python 近似引擎）                          │
+│          α / AVE / CR / 交叉負荷 / bootstrap / VIF / R² /                │
+│          L1 多訊號偵測 / Stage A-B / IPMA 路徑追蹤 / 架構圖               │
+│                                                                        │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │ LLM 對話助理層（/chat、/chat/staged、L6 messages）               │    │
+│  │ _call_llm_chat：openai / anthropic 兩個分支                      │    │
+│  │   （Gemini、Groq 透過 LLM_BASE_URL 走 OpenAI 相容端點）            │    │
+│  │ 模型鏈：LLM_MODEL → LLM_FALLBACK_MODELS（429/5xx 自動換模型）       │    │
+│  │ 工具迴圈 ≤4 次、重複呼叫攔截、工具結果瘦身、thought_signature 回傳   │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                      │                                                  │
+│          app/r_bridge.py（run_efa / run_seminr，subprocess 呼叫 Rscript） │
+└──────────────────────┼─────────────────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  R 統計核心（r/*.R）                                                     │
+│  efa_wrapper.R    psych::fa.parallel + fa()                            │
+│  seminr_wrapper.R seminr::estimate_pls / bootstrap_model               │
+│    HTMT / f² / Q²predict / 中介 / 調節 / 形成性(mode_B) / 高階構面        │
+└──────────────────────────────────────────────────────────────────────┘
+                       │
+                       ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  儲存                                                                   │
+│  記憶體 session（_inprocess_sessions，依使用者分開）                       │
+│  磁碟快照（app/session_store.py → SESSION_DIR）                          │
+│  SQLite（app/db.py，WAL）：declarations / datasets / audit_log /         │
+│    reference_documents / optimization_sessions / messages / scenarios  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 元件與技術選型
+
+| 元件 | 技術 | 位置 | 說明 |
 |---|---|---|---|
-| **L0** | 研究設計宣告層 | 上傳資料前先宣告構面、題項、假設路徑，時間戳記是驗證性/探索性的分界點 | 原則三 |
-| **L1** | 資料品質層 | 多訊號收斂偵測疑似隨意作答樣本，**只診斷不刪除** | 原則二 |
-| **L2** | 測量模型層 | 信度、收斂效度、區辨效度，是否過關決定能否往下分析 | 原則一 |
-| **L3** | 結構模型層 | 路徑顯著性、解釋力、預測力等結構指標 | — |
-| **L4** | 自動優化引擎 | 分兩階段搜尋：先確保測量模型過關（Stage A），再對不顯著路徑找最小幅度合理調整（Stage B） | 原則二 |
-| **L5** | 審計與版本層 | 每一步操作的完整、不可竄改紀錄，可完整重放 | — |
-| **L6** | 後續優化討論層 | 凍結分析快照後，讓使用者與 LLM 討論候選方案，並用既有引擎正式模擬 | 原則三 |
+| 前端 | Streamlit ≥ 1.36 | `streamlit_app/` | 多頁式；所有頁面共用 `api_client.py` 的渲染元件，按鈕觸發與 AI 工具觸發的結果用同一套元件呈現 |
+| 後端 API | FastAPI + Uvicorn | `app/main.py` | 所有端點、L2 關卡、LLM 對話迴圈、session 管理 |
+| 統計引擎（快） | pandas / numpy / scipy / statsmodels | `app/stats_engine.py` | 信效度、bootstrap、L1、L4、IPMA、架構圖 DOT |
+| 統計引擎（嚴謹） | R 4.4 + seminr 2.5.0 + psych | `r/*.R`、`app/r_bridge.py` | PLS 正式演算法與進階指標 |
+| 架構圖 | Graphviz（dot）+ Noto Sans CJK | `build_model_diagram_dot` / `render_diagram_png` | 中文字型可用 `DIAGRAM_FONT` 覆寫 |
+| 資料庫 | SQLite（WAL） | `app/db.py` | 宣告、資料集、稽核、文獻、L6 |
+| LLM | OpenAI SDK / Anthropic SDK | `_call_llm_chat` | Gemini、Groq 走 OpenAI 相容端點 |
+| 部署 | Docker Compose（2 容器） | `Dockerfile`、`Dockerfile.streamlit`、`docker-compose.yml` | API 容器內含 R；前端獨立容器 |
+| CI | GitHub Actions | `.github/workflows/` | pytest（含真實 R 測試）、Docker build、真的打 LLM 的 smoke test |
 
-L6 是三份舊文件裡唯一有記錄的「進階」功能，機制是：把某一次分析結果凍結成不可變快照（`optimization_sessions`），使用者與 LLM 在這個快照的基礎上討論候選方案（`optimization_messages`），任何方案都要用既有的 `optimize_unified` 引擎正式模擬過（`optimization_scenarios`，模擬結果回寫進同一張表）才算數——LLM 本身不能生出任何統計數字。
+### 2.3 L0–L6 分層
+
+| 層級 | 名稱 | 功能 | 原則 |
+|---|---|---|---|
+| **L0** | 研究設計宣告 | 構面、題項、假設路徑、預期結果、形成性/高階構面；時間戳記是驗證性/探索性分界 | 三 |
+| **L1** | 資料品質 | 多訊號偵測疑似隨意作答，**只標記不刪除** | 二 |
+| **L2** | 測量模型 | 信度、收斂效度、區辨效度；決定能否往下 | 一 |
+| **L3** | 結構模型 | 路徑顯著性、R²、VIF、f²、Q²predict | — |
+| **L4** | 自動優化 | Stage A 純化題項 → Stage B 對不顯著路徑搜尋最小幅度的合理樣本排除 | 二 |
+| **L5** | 稽核 | 每一步操作只增不改的完整紀錄 | 三 |
+| **L6** | 後續優化討論 | 凍結快照、與 AI 討論候選方案、用既有引擎正式模擬 | 三 |
 
 ---
 
-## 4. 雙引擎設計
+## 3. 使用者體驗 Pipeline
 
-系統有**兩套平行的統計計算引擎**，這是理解「這個數字從哪來」的關鍵：
+系統提供三條使用路線。三條路線背後是**同一個後端、同一套統計引擎、同一份 session**，差別只在互動方式。使用者可以混用（例如先在對話助手上傳與分析，再去「審計歷程」頁查紀錄）。
+
+```
+             ┌─────────────── 開啟 http://localhost:8501 ───────────────┐
+             ▼                          ▼                               ▼
+   路線 A：對話助手              路線 B：分步驟頁面               路線 C：客服式助手
+   （一次說完，AI 自己挑工具）    （精靈式，一頁一步，手動控制）   （聊天，但每輪只做一步＋建議按鈕）
+```
+
+### 3.0 首頁
+
+- 顯示後端健康狀態與位址、目前 session 是否已上傳資料（「目前已上傳資料：N 筆，M 個構面」或「請從左側上傳頁面開始」）。
+- 5 步驟使用導覽（上傳 → 資料品質 → 測量結構診斷 → 優化模擬器 → 審計歷程）。
+- 除錯用的 session ID。
+- **側邊欄「💬 🤖 AI 問卷優化助手」**：可收合的快速問答框，呼叫同一個 `/chat`，跟對話助手頁共用後端對話與資料。
+
+### 3.1 路線 A：對話助手（`1_對話助手`，主要推薦）
+
+| 步驟 | 使用者動作 | 使用者看到的 | 背後發生的事 |
+|---|---|---|---|
+| 1. 準備檔案 | 看側邊欄的檔案格式說明 | 三級格式建議：① 最低限度「字母＋數字」（TR1/TR2）② 建議「構面 - 完整題目」③ 加分：Excel 多一個 `structural_model` 工作表；人口統計欄位可以直接放 | — |
+| 2. 上傳 | 側邊欄上傳 CSV / XLSX | 聊天室出現「✅ 已上傳 N 筆、M 欄」＋自動偵測的構面分組；若檔案有結構路徑，顯示讀到的路徑與「已自動建立宣告 #id」 | `/upload`：編碼偵測、構面偵測、缺失值處理、寫入 session 與 `datasets`、必要時自動建立 L0 宣告、在對話紀錄種下「已上傳」訊息 |
+| 3. 看架構圖 | — | 側邊欄出現構面／結構路徑圖（中文正常），可下載 PNG | `/diagram?include_png`，結果依內容雜湊快取，模型沒變就不重抓 |
+| 4. 說明路徑 | 例：「ATT 受 TRU、PE 影響；BI 受 ATT 影響」（檔案已附路徑可跳過） | AI 回覆說明設定了什麼 | AI 呼叫 `set_declaration`，構面名放 `structural_model`、題項放 `construct_dict` |
+| 5. 開始分析 | 「開始分析」 | 白話摘要＋表格化結果：L1 疑似異常筆數、L2 各構面 α/AVE/CR 是否通過、低負荷題項（有題目文字就引用）、L3 路徑 β/p、R²；**顯著但為負的路徑會被特別標出** | AI 呼叫 `run_full_pipeline` → L1＋L2＋L3 |
+| 6. 進階提問 | 用自然語言問 | 對應結果與白話判讀 | AI 自行挑工具（見下表） |
+| 7. 文獻依據 | 側邊欄上傳量表來源 PDF／TXT（可加備註） | 已上傳文獻清單；AI 建議刪改題前會先引用文獻原文，查不到會說「這是我的建議，不是文獻改寫」 | `/reference-documents`、工具 `search_reference_documents` |
+| 8. 重置 | 「🔄 重置對話」 | 清空對話 | `/chat/reset` |
+
+**步驟 6 常見問法 → AI 使用的工具：**
+
+| 使用者問 | 工具 | 回覆重點 |
+|---|---|---|
+| 「區別效度有沒有問題？」「這兩個構面要不要合併？」 | `run_seminr_validation`（HTMT） | 真實 HTMT 數字，門檻 0.85／0.90；沒超過就不建議合併拆分 |
+| 「ATT 有沒有中介 TE 對 BI？」 | `run_seminr_validation` + `mediation` | 同時報告直接效果與間接效果，判讀完全中介／部分中介／無中介證據 |
+| 「年齡會不會改變 A 對 B 的影響？」 | `run_seminr_validation` + `moderation` | 交互作用項是否顯著；會提醒比較慢，一次 1–2 筆 |
+| 「哪個構面該優先改善？」 | `run_ipma` | 只有「重要性高、表現低」才是優先目標；表現分數用觀察到的範圍換算 |
+| 「這個構面是形成性的」 | `set_declaration` + `run_seminr_validation` | 改用外部權重顯著性與 VIF 判斷，不用 AVE/α |
+| 「服務品質由可靠性、回應性組成」 | `set_declaration`（高階構面）+ `run_seminr_validation` | 二階構面的信度/權重描述的是一階構面之間的關係 |
+| 「幫我重跑優化，刪除比例低一點」 | `rerun_optimization` | Stage A/B 結果；**只有使用者主動要求 AI 才會重跑** |
+
+**使用者可能遇到的訊息：**
+
+| 情境 | 訊息 |
+|---|---|
+| 沒設定 LLM key | 「請提供有效的 LLM provider 與 api_key…」 |
+| 免費額度每分鐘上限（429，且所有備用模型也滿） | 「AI 服務的使用頻率或額度到上限了…請等一分鐘左右再試一次」 |
+| 對話太長（413） | 「目前這段對話內容有點多…建議開新的對話」 |
+| 供應商暫時無法服務（且備用模型也失敗） | 「LLM 服務暫時無法回應，請稍後再試一次…」 |
+| L2 沒過 | AI 照實說明哪些構面沒過、結構分析被擋下，不會假裝有結構結果 |
+| 工具呼叫失敗 | AI 必須說明哪一步失敗、原因，不能說成已完成 |
+
+### 3.2 路線 B：分步驟頁面
+
+| 頁面 | 使用者動作 | 看到的結果 |
+|---|---|---|
+| **2 上傳** | 選 CSV/XLSX；可另外上傳結構路徑 `.txt`（格式 `依變數: 自變數1, 自變數2`）；按「上傳並解析」 | 自動偵測的構面分組、從檔案讀到的結構路徑、構面架構圖；有路徑時顯示「已自動建立宣告 #id」；CSV＋`.txt` 時由前端呼叫 `/declare` 補上宣告 |
+| **3 資料品質（L1）** | 滑桿設定「至少幾個訊號同時亮起才建議複查」（1–3，預設 2）；按「執行資料品質診斷」 | 使用了哪些訊號、建議複查的樣本清單與每筆觸發的訊號 |
+| **4 測量結構診斷（L2/L3）** | 按「執行測量模型診斷」；貼上結構路徑；可勾「用 R/seminr 算完整版」「L2 沒過也要強制執行（需填理由）」；按「執行結構模型分析」 | 逐構面信效度總覽（通過/未達標）、路徑顯著性表、R²、HTMT、VIF、Q²predict、架構圖預覽；L2 沒過且沒勾 override 時顯示 403 說明 |
+| **5 優化模擬器（L4/L6）** | 按「執行統一優化搜尋」；可「套用 Stage A 純化後的構面分組到後續頁面」；切到「💬 與 AI 繼續優化（L6）」分頁：「以目前結果建立後續優化討論」→ 和 AI 討論 →「建立並模擬手動候選方案」 | Stage A 刪了哪些題、Stage B 每條路徑刪了幾筆樣本後的 p 值與狀態、L6 快照、對話、候選方案與正式模擬結果 |
+| **6 審計歷程（L5）** | 按「重新整理」；選一筆紀錄 | 每一步操作的時間、動作、是否探索性；單筆的完整參數與結果 |
+| **7 情境比較** | 選幾個優化情境 | 多個方案並排比較 |
+
+### 3.3 路線 C：客服式助手（`8_客服式助手`，實驗版）
+
+- 和路線 A 一樣用聊天，但走 `/chat/staged`：**每一輪最多執行一個分析工具**，做完就停下來講解並問要不要繼續。
+- 每輪結束後出現 1–2 個「建議下一步」按鈕。**按鈕由規則表決定，不是 AI 決定**：
+
+| 目前狀態 | 建議按鈕 |
+|---|---|
+| 還沒上傳 | （無） |
+| 已上傳、沒有結構路徑 | 「說明如何設定結構路徑」 |
+| 還沒跑 L1 | 「✅ 開始 L1：資料品質檢測」 |
+| L1 做完、還沒 L2/L3 | 「➡️ 繼續 L2/L3：測量與結構診斷」 |
+| L2 沒過 | 「哪些構面沒過關？我該怎麼處理？」 |
+| 路徑全部顯著 | 「🎉 都顯著了，幫我總結」 |
+| 有 N 條不顯著、還沒優化 | 「🔍 繼續 L4：針對 N 條不顯著路徑搜尋優化」 |
+| 優化後仍有路徑失敗 | 「調降刪除比例，更保守地重試」「這些路徑代表什麼理論意涵？」 |
+| 全部處理完 | 「🎉 都處理完了，幫我總結」 |
+
+- 結果以分頁呈現（L2／L3、Stage A／Stage B）。
+
+### 3.4 一次完整使用的範例（路線 A）
+
+1. 上傳 `survey.csv`（185 筆、39 欄）→ 自動偵測 TRU、PE、EE、SI、FC、TE、OE、EC、ATT、BI 等構面。
+2. 「結構路徑：ATT 受 TRU, PE, EE, SI, FC, TE, OE, EC 影響；BI 受 ATT 影響。開始分析。」
+3. AI 回覆（2026-09-29 實測）：14 筆疑似隨意作答；所有構面 α 0.763–0.886、AVE 0.551–0.727 全數通過；SI1、SI3、OE3 負荷量偏低（資料沒有題目文字，只能就數字判斷）；EE、SI、TE→ATT 顯著正向，ATT→BI β=0.711；**FC→ATT β=−0.254 顯著負向**，建議檢查反向題或列為意外發現；ATT R²=0.594、BI R²=0.506。
+4. 追問 HTMT、中介、IPMA…
+5. 需要時要求重跑優化 → 到「優化模擬器」建立 L6 討論與候選方案 → 到「審計歷程」查紀錄。
+
+---
+
+## 4. 技術 Pipeline：每一步後端實際做了什麼
+
+### 4.1 上傳（`POST /upload` → `stats_engine.load_data`）
+
+1. **讀檔**：CSV 或 XLSX。CSV 依序嘗試多種編碼（含 UTF-8、Big5）；Big5 必須排在 latin1/cp1252 之前，因為單位元組編碼永遠不會報錯，排前面會把中文讀成亂碼且回報成功。
+2. **構面偵測**（兩種格式**合併**使用，不是擇一）：
+   - 「構面 - 題目」：`" - "` 前面是構面、後面是題目文字（`calc_item_stems` 取 `[1]` 作為題目文字供 AI 引用）。
+   - 「字首＋數字」：`TRU1/TRU2/TRU3 → TRU`。
+   - 只有一題的群組 → 歸為 `demographic_columns`（人口統計／控制變數），不當構面，避免卡住 L2 關卡與 Stage A。
+3. **缺失值**：`dropna()`，並回報被刪掉的列數。
+4. **結構路徑**：XLSX 若有 `structural_model` 工作表（`dependent`、`independent` 兩欄，一列一條路徑）就讀取。
+5. **寫入**：
+   - 記憶體 session：DataFrame、`construct_dict`、結構路徑。
+   - 磁碟快照（`session_store.save_session`，以明確傳入的 `user_id` 定位）。
+   - `datasets` 表：檔案雜湊、列數、欄數。
+   - 若這個 session 還沒有宣告且檔案帶結構路徑 → `audit_db.create_declaration()` **自動建立 L0 宣告**（不覆蓋既有宣告）。
+   - 在 `chat_history` 與 `staged_chat_history` 種下一則「系統提示：已上傳…（檔名、筆數、欄數、構面分組）」，確保上傳後第一句話 AI 就知道有資料。
+6. **回傳**：`rows`、`columns`、`constructs`、`structural_model`、`declaration_id`、`auto_declared`。
+
+### 4.2 L0 宣告（`POST /declare` 或工具 `set_declaration`）
+
+- 欄位：`construct_dict`（構面→題項欄位）、`structural_model`（依變數構面→自變數構面）、`expected_outcome`、`formative_constructs`、`higher_order_constructs`。
+- `/declare` 寫入 `declarations` 表（不可修改），`created_at` 是驗證性/探索性分界。
+- `set_declaration` 工具的檢查（依序）：
+  1. 題項被黏成一個字串（`"SI1, SI2, SI3"`）且每段都是真實欄位 → 自動拆開（分隔符 `, ， 、 ; ；`）。
+  2. 題項不存在於資料 → 回傳錯誤、**整筆不套用**；若「不存在的題項」其實是構面名稱，錯誤訊息會提示「請放進 structural_model」。
+  3. 高階構面：`_validate_higher_order_spec` 檢查維度構面存在、至少 2 個、不能自我引用。
+  4. 通過後與 session 既有宣告**合併**（不是覆蓋）。
+- `expected_outcome` **只供敘事**：`optimize_unified`、`optimize_structural_path`、`rerun_optimization`、`calc_bootstrapping` 的函式簽章都不接受它。
+
+### 4.3 L1 資料品質（`detect_careless_responses`）
+
+| 訊號 | 判定 | 預設參數 |
+|---|---|---|
+| Mahalanobis 距離 | 全部題項的多變量距離超過卡方臨界值 | `mahalanobis_alpha=0.001` |
+| 低 IRV | 每列標準差 ≤ 全體第 5 百分位（幾乎都填同一分） | `irv_percentile=5.0` |
+| Long string | 最長連續相同答案 ≥ max(2, 題數×50%) | `long_string_ratio=0.5` |
+| 作答過快 | 有時間欄位時，落在最快 5% | `fast_response_percentile=5.0` |
+
+- `signal_count ≥ min_signals`（預設 2）→ `recommend_review=True`。
+- 輸出：`signals_used`、`total_respondents`、`flagged_count`、`flagged_indices`、逐筆 `respondents`。
+- **只標記、不刪除**；L4 Stage B 會以此作為「實質理由」的來源。
+- 逐筆 `respondents` 不會送進 LLM（見 6.4），但 API 回應與稽核紀錄保留完整版。
+
+### 4.4 L2 測量模型
+
+- **Python 快速版**（`/analyze/measurement`、`run_full_pipeline`）：
+  - Cronbach's α ≥ 0.7（`calc_cronbach`）
+  - 負荷量、AVE ≥ 0.5、CR ≥ 0.7（`calc_loadings_ave_cr`，單因子近似）
+  - 負荷量 < 0.7 的題項列入 `low_loading_flags`
+  - 交叉負荷（`calc_cross_loadings`）、疑似反向題（`calc_reverse_item_flags`）、α-if-item-deleted
+  - 只評估 ≥2 題的潛在構面
+- **L2 關卡**（`_check_l2_gate` / `_enforce_l2_gate`）：
+  1. 對每個構面跑 `optimize_measurement`（貪婪刪題：優先刪負荷 < 0.7 的題，直到 AVE ≥ 0.5 或只剩 2 題）。
+  2. 仍有構面「無可救藥」→ `/analyze/structural`、`/analyze/ipma`、`/analyze/full`、`/analyze/seminr`、`/optimize/path` 回傳 **403**。
+  3. 帶 `override_l2_gate=true` ＋ 非空 `override_reason` → 放行，並記一筆 `*_l2_override`（`is_exploratory=True`）。
+  4. 形成性構面不套用 AVE/α 判準。
+
+### 4.5 L3 結構模型（Python 快速版）
+
+- 構面分數：題項平均。
+- `calc_bootstrapping`：OLS ＋ bootstrap（對話路徑預設 300 次），輸出每條路徑的 β、樣本平均、標準差、t、p、`significant`（p < 0.05）與中文判讀。
+- `calc_vif`、`calc_r_squared`（附強度等級）。
+- `unexpected_direction_paths`：顯著但 β < 0 的路徑，AI 必須主動特別標示。
+- L2 沒過時 L3 不執行（`run_full_pipeline` 回傳說明，AI 必須照實轉達）。
+- **注意**：bootstrap 每次重抽不同，p 值貼近 0.05 的路徑結論可能在不同次執行間翻轉（實測 TRU→ATT：p=0.050／0.060）。
+
+### 4.6 R/seminr 完整版（`/analyze/seminr`、工具 `run_seminr_validation`）
+
+- `r_bridge.run_seminr()` 把資料寫成暫存 CSV，參數 JSON 序列化成 CLI 參數，以 subprocess 執行 `Rscript r/seminr_wrapper.R`；找不到 Rscript 回傳合成的 501，不拋例外。
+- `estimate_pls()`（真正的 PLS 迭代權重）＋ `bootstrap_model()`。
+- 輸出：路徑、R²、信度（α、rhoC、AVE、rhoA）、HTMT、f²、VIF、Q²predict（`predict_pls`，10-fold）、權重（只保留宣告為形成性的構面）。
+- 選填：
+  - `mediation`：`specific_effect_significance()`，直接用已 bootstrap 的模型計算
+  - `moderation`：`interaction_term(product_indicator)`，每筆重建模型並重新 bootstrap（最慢）
+  - `formative_constructs`：`composite(weights = mode_B)`
+  - `higher_order`：`higher_composite(method = two_stage)`
+- 同樣受 L2 關卡約束（會讀取請求本身帶的 `formative_constructs`）。
+
+### 4.7 IPMA（`/analyze/ipma`、工具 `run_ipma`）
+
+- 重要性：`calc_total_effects`，依 Wright's path-tracing 對結構 DAG 遞迴加總直接＋間接效果（含防循環）。
+- 表現：前因構面題項平均換算 0–100，換算基準是**資料中實際觀察到的最小／最大值**（`observed_min/observed_max`）。
+- 優先改善對象＝重要性高、表現低。
+
+### 4.8 L4 統一優化（`/optimize/full-search`、工具 `rerun_optimization` → `optimize_unified`）
+
+1. **Stage A（測量關卡）**：`optimize_measurement` 對每個構面貪婪刪題至 AVE ≥ 0.5（最少留 2 題）；任一構面救不回來 → 停止，不進 Stage B。產出 `optimized_construct_dict` 並存進 session。
+2. **基準**：用純化後的構面跑一次 bootstrap，找出不顯著路徑。
+3. **L1 標記**：`detect_careless_responses`（`require_data_quality_flag` 開啟時）。
+4. **Stage B（逐條路徑）**：`optimize_structural_path`
+   - 對該路徑的迴歸算 Cook's Distance，由大到小排序候選樣本。
+   - **只有同時在 L1 標記名單中的樣本才能刪**。
+   - 逐筆刪除並重跑 bootstrap，直到 p < 0.05 或達上限 `max_drop_ratio`（預設 10%；L6 限制 2–30%）。
+   - 每條路徑回傳 `status`（success／failed／already_significant）、`final_p`、`drop_log`。
+5. 寫稽核紀錄，`is_exploratory=1`。
+- `drop_log` 逐次紀錄不送進 LLM（6.4）。
+
+### 4.9 L6 後續優化討論
+
+| 步驟 | 端點 | 資料表 |
+|---|---|---|
+| 凍結快照（基準指標、宣告、第一次優化結果） | `POST /optimization-sessions` | `optimization_sessions`（不可變） |
+| 和 AI 討論 | `POST /optimization-sessions/{id}/messages` | `optimization_messages`（只增） |
+| 建立候選方案草稿 | `POST /optimization-sessions/{id}/scenarios` | `optimization_scenarios`（status=draft） |
+| 正式模擬 | `POST /optimization-scenarios/{id}/simulate` | 同上，回寫 result、status=simulated（全庫唯一允許 UPDATE 的表） |
+
+- 候選方案只能調整 `max_drop_ratio`（0.02–0.30）、`boot_iterations`（50–1000）、`require_data_quality_flag`。
+- 資料集或宣告與快照不一致時拒絕執行。AI 呼叫 `rerun_optimization` 的結果會自動存成候選方案。第一版不提供「套用到正式問卷」。
+
+### 4.10 L5 稽核
+
+- 每個分析、優化、宣告、對話回合都寫入 `audit_log`：`user_id`、`dataset_id`、`declaration_id`、`action`、`created_at`、`request_params`、`result_summary`、`is_exploratory`。
+- 只增不改；對話紀錄存的是**完整、未瘦身**的工具結果。
+- 查詢：`GET /audit/history`、`GET /audit/{id}`、「審計歷程」頁。
+
+### 4.11 架構圖（`POST /diagram`、`/diagram/image`）
+
+- `build_model_diagram_dot`：每個構面一個節點，題項列在節點標籤裡（不再畫成獨立子節點，避免版面爆長）。
+- `render_diagram_png`：Graphviz dot，字型預設 `Noto Sans CJK TC`（`DIAGRAM_FONT` 可覆寫）。
+- `include_png=true` 一次回傳 DOT＋PNG；前端依模型內容雜湊快取。
+
+---
+
+## 5. 雙引擎設計
 
 | | **Python 近似引擎**（`stats_engine.py`） | **R/seminr 完整引擎**（`seminr_wrapper.R`） |
 |---|---|---|
-| 觸發端點 | `/analyze/measurement`、`/analyze/structural`、`/optimize/*`（**L4 全部走這條**）、`run_full_pipeline`／`rerun_optimization` 對話工具 | `/analyze/seminr`、`run_seminr_validation` 對話工具、`/analyze/composite?weighting=pls` |
-| 潛在變數分數 | 題項簡單平均 | 真正 PLS 迭代演算法權重 |
-| Loadings/AVE/CR | 單因子 EFA 近似 | seminr 內建正式公式 |
-| 路徑顯著性 | 手寫 bootstrap 迴圈 + OLS | seminr `bootstrap_model()` |
-| 額外指標 | 無 | HTMT、f²、Q²predict、mediation、moderation、formative weights、higher-order |
-| 為什麼要分兩套 | **速度**：Stage B 對單一路徑要反覆重跑上百次迴歸 | **嚴謹**：正式寫進論文的數字要用業界標準演算法 |
+| 觸發 | `/analyze/measurement`、`/analyze/structural`、`/optimize/*`（**L4 全部**）、`run_full_pipeline`、`rerun_optimization`、`analyze_*` 工具 | `/analyze/seminr`、`run_seminr_validation`、`/analyze/composite?weighting=pls` |
+| 構面分數 | 題項平均 | PLS 迭代權重 |
+| 負荷/AVE/CR | 單因子近似 | seminr 正式公式 |
+| 路徑顯著性 | 手寫 bootstrap + OLS | `bootstrap_model()` |
+| 額外指標 | — | HTMT、f²、Q²predict、中介、調節、形成性權重、高階構面 |
+| 目的 | **速度**：Stage B 要反覆重跑上百次 | **嚴謹**：論文數字用業界標準演算法 |
 
-**實務建議**：L4 優化引擎找出的「最終構面/樣本設定」是系統最有價值的產出，但決定之後應該用 `/analyze/seminr` 針對這組**已定案**的設定重新算一次正式數字——優化引擎負責「探路」，R/seminr 負責「定案」。
+**實務建議**：Python 版負責「探路」（快速試探、L4 找方向），決定之後用 `/analyze/seminr`（或頁面上的「用 R/seminr 算完整版」）以**已定案**的設定重算正式數字。兩者方向性結論在資料正常時應一致；不一致代表落在近似誤差大的邊界。
 
-**SRMR 刻意未實作**：兩套引擎都沒有 SRMR（標準化殘差均方根）。這是刻意的方法論判斷，不是遺漏——`r/seminr_wrapper.R` 原始碼註解明確寫：「seminr 沒有內建 SRMR 函式，撰寫當下也沒有經過獨立驗證的公式可用。在跟 SmartPLS 或其他參照實作對過答案之前，不要自己刻一個 SRMR 公式——一個默默算錯的配適度指標，比完全沒有這個指標更危險。」
-
----
-
-## 5. 完整 API 端點清單
-
-### 上傳／資料
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/upload` | 上傳 CSV/XLSX，自動偵測構面與人口統計欄位；若檔案自帶結構模型工作表且尚無宣告，自動建立 L0 宣告 |
-| POST | `/session/reset` | 清除目前使用者的 session |
-| GET | `/session/info` | `{user_id, has_data, rows, constructs}` |
-| POST | `/session/switch` | 切換使用者身分（token 或 user_id） |
-
-### 宣告（L0）
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/declare` | 宣告構面/結構路徑/期待結果/形成性構面/二階構面，寫入不可變 `declarations` |
-| GET | `/declare/{id}` | 讀取單筆宣告 |
-
-### 測量／結構分析
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/analyze/measurement` | α、loadings/AVE/CR、cross-loadings、反向題偵測 |
-| POST | `/analyze/structural` | bootstrap 路徑係數、VIF、R²（L2 關卡） |
-| POST | `/analyze/ipma` | 重要性-表現分析（L2 關卡） |
-| POST | `/optimize/measurement` | 貪婪刪題演算法，儲存 `optimized_construct_dict` |
-| POST | `/analyze/full` | 測量+結構一次算完（L2 關卡） |
-| POST | `/analyze/deleted-alpha` | α-if-item-deleted 表 |
-| POST | `/analyze/composite` | 複合分數，`weighting`: simple/loading/pls |
-
-### 優化引擎
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/optimize/path` | 單一路徑 Stage B 搜尋（探索性） |
-| POST | `/optimize/full-search` | 統一 Stage A→B 引擎 |
-| POST | `/analyze/data-quality` | L1 多訊號隨意作答偵測 |
-
-### R/seminr 完整版分析
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/analyze/efa` | R `psych` 探索性因素分析 + Parallel Analysis |
-| POST | `/analyze/seminr` | 完整 PLS-SEM：HTMT/f²/路徑/R²/VIF/weights/Q²predict，選填 mediation/moderation/formative_constructs/higher_order |
-
-### 文獻依據
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/reference-documents` | 上傳 PDF/文字文獻，綁定 declaration |
-| GET | `/reference-documents` | 列出目前宣告的文獻中繼資料 |
-
-### 對話
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/chat` | 主要 tool-calling 對話迴圈 |
-| GET/POST | `/chat/history`、`/chat/reset` | 對話紀錄查詢/清除 |
-| POST | `/chat/staged` | 單步驟版對話（每輪只能呼叫一個分析工具） |
-| POST | `/chat/staged/reset` | 清除 staged 對話紀錄 |
-
-### L6 後續優化討論
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/optimization-sessions` | 凍結分析快照 |
-| GET | `/optimization-sessions/{id}` | 讀取快照+對話+方案 |
-| POST | `/optimization-sessions/{id}/scenarios` | 建立候選方案草稿 |
-| POST | `/optimization-scenarios/{id}/simulate` | 正式模擬（呼叫既有引擎） |
-| POST | `/optimization-sessions/{id}/messages` | 在快照基礎上與 LLM 討論 |
-
-### 圖表／稽核／管理
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| POST | `/diagram`、`/diagram/image` | 構面關係圖（DOT / PNG） |
-| GET | `/audit/history`、`/audit/{id}` | 稽核紀錄查詢 |
-| POST | `/session/issue`、`/session/revoke` | 核發/撤銷 API token |
-| GET | `/health` | 存活檢查 |
-
-**全域中介層**：`api_key_guard` 對除了 `/health`、`/docs`、`/redoc`、`/openapi.json`、`/session/issue`、`/session/revoke`、`/session/switch` 以外的每一條路徑，驗證 `x-api-key`/`Authorization` header 是否等於 `API_KEY` 環境變數。
+**SRMR 刻意未實作**：seminr 沒有內建，也沒有經過獨立驗證的公式；「默默算錯的配適度指標比沒有更危險」。
 
 ---
 
 ## 6. LLM 對話助理架構
 
-### 兩套並行的對話設定
+### 6.1 兩套對話設定
 
-系統有 `/chat` 與 `/chat/staged` 兩套對話介面，共用底層迴圈（`_call_llm_chat`），但系統提示與工具組不同：
+| | `/chat` | `/chat/staged` |
+|---|---|---|
+| 使用頁面 | 對話助手、首頁側邊欄快速問答 | 客服式助手（實驗） |
+| 系統提示 | `CHAT_SYSTEM_PROMPT` | `STAGED_CHAT_SYSTEM_PROMPT` |
+| 工具 | 6 個 | 7 個 |
+| 行為 | 同一輪可以呼叫多個工具 | 每輪最多一個分析工具，做完就停 |
+| 對話紀錄 | `session["chat_history"]` | `session["staged_chat_history"]` |
 
-- **`/chat`**：`CHAT_SYSTEM_PROMPT` + 6 個工具，允許同一輪呼叫多個工具，是主要的對話助手頁面使用的版本。
-- **`/chat/staged`**：`STAGED_CHAT_SYSTEM_PROMPT` + 8 個工具，強制每輪只能呼叫一個分析工具（模擬逐步精靈式 UX），只有實驗性的「客服式助手」頁面使用，不影響 `/chat` 的行為。
+**`/chat` 的 6 個工具**：`set_declaration`、`run_full_pipeline`（L1+L2+L3）、`rerun_optimization`（L4）、`search_reference_documents`、`run_seminr_validation`、`run_ipma`。
 
-### `/chat` 的 6 個工具
+**`/chat/staged` 的 7 個工具**：把 `run_full_pipeline` 拆成 `analyze_data_quality`（只 L1）與 `analyze_measurement_structural`（L2＋L3），其餘 5 個與 `/chat` 共用。
 
-1. **`set_declaration`** — 合併更新構面/結構路徑/期待結果/形成性構面/二階構面宣告
-2. **`run_full_pipeline`** — L1+L2+L3 一次跑完
-3. **`rerun_optimization`** — 重跑 Stage A/B 統一優化搜尋
-4. **`search_reference_documents`** — 在使用者上傳的文獻裡關鍵字搜尋
-5. **`run_seminr_validation`** — 完整 R/seminr 引擎，選填 mediation/moderation/formative_constructs/higher_order
-6. **`run_ipma`** — 重要性-表現分析
+### 6.2 一輪對話的完整流程（`POST /chat`）
 
-### LLM 供應商抽象層
+```
+1. 收到 {message, provider?, api_key?, model?, base_url?}
+2. 依 x-session-id 解析使用者 → 取得 session（資料、宣告、對話紀錄）
+3. 決定 provider / key / model / base_url（請求參數優先，否則讀環境變數）
+   └─ 缺 key 或 provider 不支援 → 400
+4. 把使用者訊息加入 chat_history
+5. _build_llm_messages：只送最近 8 輪（MAX_RAW_CHAT_TURNS）；
+   更早的以「固定規則」從 last_pipeline_result 產生一段摘要取代（不是再叫一次 LLM，不會幻覺數字）
+6. _call_llm_chat（openai 分支）：
+   a. models = [LLM_MODEL] + LLM_FALLBACK_MODELS
+   b. 迴圈最多 4 次（MAX_CHAT_TOOL_ITERATIONS）：
+      - _openai_create_with_fallback：依序嘗試模型；429 / 5xx → 換下一個；
+        400/401/404 → 直接拋出（設定問題，換模型也沒用）；
+        接手成功的模型成為本輪之後的首選
+      - 沒有 tool_calls → 回傳最終文字
+      - 有 tool_calls：
+          · 把 assistant 訊息（含 Gemini 的 extra_content.thought_signature）放回對話
+          · 對每個呼叫：(工具名, 參數) 已執行過 → 回「不要重試」罐頭訊息，不再執行
+                        否則 _execute_chat_tool → 真正的統計函式
+          · _trim_tool_result_for_llm：拿掉逐筆 respondents、drop_log 等大欄位再送回 LLM
+   c. 4 次用完 → 回 CHAT_TOOL_LIMIT_MESSAGE
+7. 回覆加入 chat_history；audit_log 記 chat_message（完整工具結果）
+8. 回傳 {reply, tool_calls:[{name, args, result}]} → 前端用共用元件渲染每個工具結果
+9. 例外 → _friendly_llm_error：記錄原始錯誤於伺服器 log，回給使用者中文訊息
+   （413 對話太長／429 頻率上限請等一分鐘／其他 暫時無法回應）
+```
 
-程式碼裡實際上**只有兩個分支**：`openai` 與 `anthropic`（`SUPPORTED_PROVIDERS = {"openai", "anthropic"}`）。Groq 與 Gemini 並不是獨立分支，而是透過把 `provider="openai"` 搭配自訂 `base_url` 指向 Groq／Gemini 的 OpenAI 相容端點來實現——程式碼裡有明確的 Gemini 專屬處理（`thought_signature` 回傳機制的相容性 workaround）與 Groq 專屬處理（因應其較嚴格的 TPM 限制而做的訊息裁剪邏輯）留下痕跡，證實這個設計。
+### 6.3 LLM 供應商與模型
 
-兩個分支都設有 `MAX_CHAT_TOOL_ITERATIONS=4` 的迴圈上限，並且會偵測「重複呼叫完全相同的工具+參數」直接回傳快取結果而不重新執行。任何供應商回傳的原始錯誤訊息都經過 `_friendly_llm_error` 轉譯成中性的中文訊息，**絕不把原始例外字串**（可能含帳務連結、機構 ID 等敏感資訊，Groq 的 OpenAI 相容錯誤格式尤其容易外洩）直接回傳給使用者。
+- 程式只有兩個分支：`SUPPORTED_PROVIDERS = {"openai", "anthropic"}`。
+- **Gemini**：`LLM_PROVIDER=openai`、`LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`。多輪工具呼叫必須原樣回傳 `thought_signature`，否則下一輪 400。
+- **Groq**：`LLM_BASE_URL=https://api.groq.com/openai/v1`；免費層 TPM 很低（8K），是訊息瘦身機制的起因。
+- **本機模型（Ollama）**：`LLM_BASE_URL=http://localhost:11434/v1`，`LLM_API_KEY` 任意字串；品質明顯較低，適合當備援。
+- **自動換模型**（`LLM_FALLBACK_MODELS`，逗號分隔）：只在 `openai` 分支。
+- **目前建議設定（Gemini 免費方案，2026-09 實測）**：`LLM_MODEL=gemini-3-flash-preview`、`LLM_FALLBACK_MODELS=gemini-3.8-flash,gemini-flash-lite-latest,gemini-3.1-flash-lite`。免費方案每模型每分鐘約 5 次請求，一輪對話會用掉數次；`gemini-2.5-flash` 已不開放新用戶。
+- 訂閱制方案（ChatGPT Plus、Claude Pro、Gemini 訂閱）**無法**作為後端 API 使用。
 
-### Session 模型
+### 6.4 工具結果「給人看」與「給 LLM 看」分兩份
 
-`_inprocess_sessions` 是一個模組層級的記憶體字典，每個使用者一筆，透過 `x-api-key`／`x-session-id`／`request.state.user` 依序解析身分。Session 內容包含：上傳的 DataFrame、構面/結構宣告、期待結果、形成性/二階構面宣告、對話歷史、最後一次分析結果快取等。**這個記憶體字典會在每次服務重啟時清空**；跨重啟的資料延續是靠獨立的 `app/session_store.py` 把最後一次的 DataFrame/構面設定寫到磁碟。
+| 內容 | API 回應／稽核紀錄 | 送回 LLM |
+|---|---|---|
+| L1 `respondents`（每筆一個 entry） | 完整 | 換成一行摘要字串 |
+| Stage B `drop_log`（每次刪除嘗試） | 完整 | 摘要 |
+| 反映性構面的 seminr `weights` | — | 只保留宣告為形成性的構面 |
 
-對話歷史的權杖預算管理：`_build_llm_messages` 只把最近 8 輪原始對話送給 LLM，超過時會在前面補一段用**確定性規則**（不是 LLM）從快取的分析結果產生的摘要——這是為了避免真實使用中遇到過的供應商速率限制問題（見第 9 節 Phase 1 之前的既有修復紀錄）。
+原因：185 筆的逐筆明細序列化後約 9000 tokens，會直接超過免費層單次請求上限，而且 LLM 只需要彙總數字。
 
-### 系統提示裡的安全規則（17 條，兩份提示共用）
+### 6.5 系統提示的 17 條規則（兩份提示共用精神）
 
-1. 絕不捏造統計數字——所有數字必須來自工具結果
-2. 每次工具執行完必須說明用了什麼參數，不能悄悄執行
-3. L2 擋下 L3 時要照實告知，不能假裝跑出結構結果
+1. 絕不捏造統計數字，所有數字必須來自工具結果
+2. 每次工具執行完說明做了什麼、用了什麼參數，不能悄悄執行
+3. L2 擋下 L3 時要照實告知
 4. 沒資料先請使用者上傳
-5. 嚴格區分 `construct_dict`（題項欄位名）與 `structural_model`（構面名稱），不確定就問，不能亂猜
-6. 工具失敗要先讀懂錯誤原因，不能用完全一樣的參數重試
-7. 討論低負荷題項要引用真實題目文字（`item_stems`），沒有就照實說沒有
-8. 顯著但方向為負的路徑必須主動特別標出來
-9. 建議刪除/改寫/新增題項前必須先查文獻依據；新增題項一律標記「未經真實資料驗證」
-10. **期待結果只能用於解釋結果、絕不能成為觸發重新優化的理由**——這是防止 AI 幫忙 p-hacking 的核心規則
-11. 建議合併/拆分構面前必須先取得真實 HTMT 數字，不能只憑目測
-12. IPMA 相關：重要性是總效果不是顯著性，表現分數是用觀察到的範圍換算，不是量表理論範圍
-13. 中介分析：同時報告直接效果與間接效果，判讀完全中介/部分中介/無中介證據
-14. 調節分析：一次最多 1-2 筆（因為每筆都要重跑整個模型），不能為了迎合使用者誇大不顯著結果
-15. 形成性構面：只能用權重顯著性與題項 VIF 判斷，絕不能用 AVE/α（方法論錯誤，非判準較嚴格而已）
-16. 二階構面：其信度/權重描述的是「一階構面之間」的關係非題項層級；沒有 Q²predict 是正常現象
+5. `construct_dict` 只放題項欄位、`structural_model` 只放構面名稱；不確定就問
+6. 工具失敗先讀懂原因，不能用相同參數重試；**工具回傳 error 代表那一步沒有生效，必須照實說失敗與原因，不能說成已完成；後續若沿用先前設定要講清楚**
+7. 低負荷題項要引用 `item_stems` 題目原文；沒有就說沒有
+8. 顯著但為負的路徑必須主動特別標示
+9. 刪改增題前先查文獻；新增/改寫題項一律註明「尚未經真實資料驗證」
+10. **預期結果只能用來解釋，絕不能成為觸發重新優化的理由**（防 p-hacking）
+11. 建議合併/拆分構面前必須取得真實 HTMT；沒 R 就照實說算不了
+12. IPMA：重要性是總效果不是顯著性；表現分數以觀察範圍換算
+13. 中介：同時報告直接與間接效果，判讀完全/部分/無中介
+14. 調節：一次最多 1–2 筆，不能為迎合使用者誇大不顯著結果
+15. 形成性構面：只用權重顯著性與 VIF，不用 AVE/α
+16. 二階構面：信度/權重描述一階構面之間；沒有 Q²predict 屬正常
 17. 用繁體中文回覆
+
+### 6.6 防護機制總表
+
+| 機制 | 防的是什麼 |
+|---|---|
+| 工具迴圈上限 4 次 | 無限呼叫、燒額度 |
+| 相同 (工具, 參數) 只執行一次 | 模型盲目重試失敗呼叫 |
+| 錯誤訊息內嵌修正提示（構面名放錯欄位） | 模型不知道怎麼修 |
+| 題項黏成一個字串自動拆開 | 模型格式錯誤導致整筆宣告失敗 |
+| 上傳時在對話紀錄種下「已上傳」訊息 | 上傳後第一句話 AI 以為沒資料 |
+| 只送最近 8 輪＋固定規則摘要 | 超過 token 上限 |
+| 工具結果瘦身 | 單次請求過大（413） |
+| 自動換模型 | 單一模型 503/429 |
+| `_friendly_llm_error` | 外洩 provider 原始錯誤（org id、帳務連結） |
+| `expected_outcome` 不進任何計算函式 | p-hacking |
 
 ---
 
-## 7. 資料庫結構
+## 7. 資料流與儲存
 
-SQLite（WAL 模式），除了 `optimization_scenarios` 之外，**每張表都是只能新增、不能修改或刪除**：
+### 7.1 使用者身分與 session
+
+- 前端每個瀏覽器分頁產生隨機 `x-session-id`（`api_client.session_id()`），每個請求都帶上。
+- 後端 `_resolve_user_id` 依 token／`x-session-id` 解析使用者；沒有任何標頭時所有人共用 `default`（只適合單人本機使用）。
+- 記憶體 session（`_inprocess_sessions`）與磁碟快照都以**同一個明確傳入的 `user_id`** 定位（之前兩套解析邏輯可能不一致，已統一）。
+
+### 7.2 儲存位置
+
+| 資料 | 位置 | 特性 |
+|---|---|---|
+| DataFrame、宣告、對話紀錄、最後分析結果 | 記憶體 session | 服務重啟即清空 |
+| 最後一次的資料與構面設定 | 磁碟 `SESSION_DIR`（預設 `/app/data/latest_session`） | 重啟後可延續 |
+| 宣告、資料集、稽核、文獻、L6 | SQLite `AUDIT_DB_PATH`（預設 `/app/data/audit.db`） | 見下表 |
+
+### 7.3 資料庫結構（SQLite，WAL）
 
 | 資料表 | 關鍵欄位 | 可變性 | 用途 |
 |---|---|---|---|
-| `declarations` | measurement_model, structural_model, expected_outcome, formative_constructs, higher_order_constructs | 不可變 | L0 研究設計宣告，`created_at` 是驗證性/探索性分界點 |
-| `datasets` | file_hash（內容雜湊）, row_count, column_count | 不可變 | 每次上傳的檔案版本紀錄 |
-| `audit_log` | action, request_params, result_summary, is_exploratory | **只增不改** | 每一步分析操作的完整紀錄 |
-| `reference_documents` | extracted_text, file_hash | 只增不改 | 上傳的文獻全文 |
-| `optimization_sessions` | snapshot（json） | 不可變 | L6 凍結的分析快照 |
-| `optimization_messages` | role, content | 只增不改 | L6 討論的對話紀錄 |
-| `optimization_scenarios` | constraints, result, status | **唯一可 UPDATE 的表** | 候選方案草稿→模擬後回寫結果 |
+| `declarations` | measurement_model, structural_model, expected_outcome, formative_constructs, higher_order_constructs | 不可變 | L0 宣告；`created_at` 為分界點 |
+| `datasets` | file_hash, row_count, column_count | 不可變 | 每次上傳的版本 |
+| `audit_log` | action, request_params, result_summary, is_exploratory | 只增 | 所有操作紀錄 |
+| `reference_documents` | extracted_text, file_hash | 只增 | 文獻全文（關鍵字搜尋，刻意不用向量嵌入） |
+| `optimization_sessions` | snapshot | 不可變 | L6 快照 |
+| `optimization_messages` | role, content | 只增 | L6 對話 |
+| `optimization_scenarios` | constraints, result, status | **唯一可 UPDATE** | 候選方案 draft → simulated |
 
-`optimization_scenarios` 是整個資料庫裡唯一一張允許 `UPDATE` 的表（`status` 從 `draft` 變成 `simulated`，`result` 從空值填入模擬結果），這是刻意的、有註解說明的例外，不是疏漏。
+新欄位一律用 `ALTER TABLE` 遷移模式加入，相容既有資料庫。
 
 ---
 
-## 8. R 整合層細節
+## 8. 完整 API 端點清單
+
+### 上傳／資料／session
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/upload` | 上傳 CSV/XLSX，自動偵測構面與人口統計欄位；帶結構路徑且尚無宣告時自動建立 L0 宣告 |
+| POST | `/session/reset` | 清除目前使用者的 session |
+| GET | `/session/info` | `{user_id, has_data, rows, constructs}` |
+| POST | `/session/switch` | 切換使用者身分 |
+| POST | `/session/issue`、`/session/revoke` | 核發／撤銷 token |
+
+### 宣告（L0）
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/declare` | 宣告構面/路徑/預期結果/形成性/高階構面 |
+| GET | `/declare/{id}` | 讀取單筆宣告 |
+
+### 分析（L1–L3）
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/analyze/data-quality` | L1 多訊號偵測 |
+| POST | `/analyze/measurement` | α、負荷/AVE/CR、交叉負荷、反向題 |
+| POST | `/analyze/structural` | bootstrap 路徑、VIF、R²（L2 關卡） |
+| POST | `/analyze/full` | 測量＋結構（L2 關卡） |
+| POST | `/analyze/ipma` | IPMA（L2 關卡） |
+| POST | `/analyze/deleted-alpha` | α-if-item-deleted |
+| POST | `/analyze/composite` | 複合分數（simple/loading/pls） |
+| POST | `/analyze/efa` | R psych EFA + Parallel Analysis |
+| POST | `/analyze/seminr` | 完整 PLS-SEM（L2 關卡）＋選填 mediation/moderation/formative/higher_order |
+| POST | `/analyze/llm-suggestions` | LLM 題項建議（guardrailed） |
+
+### 優化（L4）
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/optimize/measurement` | 貪婪刪題，儲存 `optimized_construct_dict` |
+| POST | `/optimize/path` | 單一路徑 Stage B（探索性） |
+| POST | `/optimize/full-search` | 統一 Stage A → B |
+
+### 文獻
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/reference-documents` | 上傳 PDF/文字文獻，綁定宣告 |
+| GET | `/reference-documents` | 列出目前宣告的文獻 |
+
+### 對話
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/chat` | 主要工具呼叫對話 |
+| GET/POST | `/chat/history`、`/chat/reset` | 對話紀錄查詢/清除 |
+| POST | `/chat/staged`、`/chat/staged/reset` | 單步驟對話 |
+
+### L6
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/optimization-sessions` | 凍結快照 |
+| GET | `/optimization-sessions/{id}` | 快照＋對話＋方案 |
+| POST | `/optimization-sessions/{id}/messages` | 與 LLM 討論 |
+| POST | `/optimization-sessions/{id}/scenarios` | 建立候選方案 |
+| POST | `/optimization-scenarios/{id}/simulate` | 正式模擬 |
+
+### 圖表／稽核／健康
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/diagram`、`/diagram/image` | 架構圖 DOT / PNG |
+| GET | `/audit/history`、`/audit/{id}` | 稽核紀錄 |
+| GET | `/health` | 存活檢查 |
+
+完整參數見 Swagger：`http://localhost:8000/docs`。
+
+---
+
+## 9. R 整合層細節
 
 ### `app/r_bridge.py`
+- `subprocess` 呼叫 `Rscript`，每次都是全新 R process（沒有常駐 R 服務）。
+- `_find_rscript()` 用 `shutil.which` 尋找；找不到回傳合成 501，由呼叫端決定是否降級。
+- `run_seminr()` 的選填參數全部有預設值，向下相容。
 
-透過 `subprocess` 呼叫 `Rscript`，每次呼叫都是全新的 R process（沒有常駐 R 服務）。`_find_rscript()` 用 `shutil.which("Rscript")` 尋找執行檔，找不到時回傳合成的 501 錯誤而不是拋例外，讓呼叫端自行決定要不要降級處理。
-
-`run_seminr()` 的所有選填參數（`mediation`、`moderation`、`formative_constructs`、`higher_order`）都會 JSON 序列化後作為 CLI 參數傳給 `r/seminr_wrapper.R`，全部有預設值，對舊呼叫端完全向下相容。
-
-### `r/seminr_wrapper.R` 裡幾個重要的、已經驗證過的技術細節
-
-- **API 版本要求**：鎖定 `seminr >= 2.5.0`。舊版的 `pls()`/`pls_model()`/`boot()` 已經被 `estimate_pls()`/`bootstrap_model()` 取代；`composite()` 直接吃題項向量（不用 `items()` 包裝）；`paths()` 一定要包在 `relationships()` 裡才會產生正確的結構模型矩陣（否則會出現「incorrect number of dimensions」錯誤）。
-- **權重欄位命名格式**：seminr 回傳的 bootstrap 權重列名格式是 `"FI1  ->  F"`（雙空格箭頭雙空格），程式碼用 `trimws()` 正規化，`bootstrapped_paths` 也是同樣格式。
-- **二階構面只能用 `higher_composite()`**：seminr 的 `higher_reflective()` 官方文件明講「目前只適用於 CBSEM，不適用於 PLS」，這個系統只呼叫 `estimate_pls()`，所以完全不用 `higher_reflective()`；`higher_composite(..., method = two_stage)`（Becker et al., 2012）同時支援反映性與形成性兩種二階構面權重模式。
-- **中介 vs. 調節的成本差異**：中介分析用 `specific_effect_significance()`，直接在**既有已經 bootstrap 過的模型**上算，不用額外跑一次 bootstrap；調節分析的 `interaction_term()` 必須在**估計當下**就是測量模型的一部分，所以每一筆調節請求都要重新建構整個模型並重新 bootstrap 一次——這是所有 seminr 功能裡最昂貴的一個，對話系統提示明確限制一次最多請求 1-2 筆。
-- **Q²predict 的限制**：用 `predict_pls(technique = predict_DA, noFolds = 10)`（10-fold 交叉驗證，不是傳統的 blindfolding），只對內生（依變數）構面的題項計算；對二階構面模型，seminr 完全沒有已發表的計算方法，程式碼用既有的 `tryCatch` 讓它優雅地回傳空結果，不會讓整個分析失敗。
+### `r/seminr_wrapper.R` 已驗證的技術細節
+- 鎖定 `seminr >= 2.5.0`：用 `estimate_pls()`／`bootstrap_model()`；`composite()` 直接吃題項向量；`paths()` 必須包在 `relationships()` 裡。
+- bootstrap 權重列名格式 `"FI1  ->  F"`（雙空格），以 `trimws()` 正規化。
+- 二階構面只能用 `higher_composite()`；`higher_reflective()` 只適用 CBSEM。
+- 中介在既有 bootstrap 模型上算；調節每筆重建＋重新 bootstrap。
+- Q²predict：`predict_pls(technique = predict_DA, noFolds = 10)`，只對內生構面題項；高階構面模型沒有已發表方法，`tryCatch` 優雅回傳空值。
 
 ### `r/efa_wrapper.R`
-
-跑 `psych::fa.parallel()` 做 Parallel Analysis 判斷建議保留的因子數，再用 `fa(rotate="oblimin", fm="minres")` 做探索性因素分析（失敗會降級到 varimax，再失敗降級到主成分分析），輸出每題的因子指派、負荷量與正負號。
+- `psych::fa.parallel()` 判斷保留因子數 → `fa(rotate="oblimin", fm="minres")`；失敗降級到 varimax，再失敗降級到主成分分析。
 
 ---
 
-## 9. 8 階段功能路線圖
+## 10. 8 階段功能路線圖
 
-以下 8 個階段是在既有 L0-L6 架構穩定之後，針對「越完整越好，可以處理各種不同問卷」這個目標陸續加上的進階 PLS-SEM 分析方法。**每一個新統計方法在寫進程式碼之前，都先查證 seminr 官方文件、用已知生成係數的合成資料實際跑過 R 驗證數字正確，再自動化成測試**——這個紀律在每一階段的 commit 訊息裡都有明確記錄。
+每個新統計方法寫進程式前，都先查證 seminr 官方文件、用已知生成係數的合成資料在 R 實際驗證，再自動化成測試。
 
 | 階段 | 內容 | 狀態 | Commit |
 |---|---|---|---|
-| 1 | 文獻依據上傳 + 期待結果宣告 | ✅ 已完成 | `c62f60b` |
-| 2 | HTMT / f² / Q²predict 接線到對話助理 | ✅ 已完成 | `0a394f7` |
-| 3 | IPMA（重要性-表現分析） | ✅ 已完成 | `1100c9d` |
-| 4 | 中介（間接效果）分析 | ✅ 已完成 | `a93d13c` |
-| 5 | 調節（交互作用）分析 | ✅ 已完成 | `6fd3081` |
-| 6 | 形成性測量模型支援 | ✅ 已完成 | `3cefe11` |
-| 7 | 多群組比較（MGA）+ 測量恆等性（MICOM） | ❌ **深入查證後決定不做** | — |
-| 8 | 二階/高階構面 | ✅ 已完成 | `88862c3` |
+| 1 | 文獻依據上傳 + 預期結果宣告 | ✅ | `c62f60b` |
+| 2 | HTMT / f² / Q²predict 接到對話助理 | ✅ | `0a394f7` |
+| 3 | IPMA | ✅ | `1100c9d` |
+| 4 | 中介分析 | ✅ | `a93d13c` |
+| 5 | 調節分析 | ✅ | `6fd3081` |
+| 6 | 形成性測量模型 | ✅ | `3cefe11` |
+| 7 | 多群組比較（MGA）+ 測量恆等性（MICOM） | ❌ 查證後決定不做 | — |
+| 8 | 二階／高階構面 | ✅ | `88862c3` |
 
-### Phase 1 — 文獻依據 + 期待結果
-
-新增 `reference_documents` 資料表與純關鍵字搜尋（刻意不用向量嵌入——論文通常只引用少數幾篇量表來源文獻，不是搜尋整個語料庫的場景）。`expected_outcome` 是**純敘事用途**：使用者描述這份問卷想驗證什麼，AI 只能用來說明「這符合/不符合預期」，絕對不能被任何決定「要不要搜尋、要不要調整」的函式讀取——`optimize_unified`／`optimize_structural_path`／`rerun_optimization`／`calc_bootstrapping` 的函式簽章完全不接受這個參數，從架構層面杜絕被拿來做 p-hacking 的可能。
-
-### Phase 2 — HTMT/f²/Q²predict 接線
-
-沒有新統計方法，純粹是把已經存在但沒接上對話系統的 seminr 輸出，透過新的 `run_seminr_validation` 工具接上——底層呼叫的是跟 `/analyze/seminr` 完全相同的函式，用真實 R 驗證過兩邊數字逐位一致。
-
-### Phase 3 — IPMA
-
-重要性用 `calc_total_effects()`（Wright's path-tracing rule，對結構模型的 DAG 做遞迴路徑追蹤，含防循環機制）算總效果（直接+間接效果加總）；表現用每個前因構面的題項平均分數換算成 0-100，換算基準是這份資料裡**實際觀察到**的最大最小值（因為系統從未要求宣告量表的理論範圍）。用真實 `survey.csv` 驗證：總效果數字與「直接 beta × 中介路徑 beta」手動相乘完全一致。
-
-### Phase 4 — 中介分析
-
-`specific_effect_significance()` 在既有的 bootstrap 模型上直接算，不必額外跑一次 bootstrap。合成資料驗證：A→M→B 鏈式生成係數 0.6/0.5，算出的間接效果與兩個直接 beta 相乘結果一致；真實資料驗證：`TE→ATT→BI` 的間接效果精確等於 `TE→ATT` 乘以 `ATT→BI` 的直接 beta。
-
-### Phase 5 — 調節分析
-
-`interaction_term(method=product_indicator)`，每筆請求都要重新估計+重新 bootstrap 整個模型（seminr 功能裡最貴的一個）。合成資料驗證：真實交互作用係數 0.4，估計出來的顯著交互作用路徑為 0.464（p<0.001），方向與量級都吻合。
-
-### Phase 6 — 形成性測量模型
-
-`composite(weights=mode_B)`，回傳外部權重顯著性 + 題項 VIF，而不是 AVE/Cronbach's α（後者對形成性構面是方法論錯誤，不只是不適用）。`optimize_measurement()` 的 L2 關卡對宣告成形成性的構面會正確略過 AVE 判斷。這一階段的驗證過程中額外抓到兩個既有 bug 並修正：`_enforce_l2_gate` 原本沒讀取 `/analyze/seminr` 請求本身帶的 `formative_constructs`，會誤擋合法請求；`weights` 欄位原本對每個反映性（mode_A）構面都會洩漏出來（因為 seminr 內部對任何模式都會算「權重」），已修正為只保留真正宣告成形成性的構面。
-
-**已知、有意保留的限制**：對話系統的快速診斷路徑（`run_full_pipeline`）背後的內聯 AVE/α 迴圈仍然不認得形成性構面，會回報「不通過」，但系統會附上 `formative_constructs_note` 說明這是判準用錯而非構面真的有問題，兩份系統提示都被明確告知要轉達這個說明。
-
-### Phase 7 — 多群組比較 + 測量恆等性（未實作）
-
-這是唯一沒有上線的階段，經過兩輪深入查證：
-
-**第一輪**：`seminr` 完全沒有 MICOM（測量恆等性檢定）函式，`tools::Rd_db()` 搜尋整個套件文件庫都找不到相關內容；`estimate_pls_mga()`（跨群組路徑係數差異檢定）本身存在且驗證正確，但發現一個 seminr 自己的限制——結構模型只有單一路徑時會直接報錯。
-
-**第二輪**：安裝 `cSEM` 套件測試其 `testMICOM()`（Henseler, Ringle & Sarstedt 2016 的排列檢定法，正式發表、標記 `[Stable]`）。正確性驗證通過（合成資料的真實不變/真實有差異兩種情境都正確判斷），但用真實公開資料（cSEM 內建的 ECSI 顧客滿意度資料集，250 人/組，5 構面標準模型）深入測試後發現**隨機分組 8 次全部因估計不收斂而失敗**，簡化成 2 構面模型才有 6/8 次成功。這代表這個統計方法本身對「每組樣本數 vs. 構面/路徑複雜度」高度敏感，在這個系統鎖定的多構面問卷情境下，很可能大多數時候都跑不出結果。權衡後判斷風險過高，決定不實作，已解除安裝 `cSEM`、刪除相關草稿程式碼，未在系統裡留下未使用的依賴。
-
-### Phase 8 — 二階/高階構面
-
-`higher_composite(method=two_stage)`（Becker et al., 2012），新增 `declarations.higher_order_constructs` 欄位（比照既有欄位的 `ALTER TABLE` 遷移模式）。Python 端新增 `_validate_higher_order_spec()`，在呼叫 R 之前先檢查維度構面名稱是否存在、至少 2 個、不能自我引用——因為 seminr 自己對抓不到的維度只會回傳一個沒有構面名稱的「subscript out of bounds」，對使用者或 AI 都不好判斷問題在哪。
-
-合成資料驗證：二階構面由兩個一階構面組成（真實負荷 0.8/0.7），二階構面影響一個結果變數（真實係數 0.5），估計出來的維度負荷/權重都顯著，路徑係數在抽樣誤差範圍內吻合，反映性與形成性兩種模式都驗證過。也確認 seminr 對二階模型沒有已發表的 Q²predict 方法，會優雅地回傳空值而不是報錯或算出錯誤數字。
+- **Phase 1**：`reference_documents` 與純關鍵字搜尋；`expected_outcome` 純敘事用途，架構上無法影響計算。
+- **Phase 2**：新工具 `run_seminr_validation`，與 `/analyze/seminr` 呼叫同一函式，數字逐位一致。
+- **Phase 3**：總效果＝路徑追蹤；以 `survey.csv` 驗證總效果與「直接 β × 中介 β」手算一致。
+- **Phase 4**：合成資料 A→M→B（0.6/0.5）驗證；真實資料 `TE→ATT→BI` 間接效果精確等於兩段 β 相乘。
+- **Phase 5**：合成資料真實交互係數 0.4，估計 0.464（p<0.001）。
+- **Phase 6**：`mode_B`；過程中修正 `_enforce_l2_gate` 沒讀請求內 `formative_constructs`、反映性構面權重外洩兩個 bug。已知限制：`run_full_pipeline` 對形成性構面仍會顯示未通過，附 `formative_constructs_note`，AI 會轉達。
+- **Phase 7**：seminr 沒有 MICOM；cSEM 的 `testMICOM()` 正確性通過，但真實 5 構面資料隨機分組 8 次全部不收斂，風險過高，決定不做且未留依賴。
+- **Phase 8**：`higher_composite(two_stage)`；合成資料（負荷 0.8/0.7、路徑 0.5）在反映性與形成性兩種模式都驗證通過。
 
 ---
 
-## 10. 前端（Streamlit）
+## 11. 前端（Streamlit）頁面一覽
 
 | 頁面 | 檔案 | 功能 |
 |---|---|---|
-| 首頁 | `app.py` | 後端健康檢查、session 摘要、5 步驟使用導覽 |
-| 對話助手 | `pages/1_對話助手.py` | 主要對話介面，驅動 `/chat` 的 tool-calling 迴圈，用共用元件渲染工具結果（不是純文字） |
-| 上傳 | `pages/2_上傳.py` | CSV/XLSX 上傳 |
-| 資料品質 | `pages/3_資料品質.py` | L1 診斷頁面 |
-| 測量結構診斷 | `pages/4_測量結構診斷.py` | L2/L3 診斷：信效度表、R²/f²/HTMT/VIF/Q² 狀態 |
-| 優化模擬器 | `pages/5_優化模擬器.py` | L4 統一優化引擎的逐步精靈式 UI |
-| 審計歷程 | `pages/6_審計歷程.py` | L5 稽核紀錄查詢 |
-| 情境比較 | `pages/7_情境比較.py` | L4/L6 多個優化情境並列比較 |
-| 客服式助手（實驗性） | `pages/8_客服式助手.py` | 驅動 `/chat/staged` 的單步驟對話變體 |
+| 首頁 | `app.py` | 後端狀態、session 摘要、使用導覽、側邊欄 AI 快速問答 |
+| 對話助手 | `pages/1_對話助手.py` | 主要對話介面（`/chat`）：上傳、檔案格式說明、文獻上傳、架構圖、工具結果渲染 |
+| 上傳 | `pages/2_上傳.py` | 上傳＋選填結構路徑 `.txt`，自動宣告 |
+| 資料品質 | `pages/3_資料品質.py` | L1，可調 `min_signals` |
+| 測量結構診斷 | `pages/4_測量結構診斷.py` | L2/L3，可切 R/seminr 完整版、override |
+| 優化模擬器 | `pages/5_優化模擬器.py` | L4 搜尋結果＋L6 與 AI 繼續優化 |
+| 審計歷程 | `pages/6_審計歷程.py` | L5 紀錄查詢 |
+| 情境比較 | `pages/7_情境比較.py` | 多方案並排 |
+| 客服式助手 | `pages/8_客服式助手.py` | `/chat/staged` 單步驟對話＋規則式建議按鈕 |
 
-所有頁面共用 `api_client.py` 的渲染元件（`render_measurement`、`render_structural`、`render_optimize_result`、`show_diagram` 等），確保按鈕觸發跟 AI 工具觸發的結果用同一套 Streamlit 元件呈現（`st.metric`/`st.expander`/`st.dataframe`），不是原始 JSON 傾印。
-
----
-
-## 11. 部署架構
-
-Docker Compose 管理兩個容器：
-
-- **`api`**：`Dockerfile` 建置，`python:3.10-slim` 基底裝 R（`r-base`/`r-base-dev`）、Graphviz（圖表渲染用）、Pandoc；Python 套件走 `requirements.txt`；R 套件（`psych`、`seminr`）透過 `Rscript -e install.packages(...)` 裝好烘進映像檔。掛載整個專案目錄（volume mount），改 R 腳本不用重建容器，改 Python 程式碼需要 `docker compose restart`。
-- **`frontend-streamlit`**：獨立輕量映像，只依賴 `streamlit_app/requirements.txt`，透過 `depends_on: api` 確保啟動順序，用 Docker 內部 DNS（`http://api:8000`）連到後端。
-
-資料庫用 SQLite，是刻意的簡化選擇（部署零額外設定成本），未來有正式量能需求可平順遷移到 PostgreSQL，不需重寫應用邏輯。
-
-**主要環境變數**：`API_KEY`（後端存取金鑰）、`LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`/`LLM_BASE_URL`（LLM 供應商設定，`LLM_BASE_URL` 是讓 `openai` provider 假裝成 Groq/Gemini 端點的機制）、`BACKEND_URL`（Streamlit 找後端的位址）、`AUDIT_DB_PATH`、`SESSION_DIR`。
+共用渲染元件（`api_client.py`）：`render_measurement`、`render_structural`、`render_optimize_stage_a/_b`、`render_optimize_result`、`render_seminr_validation`、`render_ipma`、`render_reference_search`、`render_data_quality_caption`、`show_diagram`。
 
 ---
 
-## 12. 已知限制與刻意排除的範疇
+## 12. 部署與本機開發
+
+### 12.1 Docker Compose（正式／完整環境）
+
+| 服務 | 映像 | Port | 說明 |
+|---|---|---|---|
+| `api` | `Dockerfile`（python:3.10-slim + r-base + graphviz + fonts-noto-cjk + pandoc；R 套件 psych、magrittr、seminr） | 8000 | 掛載整個專案目錄；改 R 腳本不用重建，改 Python 要 `docker compose restart` |
+| `frontend-streamlit` | `Dockerfile.streamlit` | 8501 | `BACKEND_URL=http://api:8000`（Docker 內部 DNS） |
+
+```bash
+cp .env.example .env   # 填入 LLM 設定
+docker compose up -d
+# 前端 http://localhost:8501　後端 http://localhost:8000/docs
+```
+
+### 12.2 本機開發（不用 Docker，macOS 實測）
+
+```bash
+# Python 相依
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r streamlit_app/requirements.txt pytest httpx
+# R + Graphviz + 中文字型（不需管理員權限，用 micromamba）
+micromamba create -n qos -c conda-forge r-base=4.4 r-psych r-magrittr r-jsonlite graphviz font-ttf-noto-cjk \
+  r-diagrammer r-diagrammersvg r-v8 r-dplyr r-tidyr r-readr r-igraph r-rmarkdown
+# seminr 不在 conda-forge：下載原始碼後安裝
+curl -LO https://cloud.r-project.org/src/contrib/seminr_2.5.0.tar.gz && R CMD INSTALL seminr_2.5.0.tar.gz
+# 啟動（後端不會自己讀 .env，要先載入；資料路徑改成可寫的位置）
+set -a; . ./.env; set +a
+AUDIT_DB_PATH=./data/audit.db SESSION_DIR=./data/latest_session uvicorn app.main:app --port 8000
+cd streamlit_app && BACKEND_URL=http://localhost:8000 streamlit run app.py
+```
+
+### 12.3 環境變數
+
+| 變數 | 用途 |
+|---|---|
+| `API_KEY` | 後端存取金鑰（空值＝不檢查） |
+| `LLM_PROVIDER` | `openai` 或 `anthropic` |
+| `LLM_MODEL` | 主模型 |
+| `LLM_API_KEY` | LLM 金鑰 |
+| `LLM_BASE_URL` | OpenAI 相容端點（Gemini/Groq/Ollama） |
+| `LLM_FALLBACK_MODELS` | 備用模型（逗號分隔），429/5xx 時依序使用 |
+| `BACKEND_URL` | Streamlit 找後端的位址 |
+| `AUDIT_DB_PATH` | SQLite 路徑 |
+| `SESSION_DIR` | 磁碟 session 快照目錄 |
+| `SESSION_TOKEN_TTL` | token 有效秒數 |
+| `DIAGRAM_FONT` | 架構圖字型 |
+
+`.env`、`data/` 都在 `.gitignore` 裡，**不可 commit**。
+
+### 12.4 測試與 CI
+
+- `pytest tests/`：200 個測試（`test_survey_copilot.py`＋`test_r_endpoints.py`）；有 R 時會實際呼叫 R，沒有 R 自動跳過 R 測試。
+- GitHub Actions：pytest、Docker build、`docker-api` 開機 smoke test，以及真的呼叫 LLM 的 roundtrip（模型放 repo variable `CI_LLM_MODEL`、金鑰放 secret `CI_LLM_API_KEY`；沒設定時乾淨跳過）。
+
+---
+
+## 13. 已知限制與刻意排除的範疇
 
 | 項目 | 狀態 | 說明 |
 |---|---|---|
-| SRMR | 刻意不做 | 沒有可信賴的參照公式，寧可缺一項指標也不要一個默默算錯的數字 |
-| 多群組比較 + 測量恆等性（Phase 7） | 深入查證後決定不做 | 見第 9 節，統計方法本身對真實問卷規模不夠穩定 |
-| 問卷排版與樣本代表性 | 明確排除在系統範疇外 | 屬於問卷設計/發放階段，跟本系統「分析已回收資料」的定位不同 |
-| 形成性構面在快速診斷路徑的誤判 | 已知、有文件記錄的限制 | 對話系統會主動說明是判準用錯，不是構面真的有問題 |
-| 審計歷程匯出成論文附錄格式 | 尚未實作 | 目前只能透過 API/對話介面查詢 |
-| R 呼叫方式 | 每次 subprocess 重啟 R | 目前呼叫頻率尚未達到會感知延遲的程度，未來高頻場景可能需要改成常駐 R 服務（如 `plumber`） |
+| SRMR | 刻意不做 | 沒有可信賴的參照公式 |
+| 多群組比較 + MICOM（Phase 7） | 查證後不做 | 方法本身在真實多構面問卷規模下不穩定 |
+| 形成性構面在快速診斷路徑顯示未通過 | 已知限制 | AI 會說明是判準用錯 |
+| p 值貼近 0.05 的路徑結論不穩定 | 方法特性 | Python 版 bootstrap 未固定種子；論文數字請用 R 版或提高 bootstrap 次數確認 |
+| Gemini 免費方案頻繁 503/429 | 外部限制 | 已有自動換模型；每模型每分鐘約 5 次請求 |
+| 記憶體 session 在重啟時清空 | 設計取捨 | 磁碟快照只保留最後一次資料與構面設定，對話紀錄不保留 |
+| 審計歷程匯出成論文附錄格式 | 尚未實作 | 目前只能透過頁面／API 查詢 |
+| R 每次 subprocess 重啟 | 設計取捨 | 高頻場景未來可改常駐 R 服務（如 plumber） |
+| 問卷排版與樣本代表性 | 範疇外 | 本系統只分析已回收的資料 |
 
 ---
 
-*本報告所有技術細節均直接來自程式碼（`app/main.py`、`app/db.py`、`app/r_bridge.py`、`app/stats_engine.py`、`r/*.R`、`streamlit_app/*`、`Dockerfile*`、`docker-compose.yml`）與 `git log` 的 commit 訊息，不是從舊文件轉抄——三份舊文件（`ARCHITECTURE.md`、`PROFESSOR_REPORT.md`、`DEVELOPMENT_LOG.md`）部分內容已經過時，遇到衝突時請以本文件為準。*
+*本報告所有技術細節直接來自程式碼（`app/main.py`、`app/db.py`、`app/r_bridge.py`、`app/stats_engine.py`、`r/*.R`、`streamlit_app/*`、`Dockerfile*`、`docker-compose.yml`）、測試與 `git log`，並在 2026-09-29 以真實資料與 Gemini API 實測驗證。*
