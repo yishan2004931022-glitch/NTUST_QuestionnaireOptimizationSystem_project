@@ -69,9 +69,26 @@ with st.sidebar:
             if is_error(result):
                 show_error(result)
             else:
+                # /upload replaces the whole backend session (only
+                # declaration_id carries over): anything set earlier through
+                # chat -- structural paths, expected outcome, formative /
+                # higher-order constructs -- and the LLM's chat history are
+                # gone. Mirror that here instead of leaving the old paths on
+                # the diagram and the old turns looking like they still apply.
+                if st.session_state[turns_key]:
+                    st.session_state[turns_key].append({
+                        "role": "divider",
+                        "content": (
+                            f"已重新上傳「{uploaded.name}」。先前在對話中調整的構面、結構路徑、預期結果、"
+                            "形成性與高階構面設定都已清除，AI 也不會記得上面的對話；"
+                            "以上內容只供對照，以下是新資料的分析。"
+                        ),
+                    })
                 st.session_state["construct_dict"] = result["constructs"]
                 if result.get("structural_model"):
                     st.session_state["declared_structural_model"] = result["structural_model"]
+                else:
+                    st.session_state.pop("declared_structural_model", None)
                 if result.get("declaration_id"):
                     st.session_state["declaration_id"] = result["declaration_id"]
 
@@ -178,6 +195,10 @@ if not st.session_state[turns_key]:
     st.info("請先從左側上傳問卷資料，或直接在下面開始跟我聊（例如問我這個系統能做什麼）。")
 
 for turn in st.session_state[turns_key]:
+    if turn["role"] == "divider":
+        st.divider()
+        st.info(f"🔄 {turn['content']}")
+        continue
     with st.chat_message(turn["role"]):
         if turn.get("content"):
             st.write(turn["content"])
