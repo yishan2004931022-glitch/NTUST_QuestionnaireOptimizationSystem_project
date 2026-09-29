@@ -1152,6 +1152,24 @@ class TestChatEndpoint:
         assert "structural_model" in error
         assert "TR" in error and "PE" in error
 
+    def test_set_declaration_splits_items_joined_into_one_string(self, synthetic_df, monkeypatch):
+        # Seen live on Gemini: {"SI": ["SI1, SI2, SI3"]} -- three real
+        # columns packed into one string. That failed the whole declaration
+        # as "column not found", and the model then told the user it had
+        # set the declaration anyway. Split it when every piece is a real
+        # column; a genuinely wrong name must still be reported as missing.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        monkeypatch.setattr(main_module, "_call_llm_chat", self._fake_llm([
+            ("set_declaration", {"construct_dict": {"TR": ["TR1, TR2、TR3"], "PE": ["PE1", "PE2"]}}),
+            ("set_declaration", {"construct_dict": {"TR": ["TR1, NOPE"]}}),
+        ]))
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+        first, second = (tc["result"] for tc in r.json()["tool_calls"])
+        assert first["success"] is True
+        assert first["construct_dict"]["TR"][:3] == ["TR1", "TR2", "TR3"]
+        assert "TR1, NOPE" in second["error"]
+
     def test_repeated_identical_tool_call_is_not_re_executed(self, synthetic_df, monkeypatch):
         # If the model blindly retries the exact same failing tool call
         # instead of correcting course, the dedupe guard in _call_llm_chat

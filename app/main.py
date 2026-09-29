@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from typing import Dict, List, Optional
 
@@ -1560,7 +1561,8 @@ CHAT_SYSTEM_PROMPT = (
     "也可能是在講測量題項（B、C、D 是 A 底下的題項）——如果 B、C、D 本身就是已知的構面名稱，"
     "那幾乎一定是在講結構路徑，要放進 structural_model，不要放進 construct_dict。不確定就直接問使用者，不要用工具亂猜。\n"
     "6. 工具呼叫失敗時，先讀懂錯誤訊息裡的原因再決定下一步；絕對不要用完全一樣的參數重複呼叫同一個工具——"
-    "如果修正後還是不確定要怎麼做，就停下來，直接跟使用者說卡在哪裡、需要什麼資訊，不要一直重試。\n"
+    "如果修正後還是不確定要怎麼做，就停下來，直接跟使用者說卡在哪裡、需要什麼資訊，不要一直重試。"
+    "工具回傳 error 就代表那一步沒有生效：回覆時必須照實說那一步失敗了、原因是什麼，絕對不能說成「已完成」「已設定」；如果後續步驟其實是沿用先前已經生效的設定（不是這次失敗的那一份），也要講清楚用的是哪一份設定。\n"
     "7. 講低負荷題項（low_loading_flags）時，如果工具結果裡的 item_stems 有這個題項的文字，"
     "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
@@ -1801,7 +1803,8 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "5. set_declaration 的 construct_dict 參數只能放「題項欄位名稱」（資料檔裡實際存在的欄位），不能放構面名稱；"
     "structural_model 參數只能放「構面名稱」，不確定使用者說的是題項還是構面就直接問，不要用工具亂猜。\n"
     "6. 工具呼叫失敗時，先讀懂錯誤訊息裡的原因再決定下一步；絕對不要用完全一樣的參數重複呼叫同一個工具，"
-    "卡住就直接跟使用者說卡在哪裡，不要一直重試。\n"
+    "卡住就直接跟使用者說卡在哪裡，不要一直重試。"
+    "工具回傳 error 就代表那一步沒有生效：回覆時必須照實說那一步失敗了、原因是什麼，絕對不能說成「已完成」「已設定」；如果後續步驟其實是沿用先前已經生效的設定（不是這次失敗的那一份），也要講清楚用的是哪一份設定。\n"
     "7. 講低負荷題項（low_loading_flags）時，如果工具結果裡的 item_stems 有這個題項的文字，"
     "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
@@ -1898,12 +1901,38 @@ def _coerce_bool(value, default: bool) -> bool:
     return bool(value)
 
 
+_ITEM_JOINERS = re.compile(r"[,，、;；]")
+
+
+def _split_joined_items(construct_dict: Dict, columns: set) -> Dict[str, List[str]]:
+    """LLMs sometimes pack a construct's items into one string
+    ({"SI": ["SI1, SI2, SI3"]}) instead of a list of three. Split such an
+    entry on common separators -- but only when it isn't itself a real
+    column name, and only when every piece is one, so a genuinely wrong
+    name still reaches the "not found in the data file" error untouched."""
+    fixed = {}
+    for construct, items in construct_dict.items():
+        out = []
+        for it in items if isinstance(items, list) else [items]:
+            it = str(it)
+            if it not in columns and _ITEM_JOINERS.search(it):
+                parts = [p.strip() for p in _ITEM_JOINERS.split(it) if p.strip()]
+                if parts and all(p in columns for p in parts):
+                    out.extend(p for p in parts if p not in out)
+                    continue
+            if it not in out:
+                out.append(it)
+        fixed[construct] = out
+    return fixed
+
+
 def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     new_cd = args.get("construct_dict") or {}
     new_sm = args.get("structural_model") or {}
 
     if new_cd and df is not None:
+        new_cd = _split_joined_items(new_cd, set(df.columns))
         missing = sorted({it for items in new_cd.values() for it in items if it not in df.columns})
         if missing:
             # A very common LLM mistake: the user describes a structural
