@@ -214,7 +214,7 @@ st.rerun()
 3. 決定 provider／key／model／base_url：請求參數優先，否則讀 `LLM_PROVIDER`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_BASE_URL`。缺 key 或 provider 不是 `openai`／`anthropic` → **400**。
 4. 使用者訊息加入 `chat_history`。
 5. `_build_llm_messages(history, session)` 組出要送給 LLM 的訊息（見 6.2）。
-6. `_call_llm_chat(...)`，`temperature` 預設 0.3、`max_tokens` 預設 1500。
+6. `_call_llm_chat(...)`，`temperature` 預設 0.3、`max_tokens` 預設 4096（`CHAT_MAX_TOKENS`）。原本是 1500，但 Gemini 3 的思考 token 也算在同一個上限裡，長的中文回覆常在句子中間被截斷。供應商因為到達上限而停止時（`finish_reason == "length"`／Anthropic `stop_reason == "max_tokens"`），回覆後面會加上「⚠️ 這則回覆超過長度上限，後面被截斷了。可以跟我說『繼續』，或把問題拆小一點再問。」，不會把半句話當成完整回覆顯示。
 7. 失敗：**把剛加入的使用者訊息移除**（避免對話紀錄留下沒有回覆的半輪），回 500＋`_friendly_llm_error` 的中文訊息。
 8. 成功：回覆加入 `chat_history`；寫一筆 `chat_message` 稽核紀錄；回傳回覆、完整工具結果、目前的構面與結構路徑。
 
@@ -430,7 +430,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 
 | # | 規則 | 防的是什麼 |
 |---|---|---|
-| 1 | 絕對不能自己編造統計數字，所有數字都必須來自工具結果；沒有工具結果就不講具體數字 | 幻覺數字 |
+| 1 | 絕對不能自己編造統計數字，所有數字都必須來自工具結果；沒有工具結果就不講具體數字。也不能自己補上資料裡沒有的資訊：構面代號的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷；不知道就用代號，需要時請使用者說明 | 幻覺數字；自行猜測構面全名（09-29 實測：AI 把 TE、OE、EC 自行解釋成「技術預期」「預期成果」「外部條件」） |
 | 2 | 每次工具執行完，用白話解釋結果、指出問題、給下一步建議，並講清楚執行了什麼、用了什麼參數，不能悄悄執行 | 黑箱操作 |
 | 3 | L2 沒過導致結構分析被擋下，要照實告訴使用者，不能假裝有結構結果 | 繞過方法論關卡 |
 | 4 | 還沒上傳資料就先請使用者上傳 | 空跑 |
@@ -567,6 +567,7 @@ AI 依規則 6 必須在回覆裡照實說明失敗與原因。
 | `test_set_declaration_merges_not_overwrites`、`…_rejects_unknown_columns`、`…_hints_when_construct_names_used_as_items`、`…_splits_items_joined_into_one_string`、`…_creates_declaration_once_theory_is_complete`、`…_keeps_existing_declaration` | 宣告工具（含自動宣告） |
 | `test_repeated_identical_tool_call_is_not_re_executed` | 重複呼叫攔截 |
 | `test_overloaded_model_falls_back_and_stays_on_fallback`、`test_non_retryable_error_does_not_fall_back` | 自動換模型 |
+| `test_reply_cut_off_at_token_cap_is_flagged` | 回覆被截斷時加上提示 |
 | `test_trim_tool_result_for_llm_strips_respondent_list`、`…_strips_stage_b_drop_log`、`TestTrimSeminrResultForLLM` | 結果瘦身 |
 | `test_run_full_pipeline_via_chat`、`…_blocked_by_l2_gate`、`…_without_upload_errors` | 診斷工具與 L2 關卡 |
 | `test_rerun_optimization_via_chat_is_exploratory_and_audited`、`…_clamps_out_of_range_params` | 優化工具 |

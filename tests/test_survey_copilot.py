@@ -1329,6 +1329,28 @@ class TestChatEndpoint:
         assert r.json()["reply"] == "reply from backup"
         assert calls == ["primary", "busy", "backup", "backup"]
 
+    def test_reply_cut_off_at_token_cap_is_flagged(self, synthetic_df, monkeypatch):
+        # Seen live: a long Chinese reply stopped mid-sentence at max_tokens
+        # and was shown as if complete. finish_reason == "length" must add a
+        # visible note instead.
+        import openai as openai_module
+
+        class _Completions:
+            async def create(self, **kwargs):
+                message = type("M", (), {"content": "中介效果分析：您是否想確認", "tool_calls": None})()
+                choice = type("Choice", (), {"message": message, "finish_reason": "length"})()
+                return type("Completion", (), {"choices": [choice]})()
+
+        class FakeAsyncOpenAI:
+            def __init__(self, *a, **kw):
+                self.chat = type("Chat", (), {"completions": _Completions()})()
+
+        monkeypatch.setattr(openai_module, "AsyncOpenAI", FakeAsyncOpenAI)
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        r = client.post("/chat", json={"message": "...", "provider": "openai", "api_key": "fake"})
+        assert r.json()["reply"] == "中介效果分析：您是否想確認" + main_module.TRUNCATED_REPLY_NOTE
+
     def test_non_retryable_error_does_not_fall_back(self, synthetic_df, monkeypatch):
         # A 400/401/404 is a request or config problem (bad key, retired
         # model name) that another model won't fix -- surface it instead of

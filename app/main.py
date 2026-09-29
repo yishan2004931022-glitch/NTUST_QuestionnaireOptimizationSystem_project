@@ -372,6 +372,15 @@ class CompositeInput(BaseModel):
     bootstrap: Optional[int] = 100
 
 
+# Output budget for one chat reply. 1500 routinely cut long Chinese answers
+# off mid-sentence once Gemini 3's thinking tokens (counted against the same
+# max_tokens on its OpenAI-compatible endpoint) were taken out of it.
+CHAT_MAX_TOKENS = 4096
+# Appended when the provider stops at the token cap, so a cut-off reply is
+# never shown as if it were complete.
+TRUNCATED_REPLY_NOTE = "\n\n（⚠️ 這則回覆超過長度上限，後面被截斷了。可以跟我說「繼續」，或把問題拆小一點再問。）"
+
+
 class ChatInput(BaseModel):
     message: str
     provider: Optional[str] = None
@@ -379,7 +388,7 @@ class ChatInput(BaseModel):
     model: Optional[str] = None
     base_url: Optional[str] = None
     temperature: Optional[float] = 0.3
-    max_tokens: Optional[int] = 1500
+    max_tokens: Optional[int] = CHAT_MAX_TOKENS
 
 
 class OptimizationDiscussionInput(ChatInput):
@@ -1551,7 +1560,7 @@ CHAT_SYSTEM_PROMPT = (
     "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標，"
     "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
     "規則：\n"
-    "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
+    "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷，除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
     "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。\n"
     "3. 如果測量模型沒過 L2 關卡導致結構分析被擋下，要照實告訴使用者，不能假裝有跑出結構路徑結果。\n"
     "4. 如果使用者還沒上傳資料，先請他們上傳。\n"
@@ -1797,7 +1806,7 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "1. 每次回覆最多呼叫一個分析工具（analyze_data_quality / analyze_measurement_structural / rerun_optimization / run_seminr_validation / run_ipma 五選一），"
     "絕對不要在同一次回覆裡連續呼叫兩個分析工具、也不要自己接著呼叫下一步——做完一步就停下來，"
     "用白話文講解這一步的結果，然後明確問使用者要不要繼續下一步。set_declaration 不算分析工具，需要時可以搭配其他工具一起用。\n"
-    "2. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。\n"
+    "2. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷，除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
     "3. 如果 L2 沒過導致 L3 被擋下，要照實告訴使用者，不能假裝有跑出結構路徑結果。\n"
     "4. 如果使用者還沒上傳資料，先請他們上傳。如果還沒宣告構面/結構路徑，引導使用者說明或呼叫 set_declaration。\n"
     "5. set_declaration 的 construct_dict 參數只能放「題項欄位名稱」（資料檔裡實際存在的欄位），不能放構面名稱；"
@@ -2624,7 +2633,10 @@ async def _call_llm_chat(
             models = models[models.index(used):]
             msg = completion.choices[0].message
             if not msg.tool_calls:
-                return msg.content or "", tool_results
+                reply = msg.content or ""
+                if getattr(completion.choices[0], "finish_reason", None) == "length":
+                    reply += TRUNCATED_REPLY_NOTE
+                return reply, tool_results
 
             def _tool_call_dict(tc):
                 d = {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
@@ -2673,6 +2685,8 @@ async def _call_llm_chat(
             )
             if msg.stop_reason != "tool_use":
                 text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+                if msg.stop_reason == "max_tokens":
+                    text += TRUNCATED_REPLY_NOTE
                 return text, tool_results
 
             convo.append({"role": "assistant", "content": msg.content})
@@ -2718,7 +2732,7 @@ async def chat(request: Request, body: ChatInput):
     try:
         reply, tool_results = await _call_llm_chat(
             provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session),
-            temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or 1500),
+            temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
             base_url=base_url, session=session, request=request,
         )
     except HTTPException:
@@ -2782,7 +2796,7 @@ async def chat_staged(request: Request, body: ChatInput):
     try:
         reply, tool_results = await _call_llm_chat(
             provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session),
-            temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or 1500),
+            temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
             base_url=base_url, session=session, request=request,
             system_prompt=STAGED_CHAT_SYSTEM_PROMPT,
             tools_openai=STAGED_CHAT_TOOLS_OPENAI, tools_anthropic=STAGED_CHAT_TOOLS_ANTHROPIC,
@@ -2980,7 +2994,7 @@ async def optimization_discussion_message(request: Request, optimization_session
     try:
         reply, tool_results = await _call_llm_chat(
             provider=provider, api_key=api_key, model=body.model or os.environ.get("LLM_MODEL", ""),
-            messages=messages, temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or 1500),
+            messages=messages, temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
             base_url=body.base_url or os.environ.get("LLM_BASE_URL", ""), session=session, request=request,
         )
     except Exception as exc:
