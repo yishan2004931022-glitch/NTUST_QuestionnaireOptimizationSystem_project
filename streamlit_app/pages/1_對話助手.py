@@ -14,7 +14,7 @@ ARCHITECTURE.md for the reasoning if that changes later.
 import streamlit as st
 
 from api_client import (
-    is_error, list_reference_documents, post_file, post_json, render_data_quality_caption,
+    fix_cjk_bold, is_error, list_reference_documents, post_file, post_json, render_data_quality_caption,
     render_ipma, render_measurement, render_optimize_result, render_reference_search,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
@@ -210,7 +210,7 @@ for turn in st.session_state[turns_key]:
         continue
     with st.chat_message(turn["role"]):
         if turn.get("content"):
-            st.write(turn["content"])
+            st.write(fix_cjk_bold(turn["content"]))
         for tc in turn.get("tool_calls") or []:
             _render_tool_call(tc["name"], tc.get("result", {}))
 

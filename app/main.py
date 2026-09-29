@@ -1583,7 +1583,10 @@ CHAT_SYSTEM_PROMPT = (
     "10. 工具結果裡如果有 expected_outcome（使用者原本描述的預期結果），解釋結果時要明確講「這符合/不符合你原本的預期」；"
     "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
     "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
-    "這樣做等於是在幫使用者做 p-hacking。\n"
+    "這樣做等於是在幫使用者做 p-hacking。"
+    "「下一步建議」也一樣：不能主動提議用優化搜尋（刪除樣本）讓不顯著的路徑變顯著；不顯著的路徑要照實解讀成可能的理論或測量問題，"
+    "只有使用者自己問起時，才說明這個功能以及它屬於探索性分析。回覆裡不要出現內部工具名稱（例如 rerun_optimization、run_seminr_validation），"
+    "改用使用者看得懂的說法（例如「優化搜尋」「R 完整版驗證」）。\n"
     "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
     "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
     "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
@@ -1825,7 +1828,10 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "10. 工具結果裡如果有 expected_outcome（使用者原本描述的預期結果），解釋結果時要明確講「這符合/不符合你原本的預期」；"
     "但符不符合預期，絕對不能成為你要不要呼叫 rerun_optimization、或用什麼參數呼叫它的理由——"
     "呼叫 rerun_optimization 的唯一正當理由是使用者自己主動要求重跑，不能因為結果「不是使用者想要的」就主動建議或執行優化搜尋，"
-    "這樣做等於是在幫使用者做 p-hacking。\n"
+    "這樣做等於是在幫使用者做 p-hacking。"
+    "「下一步建議」也一樣：不能主動提議用優化搜尋（刪除樣本）讓不顯著的路徑變顯著；不顯著的路徑要照實解讀成可能的理論或測量問題，"
+    "只有使用者自己問起時，才說明這個功能以及它屬於探索性分析。回覆裡不要出現內部工具名稱（例如 rerun_optimization、run_seminr_validation），"
+    "改用使用者看得懂的說法（例如「優化搜尋」「R 完整版驗證」）。\n"
     "11. 建議合併或拆分構面之前，一定要先呼叫 run_seminr_validation 取得真實 HTMT 數字，不能只憑交叉負荷量目測；"
     "HTMT 沒有超過門檻（一般是 0.85，較寬鬆的門檻是 0.90）就不能建議合併/拆分。"
     "如果這個系統環境沒有裝 R（工具回傳錯誤訊息提到 R/seminr 不可用），要照實跟使用者說沒辦法算區辨效度，不能假裝有算過。\n"
@@ -2237,7 +2243,10 @@ def _tool_exec_search_reference_documents(session: Dict, request: Request, args:
 HTMT_FLAG_THRESHOLD = 0.85  # the stricter of the two common cutoffs (0.85/0.90) in the PLS-SEM literature
 
 
-def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set] = None) -> dict:
+def _trim_seminr_result_for_llm(
+    result: dict, formative_constructs: Optional[set] = None,
+    structural_model: Optional[Dict[str, List[str]]] = None,
+) -> dict:
     """
     seminr's full output includes several fields the chat assistant either
     can't use or already has a cheaper equivalent for:
@@ -2245,8 +2254,16 @@ def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set
       (185 rows x 10 constructs = 1850 numbers) -- exactly the kind of bulk
       detail that already blew a request past Groq's TPM limit once
       (_strip_optimize_bulk_fields exists for the same reason).
-    - measurement_loadings/paths duplicate what the fast Python path
-      (convergent_validity/calc_bootstrapping) already showed this turn.
+    - measurement_loadings duplicates what the fast Python path
+      (convergent_validity) already showed this turn.
+    paths IS kept, compacted to one row per structural path: the fast path's
+    bootstrap is a different (approximate) estimator whose p-values differ
+    from seminr's -- e.g. TRU -> ATT p=0.065 fast vs. 0.11 seminr on the same
+    data -- and seminr's are the ones meant for the thesis, so dropping them
+    left the user and the LLM with no way to see the "finalize with R" result.
+    f_squared comes back from seminr as a full construct x construct matrix
+    (10 x 10 = 100 cells, 91 of them zeros for paths that don't exist); with
+    structural_model given it's cut down to the declared paths only.
     Only validity.htmt, f_squared, predictive (Q2predict), mediation
     (specific indirect effects), moderation (interaction terms), vif_items
     (indicator-level collinearity), and weights (outer weight significance,
@@ -2264,7 +2281,9 @@ def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set
     AVE/alpha for it as normal instead of mistaking it for formative output.
     """
     htmt = ((result.get("validity") or {}).get("htmt")) or {}
-    construct_count = len(htmt)
+    # seminr's HTMT matrix is triangular (one construct never appears as a
+    # row), so count every construct named on either axis.
+    construct_count = len(set(htmt) | {col for cols in htmt.values() for col in cols})
     if construct_count <= 8:
         htmt_out = {"htmt": htmt}
     else:
@@ -2281,9 +2300,29 @@ def _trim_seminr_result_for_llm(result: dict, formative_constructs: Optional[set
                 "完整矩陣可透過 /analyze/seminr 查詢。"
             ),
         }
+    f_squared = result.get("f_squared")
+    if f_squared and structural_model:
+        declared: Dict[str, Dict] = {}
+        for dv, ivs in structural_model.items():
+            for iv in ivs:
+                if dv in (f_squared.get(iv) or {}):
+                    declared.setdefault(iv, {})[dv] = f_squared[iv][dv]
+        f_squared = declared
+    paths = {}
+    for name, row in (result.get("paths") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        iv, _, dv = (part.strip() for part in name.partition("->"))
+        p_value = row.get("p_value")
+        paths[f"{iv} → {dv}"] = {
+            "beta": row.get("beta"), "t_stat": row.get("t_stat"), "p_value": p_value,
+            "ci_2_5": row.get("ci_2_5"), "ci_97_5": row.get("ci_97_5"),
+            "significant": p_value is not None and p_value < 0.05,
+        }
     trimmed = {
         **htmt_out,
-        "f_squared": result.get("f_squared"),
+        "paths": paths,
+        "f_squared": f_squared,
         "predictive": result.get("predictive"),
     }
     if result.get("mediation"):
@@ -2382,7 +2421,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         result_summary=result,
         is_exploratory=False,
     )
-    return _trim_seminr_result_for_llm(result, formative_constructs)
+    return _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
 
 
 def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:

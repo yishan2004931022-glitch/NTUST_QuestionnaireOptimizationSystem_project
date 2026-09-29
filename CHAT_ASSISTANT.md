@@ -253,6 +253,8 @@ seen_calls = {}
 
 ### 4.6 送回前端、渲染
 
+AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區辨效度（HTMT）**提供`」這種粗體結尾緊鄰全形括號、後面接中文字的寫法不認得，會直接顯示 `**`。函式會依序配對每一行的 `**`，只在這種位置補一個空格。
+
 前端 `_render_tool_call(name, result)` 依工具名稱選擇元件：
 
 | 工具 | 渲染方式 |
@@ -261,7 +263,7 @@ seen_calls = {}
 | `set_declaration` | 「已更新構面宣告」／「已更新結構路徑宣告」＋ JSON |
 | `run_full_pipeline` | `render_data_quality_caption` ＋ `render_measurement` ＋ `render_structural` |
 | `rerun_optimization` | 「審計紀錄 #id」＋ `render_optimize_result` |
-| `run_seminr_validation` | `render_seminr_validation` |
+| `run_seminr_validation` | `render_seminr_validation`：最上方是「路徑係數（R/seminr 完整版，論文數字以此為準）」表（β、t、p、95% CI、顯著性），接著 HTMT、f²（附 Cohen 門檻 0.02／0.15／0.35）、Q²predict 等 |
 | `run_ipma` | `render_ipma` |
 | `search_reference_documents` | `render_reference_search` |
 
@@ -328,7 +330,7 @@ seen_calls = {}
 | 處理 | `run_seminr()` → subprocess 執行 `Rscript r/seminr_wrapper.R`：`estimate_pls()` ＋ `bootstrap_model()`；中介用 `specific_effect_significance()`（沿用已 bootstrap 的模型）；調節用 `interaction_term()`（每筆重建模型並重新 bootstrap，最慢）；形成性 `mode_B`；高階 `higher_composite(two_stage)` |
 | 沒有 R | 回錯誤「這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度」，AI 必須照實轉達 |
 | 寫入 | 稽核 `chat_run_seminr_validation`（完整結果） |
-| 回傳給 LLM | `_trim_seminr_result_for_llm` 只留 seminr 獨有的資訊：HTMT（構面 ≤8 個給完整矩陣，>8 個只列超過 0.85 的配對）、f²、Q²predict、中介、調節、題項 VIF、形成性構面的權重（反映性構面的權重會被濾掉，避免 AI 誤判）、高階構面說明；丟掉每位受訪者的構面分數等大量資料 |
+| 回傳給 LLM 與畫面 | `_trim_seminr_result_for_llm` 只留 seminr 獨有的資訊：**R 版路徑係數**（每條路徑一列：β、t、p、95% CI、是否顯著；和 Python 快速版的數字會不同，例如 Test_1 的 TRU→ATT：快速版 p=0.065、R 版 p=0.11，論文以 R 版為準）、HTMT（構面 ≤8 個給完整矩陣，>8 個只列超過 0.85 的配對；構面數以矩陣兩軸聯集計算，因為 seminr 的 HTMT 是三角矩陣）、f²（**只保留宣告的路徑**；seminr 原本回傳完整的構面×構面矩陣，10 個構面有 100 格，其中 91 格是不存在路徑的 0）、Q²predict、中介、調節、題項 VIF、形成性構面的權重（反映性構面的權重會被濾掉，避免 AI 誤判）、高階構面說明；丟掉每位受訪者的構面分數等大量資料 |
 
 ### 5.6 `run_ipma` — 重要性-表現分析
 
@@ -375,7 +377,9 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 |---|---|---|
 | L1 `data_quality.respondents`（每位受訪者一筆） | 完整 | `<185 筆逐一受訪者訊號明細已省略>` |
 | Stage B 每條路徑的 `drop_log`（每次刪除嘗試一筆） | 完整 | `<N 步逐步刪除搜尋紀錄已省略，最終結果見 status/final_p/…>` |
-| seminr 每位受訪者的構面分數、與快速版重複的負荷／路徑 | 完整（稽核） | 不送 |
+| seminr 每位受訪者的構面分數、與快速版重複的負荷量 | 完整（稽核） | 不送 |
+| seminr f² 矩陣 | 完整（稽核） | 只留宣告的路徑 |
+| seminr 路徑結果 | 完整（稽核） | 每條路徑一列：β、t、p、95% CI、是否顯著 |
 | seminr 反映性構面的 `weights` | — | 濾掉，只留形成性構面 |
 | HTMT（構面 > 8 個） | 完整 | 只列超過 0.85 的配對＋說明 |
 
@@ -439,7 +443,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 | 7 | 講低負荷題項時，`item_stems` 有題目文字就引用；沒有就說「這份資料沒有題目文字，只能就數字本身判斷」 | 編造題目內容 |
 | 8 | `unexpected_direction_paths`（顯著但為負）要主動特別標出，提醒檢查反向題、共線性，或列為意外發現 | 把異常結果輕描淡寫帶過 |
 | 9 | 建議刪改增題前一定先 `search_reference_documents`；找到引用原文，沒找到照實說；新增／改寫題項要註明尚未經真實資料驗證 | 假裝有文獻依據；把未驗證建議當成已驗證 |
-| 10 | 有 `expected_outcome` 時要說明符合／不符合預期；但這**絕不能**成為呼叫 `rerun_optimization` 或調整參數的理由，唯一正當理由是使用者主動要求 | 幫使用者 p-hacking |
+| 10 | 有 `expected_outcome` 時要說明符合／不符合預期；但這**絕不能**成為呼叫 `rerun_optimization` 或調整參數的理由，唯一正當理由是使用者主動要求。「下一步建議」也不能主動提議用優化搜尋讓不顯著路徑變顯著；回覆裡不能出現內部工具名稱 | 幫使用者 p-hacking；把內部術語丟給使用者（09-29 實測：AI 主動建議「用 rerun_optimization 讓 TRU→ATT 顯著」） |
 | 11 | 建議合併／拆分構面前一定先取得真實 HTMT；未超過 0.85（寬鬆 0.90）就不能建議；沒有 R 要照實說 | 憑交叉負荷目測下結論 |
 | 12 | IPMA：只有重要性高、表現低才是優先目標；重要性是總效果不是顯著性；表現是用觀察範圍換算，要說明 | 誤讀 IPMA |
 | 13 | 中介：帶 `mediation` 參數；同時報告直接與間接效果；判讀完全中介／部分中介／無證據，不能自己另外算 | 只報一半數字、自己算 |

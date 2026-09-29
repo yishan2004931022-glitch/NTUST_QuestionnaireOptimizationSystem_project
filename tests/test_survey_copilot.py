@@ -2235,7 +2235,36 @@ class TestTrimSeminrResultForLLM:
         trimmed = main_module._trim_seminr_result_for_llm(result)
         assert "composite_scores" not in trimmed
         assert "measurement_loadings" not in trimmed
-        assert "paths" not in trimmed
+
+    def test_keeps_seminr_paths_compacted(self):
+        # seminr's path p-values differ from the fast Python bootstrap
+        # (live: TRU -> ATT 0.11 vs 0.065) and are the ones meant for the
+        # thesis, so they must reach the user and the LLM.
+        result = self._fake_seminr_result(["A", "B"])
+        result["paths"] = {"A  ->  B": {"beta": 0.3, "boot_mean": 0.29, "std_err": 0.1, "t_stat": 3.0,
+                                        "ci_2_5": 0.1, "ci_97_5": 0.5, "p_value": 0.003}}
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert trimmed["paths"] == {"A → B": {"beta": 0.3, "t_stat": 3.0, "p_value": 0.003,
+                                              "ci_2_5": 0.1, "ci_97_5": 0.5, "significant": True}}
+
+    def test_f_squared_limited_to_declared_paths(self):
+        # seminr returns a full construct x construct matrix whose cells for
+        # non-existent paths are 0 -- 91 of 100 cells on a 10-construct model.
+        result = self._fake_seminr_result(["A", "B", "C"])
+        result["f_squared"] = {
+            "A": {"A": 0, "B": 0.15, "C": 0.02}, "B": {"A": 0, "B": 0, "C": 0.4}, "C": {"A": 0, "B": 0, "C": 0},
+        }
+        trimmed = main_module._trim_seminr_result_for_llm(result, structural_model={"B": ["A"], "C": ["A", "B"]})
+        assert trimmed["f_squared"] == {"A": {"B": 0.15, "C": 0.02}, "B": {"C": 0.4}}
+
+    def test_htmt_construct_count_includes_triangular_column_only_construct(self):
+        # seminr's HTMT matrix is triangular: 9 rows for a 10-construct model.
+        names = [f"C{i}" for i in range(10)]
+        htmt = {names[i]: {names[j]: 0.5 for j in range(i)} for i in range(1, 10)}
+        result = self._fake_seminr_result(names)
+        result["validity"]["htmt"] = htmt
+        trimmed = main_module._trim_seminr_result_for_llm(result)
+        assert "(10)" in trimmed["note"]
 
     def test_keeps_f_squared_and_predictive(self):
         result = self._fake_seminr_result([f"C{i}" for i in range(3)])

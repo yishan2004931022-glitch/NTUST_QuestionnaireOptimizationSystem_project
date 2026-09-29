@@ -37,7 +37,7 @@ import copy
 import streamlit as st
 
 from api_client import (
-    is_error, post_file, post_json, render_measurement,
+    fix_cjk_bold, is_error, post_file, post_json, render_measurement,
     render_optimize_stage_a, render_optimize_stage_b, render_structural, show_diagram, show_error,
 )
 
@@ -260,7 +260,7 @@ if not st.session_state[TURNS_KEY]:
 for turn in st.session_state[TURNS_KEY]:
     with st.chat_message(turn["role"]):
         if turn.get("content"):
-            st.write(turn["content"])
+            st.write(fix_cjk_bold(turn["content"]))
         for tc in turn.get("tool_calls") or []:
             _render_tool_call(tc["name"], tc.get("result", {}))
 

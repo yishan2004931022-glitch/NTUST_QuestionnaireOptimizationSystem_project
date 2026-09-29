@@ -9,6 +9,7 @@ FastAPI backend already uses for API callers (see app/main.py
 _resolve_user_id).
 """
 import os
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +47,42 @@ def parse_line_dict(text: str) -> Dict[str, List[str]]:
             if item not in existing:
                 existing.append(item)
     return result
+
+
+_WORD_CHAR = re.compile(r"[0-9A-Za-z㐀-鿿]")
+_OPEN_PUNCT = "（「『【〈《“‘([{"
+_CLOSE_PUNCT = "）」』】〉》”’)]}"
+
+
+def fix_cjk_bold(text: str) -> str:
+    """Make **bold** survive next to full-width punctuation.
+
+    CommonMark only treats ** as a closer when it's followed by whitespace or
+    punctuation if it's preceded by punctuation -- so the very common LLM
+    output「**區辨效度（HTMT）**提供」renders with literal asterisks, and the
+    same happens to an opener like「的**（說明）**」. Pairs ** in order per line
+    and adds one space only where a closer sits between closing punctuation
+    and a word character, or an opener between a word character and opening
+    punctuation. Everything else is left untouched.
+    """
+    out_lines = []
+    for line in text.split("\n"):
+        parts = line.split("**")
+        if len(parts) < 3:
+            out_lines.append(line)
+            continue
+        rebuilt = parts[0]
+        for i, part in enumerate(parts[1:], start=1):
+            before, after = rebuilt[-1:], part[:1]
+            opener = i % 2 == 1
+            if opener and _WORD_CHAR.match(before or " ") and after in _OPEN_PUNCT and after:
+                rebuilt += " "
+            rebuilt += "**"
+            if not opener and before in _CLOSE_PUNCT and before and _WORD_CHAR.match(after or " "):
+                rebuilt += " "
+            rebuilt += part
+        out_lines.append(rebuilt)
+    return "\n".join(out_lines)
 
 
 def session_id() -> str:
@@ -314,6 +351,15 @@ def render_seminr_validation(result: Dict) -> None:
     """Render a run_seminr_validation()-shaped result: HTMT + f-squared +
     Q2predict always present, mediation/moderation/weights/vif_items/
     higher_order_constructs only when requested/relevant (phases 2-6, 8)."""
+    if result.get("paths"):
+        with st.expander("路徑係數（R/seminr 完整版，論文數字以此為準）", expanded=True):
+            show_table([
+                {"路徑": path, "β": v.get("beta"), "t": v.get("t_stat"), "p": v.get("p_value"),
+                 "95% CI": f"[{v.get('ci_2_5')}, {v.get('ci_97_5')}]",
+                 "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+                for path, v in result["paths"].items()
+            ])
+            st.caption("PLS 演算法＋bootstrap 計算，數字會跟快速診斷（Python 近似版）略有不同。")
     if result.get("htmt"):
         with st.expander("HTMT（區辨效度）", expanded=True):
             rows = [
@@ -334,6 +380,7 @@ def render_seminr_validation(result: Dict) -> None:
                 for a, cols in result["f_squared"].items() for b, v in cols.items()
             ]
             show_table(rows)
+            st.caption("Cohen 門檻：0.02 小、0.15 中、0.35 大；低於 0.02 視為沒有效果。")
 
     if result.get("predictive"):
         with st.expander("Q²predict（樣本外預測力）"):

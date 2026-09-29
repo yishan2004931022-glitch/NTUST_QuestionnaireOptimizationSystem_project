@@ -266,12 +266,20 @@ class TestRunSeminrValidationChatTool:
         assert "error" not in tool_result
         # HTMT: 2-construct model stays under the ≤8 full-matrix threshold
         assert tool_result["htmt"] == reference["validity"]["htmt"]
-        assert tool_result["f_squared"] == reference["f_squared"]
+        # f-squared: only the declared paths' cells of seminr's full matrix
+        assert tool_result["f_squared"] == {
+            iv: {dv: reference["f_squared"][iv][dv]}
+            for dv, ivs in structural_model.items() for iv in ivs
+        }
+        # Path results: seminr's own numbers, one compact row per path
+        for name, ref in reference["paths"].items():
+            iv, _, dv = (part.strip() for part in name.partition("->"))
+            row = tool_result["paths"][f"{iv} → {dv}"]
+            assert (row["beta"], row["t_stat"], row["p_value"]) == (ref["beta"], ref["t_stat"], ref["p_value"])
         assert set(tool_result["predictive"].keys()) == set(reference["predictive"].keys())
         # Bulk/redundant fields must not have leaked through
         assert "composite_scores" not in tool_result
         assert "measurement_loadings" not in tool_result
-        assert "paths" not in tool_result
 
     @pytest.mark.skipif(r_not_available, reason="Rscript not installed locally")
     def test_is_audited(self, synthetic_df, construct_dict, structural_model):
