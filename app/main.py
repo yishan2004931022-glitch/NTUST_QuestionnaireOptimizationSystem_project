@@ -852,7 +852,7 @@ async def _call_llm(provider: str, api_key: str, model: str, system_prompt: str,
 
     if provider == "openai":
         from openai import AsyncOpenAI as OpenAI
-        client = OpenAI(api_key=api_key or "", base_url=base_url or None)
+        client = OpenAI(api_key=api_key or "", base_url=base_url or None, max_retries=0, timeout=LLM_REQUEST_TIMEOUT)
         completion, _ = await _openai_create_with_fallback(
             client, _llm_model_chain(model or "gpt-4o-mini"),
             temperature=float(temperature),
@@ -1595,6 +1595,7 @@ CHAT_SYSTEM_PROMPT = (
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
     "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
+    "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
     "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
     "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
     "需要重新收集資料才能確認實際表現——不能讓使用者誤以為這種建議已經像刪除/保留既有題項那樣經過真實資料驗證。\n"
@@ -1722,7 +1723,7 @@ CHAT_TOOLS_OPENAI = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "要搜尋的關鍵字，例如構面名稱、題項內容關鍵字"},
+                    "query": {"type": "string", "description": "幾個短關鍵字，用空白分開（例如 \"facilitating conditions attitude\"），會回傳同時包含最多關鍵字的段落。不要寫成一整句。文獻常是英文：構面請同時用英文術語搜尋（例如促成條件＝facilitating conditions、效能期望＝performance expectancy），中文找不到時一定要再用英文試一次。"},
                 },
                 "required": ["query"],
             },
@@ -1844,6 +1845,7 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
     "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
+    "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
     "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
     "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
     "需要重新收集資料才能確認實際表現。\n"
@@ -2624,6 +2626,13 @@ def _friendly_llm_error(exc: Exception) -> str:
     return "LLM 服務暫時無法回應，請稍後再試一次；如果一直發生，麻煩告訴系統管理員。"
 
 
+# One LLM call's time limit, and no SDK-level retries: the OpenAI SDK
+# otherwise retries 429/5xx twice with backoff before raising, so each
+# overloaded model in the fallback chain burned extra time first -- a live
+# turn with two 503ing models ran past the page's 180s timeout.
+LLM_REQUEST_TIMEOUT = 90
+
+
 # Provider-side "try again later" statuses worth retrying on a different
 # model: 429 (per-model rate/quota limit -- Gemini's free tier counts it per
 # model, so another model usually still has headroom) and 5xx (Gemini's
@@ -2705,7 +2714,7 @@ async def _call_llm_chat(
 
     if provider == "openai":
         from openai import AsyncOpenAI as OpenAI
-        client = OpenAI(api_key=api_key or "", base_url=base_url or None)
+        client = OpenAI(api_key=api_key or "", base_url=base_url or None, max_retries=0, timeout=LLM_REQUEST_TIMEOUT)
         models = _llm_model_chain(model or "gpt-4o-mini")
         convo = [{"role": "system", "content": system_prompt}] + list(messages)
         seen_calls = set()

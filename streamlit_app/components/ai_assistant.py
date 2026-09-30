@@ -39,7 +39,7 @@ def render_ai_assistant() -> None:
                         st.write(user_input)
                     with st.chat_message("assistant"):
                         with st.spinner("AI 思考中..."):
-                            result = post_json("/chat", {"message": user_input}, timeout=180)
+                            result = post_json("/chat", {"message": user_input}, timeout=300)
                         if is_error(result):
                             ai_reply = f"❌ {result.get('detail') or '後端回傳錯誤，請檢查伺服器狀態。'}"
                         else:

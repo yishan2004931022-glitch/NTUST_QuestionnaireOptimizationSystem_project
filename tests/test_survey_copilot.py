@@ -2084,6 +2084,22 @@ class TestReferenceDocuments:
         assert "Mayer" in matches[0]["excerpt"]
         assert matches[0]["user_note"] == "Trust 構面依據"
 
+    def test_search_ranks_passages_by_matched_keywords(self):
+        # Live: the LLM searched multi-word queries, which never matched as
+        # one literal substring, so the manuscript's own explanation of the
+        # negative facilitating-conditions path was reported as "not found".
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        filler = " filler" * 80
+        audit_db.create_reference_document(
+            "u1", decl["id"], "paper.txt",
+            "Facilitating conditions are defined in UTAUT." + filler
+            + " (H5) Facilitating conditions that positively influence the user's attitude was not supported." + filler,
+        )
+        matches = audit_db.search_reference_documents(decl["id"], "facilitating conditions attitude supported")
+        assert "H5" in matches[0]["excerpt"]
+        assert set(matches[0]["matched_terms"]) == {"facilitating", "conditions", "attitude", "supported"}
+        assert len(matches) == 2, "overlapping windows around the same passage must collapse into one"
+
     def test_search_reference_documents_no_match_returns_empty(self):
         decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
         audit_db.create_reference_document("u1", decl["id"], "paper.txt", "irrelevant text here")

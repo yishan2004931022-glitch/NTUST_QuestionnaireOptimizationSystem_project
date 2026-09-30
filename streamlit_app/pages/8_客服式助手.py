@@ -57,7 +57,7 @@ st.session_state.setdefault(TURNS_KEY, [])
 def _send_message(text: str) -> None:
     st.session_state[TURNS_KEY].append({"role": "user", "content": text})
     with st.spinner("AI 正在分析..."):
-        answer = post_json("/chat/staged", {"message": text}, timeout=180)
+        answer = post_json("/chat/staged", {"message": text}, timeout=300)
     if is_error(answer):
         st.session_state[TURNS_KEY].append({"role": "assistant", "content": f"❌ {answer.get('detail', '後端錯誤')}"})
     else:

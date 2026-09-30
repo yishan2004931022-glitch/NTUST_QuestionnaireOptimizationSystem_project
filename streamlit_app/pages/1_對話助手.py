@@ -218,7 +218,7 @@ prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="
 if prompt:
     st.session_state[turns_key].append({"role": "user", "content": prompt})
     with st.spinner("AI 正在分析..."):
-        answer = post_json("/chat", {"message": prompt}, timeout=180)
+        answer = post_json("/chat", {"message": prompt}, timeout=300)
     if is_error(answer):
         st.session_state[turns_key].append({"role": "assistant", "content": f"❌ {answer.get('detail', '後端錯誤')}"})
     else:

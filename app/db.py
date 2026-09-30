@@ -22,6 +22,7 @@ UPDATE or DELETE anywhere in this module, by design (ARCHITECTURE.md L5).
 """
 import hashlib
 import json
+import re
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -460,11 +461,19 @@ def list_reference_documents(declaration_id: int) -> List[Dict[str, Any]]:
 
 def search_reference_documents(declaration_id: int, query: str, context_chars: int = 400) -> List[Dict[str, Any]]:
     """
-    Plain case-insensitive substring search over stored literature text --
+    Plain case-insensitive keyword search over stored literature text --
     no embeddings/vector store. A thesis typically cites a handful of scale-
     source papers, not a corpus, so keyword search is enough; this matches
     the rest of the codebase's preference for simple heuristics over ML
     machinery (L1's multi-signal rules, L4's greedy search).
+
+    The query is split on whitespace/commas into terms. It used to be
+    matched as one literal substring, so an LLM query like
+    "facilitating conditions attitude negative" found nothing even though
+    the manuscript discusses exactly that. Each hit of any term becomes a
+    candidate window; windows are ranked by how many distinct terms they
+    contain (then by position), overlapping windows are dropped, and at
+    most 10 are returned. A single-term query behaves as before.
 
     Returns one entry per match with a text window around the hit so the
     caller (the LLM) can quote real wording instead of paraphrasing from
@@ -472,31 +481,44 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
     """
     if not query or not query.strip():
         return []
-    needle = query.strip().lower()
+    terms = [t for t in re.split(r"[\s,，、;；]+", query.strip().lower()) if t]
     with _connect() as conn:
         rows = conn.execute(
             "SELECT id, filename, user_note, extracted_text FROM reference_documents WHERE declaration_id = ?",
             (declaration_id,),
         ).fetchall()
 
-    matches: List[Dict[str, Any]] = []
+    candidates = []
     for row in rows:
         text = row["extracted_text"] or ""
         haystack = text.lower()
-        start = 0
-        while True:
-            idx = haystack.find(needle, start)
-            if idx == -1:
-                break
-            window_start = max(0, idx - context_chars // 2)
-            window_end = min(len(text), idx + len(needle) + context_chars // 2)
-            matches.append({
-                "document_id": row["id"],
-                "filename": row["filename"],
-                "user_note": row["user_note"],
-                "excerpt": text[window_start:window_end].strip(),
-            })
-            start = idx + len(needle)
-            if len(matches) >= 10:  # cap so one very repetitive document can't flood the LLM's context
-                return matches
+        for term in terms:
+            start = 0
+            while True:
+                idx = haystack.find(term, start)
+                if idx == -1:
+                    break
+                window_start = max(0, idx - context_chars // 2)
+                window_end = min(len(text), idx + len(term) + context_chars // 2)
+                window = haystack[window_start:window_end]
+                matched = [t for t in terms if t in window]
+                candidates.append((len(matched), row["id"], window_start, window_end, matched, row, text))
+                start = idx + len(term)
+
+    candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+    matches: List[Dict[str, Any]] = []
+    taken: Dict[int, List[tuple]] = {}
+    for score, doc_id, ws, we, matched, row, text in candidates:
+        if any(ws < te and we > ts for ts, te in taken.get(doc_id, [])):
+            continue
+        taken.setdefault(doc_id, []).append((ws, we))
+        matches.append({
+            "document_id": doc_id,
+            "filename": row["filename"],
+            "user_note": row["user_note"],
+            "matched_terms": matched,
+            "excerpt": text[ws:we].strip(),
+        })
+        if len(matches) >= 10:  # cap so one very repetitive document can't flood the LLM's context
+            break
     return matches

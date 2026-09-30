@@ -54,7 +54,7 @@
 │  ├ 構面／結構路徑圖 → POST /diagram     └ 輸入框 → POST /chat               │
 │  └ 重置對話 → POST /chat/reset                                          │
 │                                                                        │
-│  api_client.py：每個分頁一個 x-session-id；x-api-key；逾時 180 秒           │
+│  api_client.py：每個分頁一個 x-session-id；x-api-key；逾時 300 秒           │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │ HTTP
                                    ▼
@@ -173,7 +173,7 @@
 ```python
 # pages/1_對話助手.py
 st.session_state["assistant_turns"].append({"role": "user", "content": prompt})
-answer = post_json("/chat", {"message": prompt}, timeout=180)
+answer = post_json("/chat", {"message": prompt}, timeout=300)
 # 成功：append {"role": "assistant", "content": reply, "tool_calls": [...]}
 #       並用回應裡的 construct_dict / structural_model 更新側邊欄架構圖
 # 失敗：append {"role": "assistant", "content": "❌ " + detail}
@@ -317,7 +317,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 |---|---|
 | 參數 | `query`（必填） |
 | 前置 | session 必須有 `declaration_id`（文獻綁在宣告上） |
-| 處理 | 在這個宣告底下所有文獻的全文做不分大小寫的子字串搜尋，每個命中回傳前後約 400 字的片段；刻意不用向量嵌入（論文通常只引用少數量表來源） |
+| 處理 | 查詢字串依空白、逗號拆成多個關鍵字；每個關鍵字的每個命中都取前後約 400 字作為候選段落，依段落內含的不同關鍵字數排序、去掉重疊段落，最多回傳 10 段（附 `matched_terms`）。刻意不用向量嵌入。原本整串當成一個子字串比對，AI 用「促成條件 態度 負向 影響 關係」這類查詢時永遠找不到；論文又是英文，所以工具說明與規則 9 都要求中文找不到時改用英文術語（例如 facilitating conditions）再搜一次 |
 | 回傳 | `{matches: [{filename, user_note, excerpt…}]}`；沒找到時 `note` 會說明「沒有任何文獻」或「有 N 份但沒有包含這個關鍵字的段落」 |
 | 規則 | 系統提示第 9 條：刪改增題前必須先搜尋；找到要引用原文，沒找到要照實說 |
 | 文獻上傳 | `POST /reference-documents`：PDF（pypdf 抽文字）或 UTF-8／Big5 純文字；抽不出文字（例如掃描圖檔）會拒絕 |
@@ -462,6 +462,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 | 機制 | 位置 | 防的是什麼 | 起因 |
 |---|---|---|---|
 | 工具迴圈上限 4 次 | `MAX_CHAT_TOOL_ITERATIONS` | 無限呼叫、燒額度 | — |
+| 每次 LLM 呼叫最多 90 秒、關閉 SDK 自動重試 | `LLM_REQUEST_TIMEOUT`、`max_retries=0` | OpenAI SDK 原本對 429/5xx 先重試 2 次才丟錯，每個塞車模型都空等，換模型的一輪超過前端 180 秒上限；前端等待時間同步放寬到 300 秒 | 09-30 實測逾時 |
 | 相同（工具, 參數）只執行一次 | `_dedupe_key`、`REPEAT_TOOL_CALL_RESULT` | 模型盲目重試 | 階段 15 |
 | 錯誤訊息內嵌修正提示 | `_tool_exec_set_declaration` | 構面名稱放錯欄位 | 階段 15 |
 | 題項黏成一個字串自動拆開 | `_split_joined_items` | 格式錯誤導致整筆宣告失敗 | 2026-09-29 實測 |
