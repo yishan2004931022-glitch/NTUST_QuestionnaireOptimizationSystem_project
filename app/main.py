@@ -317,10 +317,18 @@ class DeletedAlphaInput(BaseModel):
     items: List[str]
 
 
+# seminr's bootstrap p-value is the share of draws on the other side of 0
+# (2 * min(P(<=0), P(>0))), so with B draws it can only move in steps of
+# 2/B: 200 gave p in 0.01 steps and flagged a moderation p=0.05 "not
+# significant" while its 95% CI excluded 0. 5000 (the PLS-SEM reporting
+# standard) takes ~14s on a 300 x 32 model.
+SEMINR_BOOTSTRAP_DEFAULT = 5000
+
+
 class SeminrInput(BaseModel):
     measurement: Optional[Dict[str, List[str]]] = None
     structural: Optional[Dict[str, List[str]]] = None
-    bootstrap: Optional[int] = 200
+    bootstrap: Optional[int] = SEMINR_BOOTSTRAP_DEFAULT
     mediation: Optional[List[Dict[str, object]]] = None
     moderation: Optional[List[Dict[str, object]]] = None
     formative_constructs: Optional[List[str]] = None
@@ -1478,7 +1486,7 @@ async def analyze_seminr(request: Request, body: SeminrInput):
             df,
             measurement=measurement,
             structural=structural,
-            bootstrap=body.bootstrap or 200,
+            bootstrap=body.bootstrap or SEMINR_BOOTSTRAP_DEFAULT,
             mediation=body.mediation,
             moderation=body.moderation,
             formative_constructs=body.formative_constructs,
@@ -1728,7 +1736,7 @@ CHAT_TOOLS_OPENAI = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "bootstrap": {"type": "integer", "description": "bootstrap 迭代次數，預設 200"},
+                    "bootstrap": {"type": "integer", "description": "bootstrap 迭代次數，預設 5000（PLS-SEM 報告標準），通常不用指定"},
                     "mediation": {
                         "type": "array",
                         "description": "要檢定的中介路徑清單，每一筆是一個特定的間接效果假設。",
@@ -2412,10 +2420,30 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
 
     mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
     moderation = args.get("moderation")  # optional [{iv, moderator, dv}, ...] -- see interaction_term
+
+    # A moderator is often a single demographic column (年齡, 性別...). Those
+    # are kept out of latent_constructs (and the L2 gate) on purpose, but
+    # interaction_term() can only reference constructs in the measurement
+    # model -- without this, seminr failed with a bare "'names' attribute
+    # [3] must be the same length as the vector [0]". Add each such column as
+    # a single-indicator construct for this R call only.
+    measurement = dict(latent_constructs)
+    for req in moderation or []:
+        for role in ("iv", "moderator"):
+            name = str((req or {}).get(role) or "")
+            if not name or name in measurement:
+                continue
+            single = construct_dict.get(name)
+            if single and len(single) == 1:
+                measurement[name] = single
+            elif name in df.columns:
+                measurement[name] = [name]
+            else:
+                return {"error": f"調節分析裡的「{name}」不是已宣告的構面，也不是資料裡的欄位，請確認名稱。"}
     try:
         result = run_seminr(
-            df, measurement=latent_constructs, structural=structural_model,
-            bootstrap=int(args.get("bootstrap") or 200), mediation=mediation, moderation=moderation,
+            df, measurement=measurement, structural=structural_model,
+            bootstrap=int(args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT), mediation=mediation, moderation=moderation,
             formative_constructs=sorted(formative_constructs) or None,
             higher_order=higher_order,
         )
@@ -2431,7 +2459,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         _resolve_user_id(request), "chat_run_seminr_validation",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
         request_params={
-            "measurement": latent_constructs, "structural": structural_model,
+            "measurement": measurement, "structural": structural_model,
             "mediation": mediation, "moderation": moderation,
             "formative_constructs": sorted(formative_constructs) if formative_constructs else None,
             "higher_order": higher_order,

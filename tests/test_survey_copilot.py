@@ -2346,6 +2346,44 @@ class TestRunSeminrValidationChatTool:
         assert "Noise" in result["error"]
         assert called["run_seminr"] is False, "must not shell out to R when there's nothing left to validate"
 
+    def _session_with_demographic(self, synthetic_df):
+        df = synthetic_df.copy()
+        df["年齡"] = np.random.RandomState(0).randint(1, 5, len(df))
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["chat_structural_model"] = {"PE": ["TR"]}
+        return session
+
+    def test_single_item_moderator_added_to_measurement(self, synthetic_df, monkeypatch):
+        # Live: moderating by a demographic column failed inside seminr
+        # ("'names' attribute [3] must be the same length as the vector
+        # [0]") because single-item columns are kept out of the latent
+        # measurement model, and interaction_term() needs the moderator in it.
+        session = self._session_with_demographic(synthetic_df)
+        seen = {}
+
+        def fake_run_seminr(df, measurement, structural, **kwargs):
+            seen["measurement"], seen["bootstrap"] = measurement, kwargs["bootstrap"]
+            return {"paths": {}, "validity": {"htmt": {}}, "moderation": {"TR*年齡->PE": {"beta": 0.1}}}
+
+        monkeypatch.setattr(main_module, "run_seminr", fake_run_seminr)
+        request = type("R", (), {"headers": {}, "state": type("S", (), {})(), "client": None})()
+        result = main_module._tool_exec_run_seminr_validation(
+            session, request, {"moderation": [{"iv": "TR", "moderator": "年齡", "dv": "PE"}]},
+        )
+        assert "error" not in result
+        assert seen["measurement"]["年齡"] == ["年齡"]
+        assert seen["bootstrap"] == main_module.SEMINR_BOOTSTRAP_DEFAULT
+
+    def test_unknown_moderator_is_a_clear_error(self, synthetic_df, monkeypatch):
+        session = self._session_with_demographic(synthetic_df)
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: pytest.fail("must not reach R"))
+        result = main_module._tool_exec_run_seminr_validation(
+            session, None, {"moderation": [{"iv": "TR", "moderator": "收入", "dv": "PE"}]},
+        )
+        assert "收入" in result["error"]
+
 
 class TestLLMSuggestionsAddItem:
     def test_validate_accepts_add_item_and_forces_unverified_confidence(self):

@@ -326,7 +326,9 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 
 | 項目 | 內容 |
 |---|---|
-| 參數 | `bootstrap`（預設 200）、`mediation`（[{from, through[], to}]）、`moderation`（[{iv, moderator, dv}]）、`formative_constructs`、`higher_order` |
+| 參數 | `bootstrap`（預設 5000，`SEMINR_BOOTSTRAP_DEFAULT`）、`mediation`（[{from, through[], to}]）、`moderation`（[{iv, moderator, dv}]）、`formative_constructs`、`higher_order` |
+| bootstrap 次數 | seminr 的 p 值＝2 × min(估計值 ≤ 0 的比例, > 0 的比例)，是抽樣次數的比例，所以 B 次只能以 2/B 為單位變動。原本預設 200 次，p 只能是 0.01 的倍數（實測：調節效果 p=0.05 判定不顯著，但 95% CI 不含 0）。改成 PLS-SEM 報告標準 5000 次，300×32 的模型約 14 秒。論文用的 SmartPLS 以 t 分配算 p，兩者數值會略有差異 |
+| 單題調節變數 | 調節變數（或被調節的自變數）是單題的人口統計欄位（例如年齡、性別）時，會以單題構面的形式加進這次送給 R 的測量模型；原本 seminr 會直接報錯。名稱既不是構面也不是欄位時，回傳「不是已宣告的構面，也不是資料裡的欄位」 |
 | 前置 | 已上傳、已有構面與結構路徑；高階構面設定合法；**L2 關卡必須通過**（否則回錯誤「跑區辨效度驗證沒有意義」） |
 | 處理 | `run_seminr()` → subprocess 執行 `Rscript r/seminr_wrapper.R`：`estimate_pls()` ＋ `bootstrap_model()`；中介用 `specific_effect_significance()`（沿用已 bootstrap 的模型）；調節用 `interaction_term()`（每筆重建模型並重新 bootstrap，最慢）；形成性 `mode_B`；高階 `higher_composite(two_stage)` |
 | 沒有 R | 回錯誤「這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度」，AI 必須照實轉達 |
