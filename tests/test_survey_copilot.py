@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import shutil
 import tempfile
+import copy
 import json
 import sys, os
 
@@ -1228,6 +1229,50 @@ class TestChatEndpoint:
         assert "declaration_id" not in r.json()["tool_calls"][0]["result"]
         assert r.json()["declaration_id"] == manual["id"]
 
+    def test_set_declaration_rejects_unknown_structural_names_without_applying_anything(self, synthetic_df, monkeypatch):
+        # Live: asked to make one construct formative, the model renamed TR to
+        # "信賴與信任" and invented a "結構路徑" construct in structural_model.
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        before = copy.deepcopy(session.get("construct_dict"))
+        result = main_module._tool_exec_set_declaration(session, None, {
+            "formative_constructs": ["PE"],
+            "structural_model": {"PE": ["信賴與信任", "結構路徑"]},
+        })
+        assert "信賴與信任" in result["error"] and "結構路徑" in result["error"]
+        assert session.get("formative_constructs") is None, "a rejected call must not half-apply"
+        assert session.get("construct_dict") == before
+
+    def test_set_declaration_rejects_formative_that_is_not_a_construct(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        result = main_module._tool_exec_set_declaration(session, None, {"formative_constructs": ["NOPE"]})
+        assert "NOPE" in result["error"]
+
+    def test_set_declaration_restores_missing_construct_prefix(self, synthetic_df):
+        # "構面 - 題目" headers: the model sometimes sends only the wording.
+        df = synthetic_df.rename(columns={"TR1": "TR - 我信任它", "TR2": "TR - 它很可靠"})
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        result = main_module._tool_exec_set_declaration(session, None, {"construct_dict": {"TR": ["我信任它", "它很可靠"]}})
+        assert result.get("success"), result
+        assert {"TR - 我信任它", "TR - 它很可靠"} <= set(result["construct_dict"]["TR"])
+
+    def test_fast_engine_expands_higher_order_back_to_dimensions(self):
+        # Live: after TOE replaced its dimensions in the declared model, the
+        # Python engine silently dropped the TOE path.
+        session = {
+            "chat_structural_model": {"ATT": ["TR", "TOE"], "BI": ["ATT"]},
+            "higher_order_constructs": {"TOE": {"dimensions": ["TE", "OE", "EC"], "formative": True}},
+        }
+        sm, note = main_module._fast_structural_model(session)
+        assert sm == {"ATT": ["TR", "TE", "OE", "EC"], "BI": ["ATT"]}
+        assert "TOE" in note
+        assert main_module._fast_structural_model({"chat_structural_model": {"BI": ["ATT"]}}) == ({"BI": ["ATT"]}, None)
+
     def test_repeated_identical_tool_call_is_not_re_executed(self, synthetic_df, monkeypatch):
         # If the model blindly retries the exact same failing tool call
         # instead of correcting course, the dedupe guard in _call_llm_chat
@@ -2191,7 +2236,7 @@ class TestReferenceDocuments:
         r = client.post("/chat", json={"message": "有沒有文獻支持 TR 這個構面？", "provider": "openai", "api_key": "fake"})
         result = r.json()["tool_calls"][0]["result"]
         assert result["matches"] == []
-        assert "沒有任何已上傳的文獻" in result["note"]
+        assert "目前沒有上傳任何文獻" in result["note"]
 
 
 class TestCalcTotalEffects:
@@ -2485,6 +2530,18 @@ class TestRunSeminrValidationChatTool:
             session, None, {"higher_order": {"HO": {"dimensions": ["EE", "PE"], "formative": False}}},
         )
         assert "HO" in result["error"]
+
+    def test_mediation_through_replaced_dimension_is_a_clear_error(self, synthetic_df, monkeypatch):
+        # Live: 組織環境 -> 態度 -> 使用意向 after TOE had replaced 組織環境
+        # came back from seminr as "subscript out of bounds" (an empty table).
+        session = self._session_with_demographic(synthetic_df)
+        session["chat_structural_model"] = {"PE": ["TR", "EE"]}
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: pytest.fail("must not reach R"))
+        result = main_module._tool_exec_run_seminr_validation(session, None, {
+            "higher_order": {"HO": {"dimensions": ["TR", "EE"], "formative": False}},
+            "mediation": [{"from": "TR", "through": ["PE"], "to": "EE"}],
+        })
+        assert "HO" in result["error"] and "TR" in result["error"]
 
     def test_htmt_excludes_formative_construct_pairs(self):
         result = TestTrimSeminrResultForLLM._fake_seminr_result(None, ["A", "B", "C"])

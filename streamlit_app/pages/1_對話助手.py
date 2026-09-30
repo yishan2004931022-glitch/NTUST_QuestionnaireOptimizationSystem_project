@@ -147,10 +147,10 @@ with st.sidebar:
             pending = st.session_state.get("ref_doc_pending_delete")
             for d in docs["documents"]:
                 note = f"　備註：{d['user_note']}" if d.get("user_note") else ""
-                name_col, btn_col = st.columns([5, 1])
+                name_col, btn_col = st.columns([6, 1], vertical_alignment="center")
                 name_col.caption(f"📄 {d.get('filename')}（{d.get('text_length', 0)} 字元）{note}")
                 if pending != d["id"]:
-                    if btn_col.button("🗑", key=f"ref_doc_del_{d['id']}", help="刪除這份文獻"):
+                    if btn_col.button("🗑", key=f"ref_doc_del_{d['id']}", help="刪除這份文獻", type="tertiary"):
                         st.session_state["ref_doc_pending_delete"] = d["id"]
                         st.rerun()
                     continue
@@ -228,6 +228,8 @@ def _render_tool_call(name: str, result: dict) -> None:
         return
 
     with st.container(border=True):
+        if result.get("fast_engine_note"):
+            st.info(f"ℹ️ {result['fast_engine_note']}")
         if name == "run_full_pipeline":
             render_data_quality_caption(result.get("data_quality"))
             if result.get("measurement"):
@@ -257,11 +259,25 @@ for turn in st.session_state[turns_key]:
         continue
     with st.chat_message(turn["role"]):
         if turn["role"] == "assistant":
+            failed = [tc["name"] for tc in turn.get("tool_calls") or []
+                      if isinstance(tc.get("result"), dict) and tc["result"].get("error")]
+            if failed:
+                # Live, a reply described a formative-construct setup as done
+                # although set_declaration had been rejected; don't rely on the
+                # model to admit it.
+                st.warning(f"⚠️ 這一輪有 {len(failed)} 個步驟執行失敗（詳見下方警告）。AI 的說明如果和警告不一致，以警告為準。")
             render_reply_with_citations(turn.get("content", ""), turn.get("tool_calls"), all_refs)
         elif turn.get("content"):
             st.write(fix_cjk_bold(turn["content"]))
+        shown_search_notes = set()
         for tc in turn.get("tool_calls") or []:
-            _render_tool_call(tc["name"], tc.get("result", {}))
+            result = tc.get("result", {})
+            if tc["name"] == "search_reference_documents" and isinstance(result, dict) and not result.get("matches"):
+                # Several empty searches in one turn used to repeat the same line.
+                if result.get("note") in shown_search_notes:
+                    continue
+                shown_search_notes.add(result.get("note"))
+            _render_tool_call(tc["name"], result)
 
 prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt")
 if prompt:

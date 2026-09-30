@@ -559,6 +559,11 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
                 candidates.append((len(matched), row["id"], window_start, window_end, matched, row, text, page))
                 start = idx + len(term)
 
+    # With several keywords, a passage matching only one of them is usually
+    # off-topic (live: a query about social influence surfaced an effort-
+    # expectancy passage that was then cited for the wrong claim).
+    min_terms = 2 if len(set(terms)) >= 2 else 1
+    candidates = [c for c in candidates if c[0] >= min_terms]
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
     matches: List[Dict[str, Any]] = []
     taken: Dict[int, List[tuple]] = {}

@@ -347,6 +347,14 @@ def render_structural(structural: Optional[Dict]) -> None:
             show_table([{"依變數": r.get("dependent"), "R²": r.get("R2"), "解釋力等級": r.get("level")} for r in structural.get("r_squared", [])])
 
 
+def _show_effect_errors(effects: Dict) -> None:
+    """A failed mediation/moderation request used to render only as an empty
+    table ("（沒有資料）") with no reason given."""
+    for path, v in effects.items():
+        if isinstance(v, dict) and v.get("error"):
+            st.warning(f"{path}：計算失敗（{v['error']}）")
+
+
 def render_seminr_validation(result: Dict) -> None:
     """Render a run_seminr_validation()-shaped result: HTMT + f-squared +
     Q2predict always present, mediation/moderation/weights/vif_items/
@@ -395,6 +403,7 @@ def render_seminr_validation(result: Dict) -> None:
 
     if result.get("mediation"):
         st.markdown("**中介（間接效果）分析**")
+        _show_effect_errors(result["mediation"])
         show_table([
             {"路徑": path, "間接效果": v.get("beta"), "p": v.get("p_value"),
              "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
@@ -403,6 +412,7 @@ def render_seminr_validation(result: Dict) -> None:
 
     if result.get("moderation"):
         st.markdown("**調節（交互作用）分析**")
+        _show_effect_errors(result["moderation"])
         show_table([
             {"路徑": path, "β": v.get("beta"), "p": v.get("p_value"),
              "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}

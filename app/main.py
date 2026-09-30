@@ -1996,6 +1996,13 @@ def _split_joined_items(construct_dict: Dict, columns: set) -> Dict[str, List[st
                 if parts and all(p in columns for p in parts):
                     out.extend(p for p in parts if p not in out)
                     continue
+            if it not in columns:
+                # "構面 - 題目" headers: the model sometimes sends just the
+                # wording after " - ". Map it back when exactly one column
+                # ends with that wording.
+                owners = [c for c in columns if c.endswith(f" - {it}")]
+                if len(owners) == 1:
+                    it = owners[0]
             if it not in out:
                 out.append(it)
         fixed[construct] = out
@@ -2034,6 +2041,37 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     new_formative = args.get("formative_constructs")
     new_higher_order = args.get("higher_order_constructs")
 
+    # Validate every part before applying any of it: the higher-order check
+    # used to run after construct_dict/structural_model were already written
+    # to the session, so a bad spec left a half-applied declaration.
+    known_constructs = set(session.get("construct_dict", {}).keys()) | set(new_cd.keys())
+    if new_higher_order and isinstance(new_higher_order, dict):
+        bad = _validate_higher_order_spec(new_higher_order, known_constructs)
+        if bad:
+            return {"error": f"高階構面設定有問題，沒有套用這次宣告：{bad}"}
+    structural_names = (
+        known_constructs
+        | set(session.get("higher_order_constructs") or {})
+        | (set(new_higher_order) if isinstance(new_higher_order, dict) else set())
+        | (set(df.columns) if df is not None else set())
+    )
+    unknown = sorted({
+        name for dv, ivs in (new_sm or {}).items()
+        for name in [dv, *(ivs if isinstance(ivs, list) else [ivs])]
+        if str(name) not in structural_names
+    })
+    if unknown:
+        # Live: the model renamed 信任 to "信賴與信任" and invented a
+        # "結構路徑" construct in structural_model; nothing checked the names.
+        return {"error": (
+            f"結構路徑裡有不存在的構面名稱，沒有套用這次宣告：{unknown}。"
+            f"目前的構面是：{sorted(known_constructs)}。不要自己改名或新增構面；只要變更形成性／二階構面設定時，不需要帶 construct_dict 或 structural_model。"
+        )}
+    if new_formative and isinstance(new_formative, list):
+        not_constructs = sorted({str(c) for c in new_formative} - known_constructs)
+        if not_constructs:
+            return {"error": f"形成性構面必須是已宣告的構面，沒有套用這次宣告：{not_constructs}"}
+
     updated = {}
     if new_cd:
         session["construct_dict"] = _merge_dict_of_lists(session.get("construct_dict"), new_cd)
@@ -2051,10 +2089,6 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         session["formative_constructs"] = merged_formative
         updated["formative_constructs"] = merged_formative
     if new_higher_order and isinstance(new_higher_order, dict):
-        known_constructs = set(session.get("construct_dict", {}).keys()) | set(new_cd.keys())
-        bad = _validate_higher_order_spec(new_higher_order, known_constructs)
-        if bad:
-            return {"error": f"高階構面設定有問題，沒有套用這次宣告：{bad}"}
         merged_higher_order = dict(session.get("higher_order_constructs") or {})
         merged_higher_order.update(new_higher_order)
         session["higher_order_constructs"] = merged_higher_order
@@ -2098,12 +2132,42 @@ def _compute_data_quality(session: Dict) -> dict:
         return {"error": str(e)}
 
 
+def _fast_structural_model(session: Dict) -> tuple:
+    """Structural model for the Python fast engine (diagnostics, optimization,
+    IPMA), which has no notion of a second-order construct: a construct like
+    TOE has no items of its own, so its paths were silently dropped -- live,
+    an optimization run listed no TOE path at all and 促成條件's estimate
+    moved because 技術/組織/環境 had vanished from the model with it. Put
+    the dimensions back as individual predictors and say so."""
+    sm = session.get("chat_structural_model") or {}
+    higher_order = session.get("higher_order_constructs") or {}
+    used = [n for n in higher_order if _in_structural_model(n, sm)]
+    if not used:
+        return sm, None
+    expanded: Dict[str, List[str]] = {}
+    for dv, ivs in sm.items():
+        if dv in higher_order:
+            continue
+        out: List[str] = []
+        for iv in ivs:
+            for name in (higher_order[iv].get("dimensions") or [] if iv in higher_order else [iv]):
+                if name not in out:
+                    out.append(name)
+        expanded[dv] = out
+    note = (
+        "快速版（Python）不支援二階構面，這次把 "
+        + "、".join(f"{n}（{'、'.join(higher_order[n].get('dimensions') or [])}）" for n in used)
+        + " 還原成一階構面各自預測來計算；二階構面本身的結果請看 R 完整版。"
+    )
+    return expanded, note
+
+
 def _compute_measurement_structural(session: Dict) -> dict:
     """L2 (+ L3 if L2 passes). Split out of the old run_full_pipeline body
     for the same reason as _compute_data_quality above."""
     df = session["df"]
     construct_dict = session.get("construct_dict") or {}
-    structural_model = session.get("chat_structural_model") or {}
+    structural_model, fast_note = _fast_structural_model(session)
     latent_constructs = {k: v for k, v in construct_dict.items() if len(v) >= 2}
 
     reliability, convergent, low_loading_flags = {}, {}, []
@@ -2158,6 +2222,8 @@ def _compute_measurement_structural(session: Dict) -> dict:
             structural = {"error": str(e)}
 
     result = {"measurement": measurement, "structural": structural}
+    if fast_note:
+        result["fast_engine_note"] = fast_note
     # Re-surfaced on every result the LLM looks at (not just once at
     # declaration time) so it can note confirm/contradict in THIS turn's
     # explanation -- see create_declaration's docstring for why this field
@@ -2250,7 +2316,7 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
     if df is None:
         return {"error": "使用者還沒有上傳資料檔案。"}
     construct_dict = session.get("construct_dict") or {}
-    structural_model = session.get("chat_structural_model") or {}
+    structural_model, fast_note = _fast_structural_model(session)
     if not construct_dict or not structural_model:
         return {"error": "還沒有完整的構面與結構路徑宣告，無法重跑優化搜尋，請先呼叫 set_declaration。"}
 
@@ -2281,7 +2347,13 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
         result_summary=result,
         is_exploratory=True,
     )
-    return {"audit_entry_id": entry_id, "summary": _optimization_summary(result, session), **result}
+    summary = _optimization_summary(result, session)
+    if fast_note:
+        summary["notes"].append(fast_note)
+    out = {"audit_entry_id": entry_id, "summary": summary, **result}
+    if fast_note:
+        out["fast_engine_note"] = fast_note
+    return out
 
 
 def _optimization_summary(result: dict, session: Dict) -> dict:
@@ -2326,7 +2398,10 @@ def _tool_exec_search_reference_documents(session: Dict, request: Request, args:
     if not matches:
         docs = audit_db.list_reference_documents(declaration_id)
         if not docs:
-            return {"matches": [], "note": "這個宣告底下沒有任何已上傳的文獻，之後的建議要照實說沒有文獻依據。"}
+            return {"matches": [], "note": (
+                "目前沒有上傳任何文獻（不是沒找到），不用再換關鍵字搜尋；"
+                "照實告訴使用者目前沒有文獻可以參考，之後的說明都是一般推論、沒有文獻依據。"
+            )}
         return {"matches": [], "note": f"有 {len(docs)} 份文獻，但沒有找到包含「{query}」的段落，換個關鍵字再試試看，或照實說沒找到。"}
     # Give each passage a session-unique id the reply can cite inline as
     # [R3]; the page turns those markers into numbered footnotes directly
@@ -2518,6 +2593,20 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
 
     mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
+    # Each mediation hop must be a path in the model actually estimated.
+    # Live: after TOE replaced 組織環境 as a predictor, 組織環境 -> 態度 ->
+    # 使用意向 came back from seminr as "subscript out of bounds", shown on
+    # the page as an empty table.
+    for req in mediation or []:
+        chain = [req.get("from"), *(req.get("through") or []), req.get("to")]
+        missing_hops = [f"{a} → {b}" for a, b in zip(chain, chain[1:]) if a not in (structural_model.get(b) or [])]
+        if missing_hops:
+            replaced_by = [n for n, spec in (higher_order or {}).items() if chain[0] in (spec.get("dimensions") or [])]
+            why = f"（{chain[0]} 在這次模型裡已由二階構面 {'、'.join(replaced_by)} 取代）" if replaced_by else ""
+            return {"error": (
+                f"中介路徑 {' → '.join(map(str, chain))} 裡的 {'、'.join(missing_hops)} 不是目前模型中的路徑{why}，"
+                "沒辦法檢定這個間接效果。"
+            )}
     moderation = args.get("moderation")  # optional [{iv, moderator, dv}, ...] -- see interaction_term
 
     # A moderator is often a single demographic column (年齡, 性別...). Those
@@ -2620,7 +2709,7 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
     if df is None:
         return {"error": "使用者還沒有上傳資料檔案。"}
     construct_dict = session.get("construct_dict") or {}
-    structural_model = session.get("chat_structural_model") or {}
+    structural_model, fast_note = _fast_structural_model(session)
     if not construct_dict or not structural_model:
         return {"error": "還沒有完整的構面與結構路徑宣告，無法執行 IPMA，請先呼叫 set_declaration。"}
 
@@ -2632,6 +2721,8 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
         result = calc_ipma(df, construct_dict, structural_model, target, boot_iterations=int(args.get("boot_iterations") or 300))
     except Exception as e:
         return {"error": f"IPMA 分析失敗：{e}"}
+    if fast_note and isinstance(result, dict):
+        result["fast_engine_note"] = fast_note
     if result.get("error"):
         return result
 
