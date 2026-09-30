@@ -1148,7 +1148,14 @@ def build_model_diagram_dot(
     g.attr("edge", fontname=diagram_font)
 
     for construct, items in latent.items():
-        item_lines = [", ".join(items[i:i + 4]) for i in range(0, len(items), 4)]
+        if any(" - " in it for it in items):
+            # "構面 - 題目" headers are full sentences: listing them made a
+            # real 10-construct questionnaire render 4360px wide with
+            # unreadable text. The wording is already shown in the upload
+            # message and results, so the node just gives the item count.
+            item_lines = [f"{len(items)} 題"]
+        else:
+            item_lines = [", ".join(items[i:i + 4]) for i in range(0, len(items), 4)]
         label = "\n".join([construct] + item_lines)
         g.node(construct, shape="box", style="rounded,filled", fillcolor="#dbe9ff", fontsize="11", label=label)
 

@@ -1534,6 +1534,14 @@ class TestModelDiagramGeneration:
             for item in items:
                 assert item in dot
 
+    def test_worded_items_shown_as_count_not_full_text(self):
+        # A real questionnaire with "構面 - 題目" headers rendered 4360px wide
+        # when every full sentence was listed inside its construct node.
+        worded = {"信任": ["信任 - 我相信這個系統是可以信賴的。", "信任 - 這個系統不會誤導我。"]}
+        dot = build_model_diagram_dot(worded)
+        assert "2 題" in dot
+        assert "可以信賴" not in dot
+
     def test_excludes_single_item_pseudo_constructs(self, construct_dict):
         mixed = {**construct_dict, "Gender": ["Gender"]}
         dot = build_model_diagram_dot(mixed)
