@@ -14,8 +14,8 @@ ARCHITECTURE.md for the reasoning if that changes later.
 import streamlit as st
 
 from api_client import (
-    fix_cjk_bold, is_error, list_reference_documents, post_file, post_json, render_data_quality_caption,
-    render_ipma, render_measurement, render_optimize_result, render_reference_search,
+    collect_reference_matches, fix_cjk_bold, is_error, list_reference_documents, post_file, post_json,
+    render_data_quality_caption, render_ipma, render_measurement, render_optimize_result, render_reply_with_citations,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
 
@@ -169,6 +169,12 @@ def _render_tool_call(name: str, result: dict) -> None:
     if result.get("error"):
         st.warning(f"⚠️ 執行 `{name}` 時：{result['error']}")
         return
+    if name == "search_reference_documents":
+        # Found passages are shown as footnotes under the reply (see
+        # render_reply_with_citations); only an empty search needs a line here.
+        if not result.get("matches"):
+            st.caption(f"📚 {result.get('note', '沒有找到相關文獻段落。')}")
+        return
 
     with st.container(border=True):
         if name == "set_declaration":
@@ -196,20 +202,21 @@ def _render_tool_call(name: str, result: dict) -> None:
             render_seminr_validation(result)
         elif name == "run_ipma":
             render_ipma(result)
-        elif name == "search_reference_documents":
-            render_reference_search(result)
 
 
 if not st.session_state[turns_key]:
     st.info("請先從左側上傳問卷資料，或直接在下面開始跟我聊（例如問我這個系統能做什麼）。")
 
+all_refs = collect_reference_matches(st.session_state[turns_key])
 for turn in st.session_state[turns_key]:
     if turn["role"] == "divider":
         st.divider()
         st.info(f"🔄 {turn['content']}")
         continue
     with st.chat_message(turn["role"]):
-        if turn.get("content"):
+        if turn["role"] == "assistant":
+            render_reply_with_citations(turn.get("content", ""), turn.get("tool_calls"), all_refs)
+        elif turn.get("content"):
             st.write(fix_cjk_bold(turn["content"]))
         for tc in turn.get("tool_calls") or []:
             _render_tool_call(tc["name"], tc.get("result", {}))

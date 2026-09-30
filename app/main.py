@@ -1596,6 +1596,8 @@ CHAT_SYSTEM_PROMPT = (
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
     "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
     "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
+    "引用文獻時，在用到那段內容的句子後面標上它的 ref_id，格式是 [R3]（多段就寫 [R3][R5]），系統會把它變成註腳並在回覆下方附上原文；"
+    "正文用中文轉述重點即可，最多夾一小句關鍵原文，不要整段貼上原文，也不要自己在回覆最後另外列一份文獻清單。"
     "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
     "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
     "需要重新收集資料才能確認實際表現——不能讓使用者誤以為這種建議已經像刪除/保留既有題項那樣經過真實資料驗證。\n"
@@ -1846,6 +1848,8 @@ STAGED_CHAT_SYSTEM_PROMPT = (
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
     "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
     "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
+    "引用文獻時，在用到那段內容的句子後面標上它的 ref_id，格式是 [R3]（多段就寫 [R3][R5]），系統會把它變成註腳並在回覆下方附上原文；"
+    "正文用中文轉述重點即可，最多夾一小句關鍵原文，不要整段貼上原文，也不要自己在回覆最後另外列一份文獻清單。"
     "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
     "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
     "需要重新收集資料才能確認實際表現。\n"
@@ -2265,9 +2269,21 @@ def _tool_exec_search_reference_documents(session: Dict, request: Request, args:
         if not docs:
             return {"matches": [], "note": "這個宣告底下沒有任何已上傳的文獻，之後的建議要照實說沒有文獻依據。"}
         return {"matches": [], "note": f"有 {len(docs)} 份文獻，但沒有找到包含「{query}」的段落，換個關鍵字再試試看，或照實說沒找到。"}
+    # Give each passage a session-unique id the reply can cite inline as
+    # [R3]; the page turns those markers into numbered footnotes directly
+    # under the reply instead of dumping every passage at the bottom. Only
+    # the best-ranked few are passed on -- 10 near-duplicate passages
+    # buried the one that answered the question.
+    matches = matches[:REFERENCE_MATCHES_PER_SEARCH]
+    counter = session.get("reference_counter", 0)
+    for m in matches:
+        counter += 1
+        m["ref_id"] = f"R{counter}"
+    session["reference_counter"] = counter
     return {"matches": matches}
 
 
+REFERENCE_MATCHES_PER_SEARCH = 5
 HTMT_FLAG_THRESHOLD = 0.85  # the stricter of the two common cutoffs (0.85/0.90) in the PLS-SEM literature
 
 

@@ -266,7 +266,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 | `rerun_optimization` | 「審計紀錄 #id」＋ `render_optimize_result` |
 | `run_seminr_validation` | `render_seminr_validation`：最上方是「路徑係數（R/seminr 完整版，論文數字以此為準）」表（β、t、p、95% CI、顯著性），接著 HTMT、f²（附 Cohen 門檻 0.02／0.15／0.35）、Q²predict 等 |
 | `run_ipma` | `render_ipma` |
-| `search_reference_documents` | `render_reference_search` |
+| `search_reference_documents` | 不另外畫結果框，改成**註腳**：AI 在用到文獻的句子後標 `[R3]`，`render_reply_with_citations` 把它換成藍色上標數字（連續的 `[R2][R1]` 合併成「²˒¹」），並在回覆正下方列出「📚 引用文獻」，每段一個可展開的 `[1] 檔名：開頭…`；這一輪搜到但沒被引用的段落收在一個預設收合的區塊；引用前幾輪搜到的段落也能對應；沒搜到時只顯示一行說明。側邊欄快速問答使用同一套顯示 |
 
 這些元件與分步驟頁面共用，所以 AI 觸發的結果和按鈕觸發的結果長得一樣。
 
@@ -317,7 +317,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 |---|---|
 | 參數 | `query`（必填） |
 | 前置 | session 必須有 `declaration_id`（文獻綁在宣告上） |
-| 處理 | 查詢字串依空白、逗號拆成多個關鍵字；每個關鍵字的每個命中都取前後約 400 字作為候選段落，依段落內含的不同關鍵字數排序、去掉重疊段落，最多回傳 10 段（附 `matched_terms`）。刻意不用向量嵌入。原本整串當成一個子字串比對，AI 用「促成條件 態度 負向 影響 關係」這類查詢時永遠找不到；論文又是英文，所以工具說明與規則 9 都要求中文找不到時改用英文術語（例如 facilitating conditions）再搜一次 |
+| 處理 | 查詢字串依空白、逗號拆成多個關鍵字；每個關鍵字的每個命中都取前後約 400 字作為候選段落，依段落內含的不同關鍵字數排序、去掉重疊段落，最多回傳 10 段（附 `matched_terms`）。刻意不用向量嵌入。原本整串當成一個子字串比對，AI 用「促成條件 態度 負向 影響 關係」這類查詢時永遠找不到；論文又是英文，所以工具說明與規則 9 都要求中文找不到時改用英文術語（例如 facilitating conditions）再搜一次。每次最多傳 5 段給 AI（`REFERENCE_MATCHES_PER_SEARCH`），每段帶 session 內唯一的 `ref_id`（R1、R2…）供引用；搜尋前先把連續空白與換行壓成一個空格（有些 PDF 文字層每個字後面都換行，段落原本會一字一行） |
 | 回傳 | `{matches: [{filename, user_note, excerpt…}]}`；沒找到時 `note` 會說明「沒有任何文獻」或「有 N 份但沒有包含這個關鍵字的段落」 |
 | 規則 | 系統提示第 9 條：刪改增題前必須先搜尋；找到要引用原文，沒找到要照實說 |
 | 文獻上傳 | `POST /reference-documents`：PDF（pypdf 抽文字）或 UTF-8／Big5 純文字；抽不出文字（例如掃描圖檔）會拒絕 |

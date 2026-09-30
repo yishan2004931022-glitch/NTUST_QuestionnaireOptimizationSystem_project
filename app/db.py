@@ -490,7 +490,11 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
 
     candidates = []
     for row in rows:
-        text = row["extracted_text"] or ""
+        # Some PDFs' text layer puts a line break after every word (seen on a
+        # Word-exported manuscript): excerpts rendered one word per line, and
+        # a phrase split across lines could never match. Collapse all runs of
+        # whitespace before searching so excerpts come back as clean prose.
+        text = re.sub(r"\s+", " ", row["extracted_text"] or "")
         haystack = text.lower()
         for term in terms:
             start = 0

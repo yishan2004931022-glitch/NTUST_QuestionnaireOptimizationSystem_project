@@ -454,6 +454,75 @@ def render_reference_search(result: Dict) -> None:
             st.write(f"「...{m.get('excerpt')}...」")
 
 
+_CITATION = re.compile(r"\[(R\d+(?:\s*[,，、]\s*R\d+)*)\]")
+_SUPERSCRIPT = str.maketrans("0123456789,", "⁰¹²³⁴⁵⁶⁷⁸⁹˒")
+
+
+def collect_reference_matches(turns: List[Dict]) -> Dict[str, Dict]:
+    """ref_id -> passage, over every search_reference_documents result in the
+    conversation, so a reply can cite a passage found in an earlier turn."""
+    refs: Dict[str, Dict] = {}
+    for turn in turns:
+        for tc in turn.get("tool_calls") or []:
+            result = tc.get("result")
+            if tc.get("name") == "search_reference_documents" and isinstance(result, dict):
+                for m in result.get("matches") or []:
+                    if m.get("ref_id"):
+                        refs[m["ref_id"]] = m
+    return refs
+
+
+def render_reply_with_citations(content: str, tool_calls: Optional[List[Dict]] = None,
+                                all_refs: Optional[Dict[str, Dict]] = None) -> None:
+    """Render an assistant reply with literature citations as footnotes.
+
+    The model marks what it drew from a passage with [R3] (the ref_id the
+    search tool returned). Each marker becomes a blue superscript number and
+    the cited passages are listed right under the reply, numbered in order of
+    first mention, each expandable to the full excerpt. Passages this turn's
+    searches found but the reply didn't cite go into one collapsed section --
+    previously all of them were dumped as full boxes at the bottom, with no
+    way to tell which sentence relied on which passage.
+    """
+    refs = dict(all_refs or {})
+    this_turn = collect_reference_matches([{"tool_calls": tool_calls or []}])
+    refs.update(this_turn)
+    order: List[str] = []
+
+    def to_footnote(match: "re.Match") -> str:
+        numbers = []
+        for rid in re.split(r"\s*[,，、]\s*", match.group(1)):
+            if rid not in refs:
+                continue
+            if rid not in order:
+                order.append(rid)
+            numbers.append(str(order.index(rid) + 1))
+        return f":blue[{','.join(numbers).translate(_SUPERSCRIPT)}]" if numbers else ""
+
+    # [R2][R1] -> one superscript group "²˒¹" rather than two adjacent ones
+    text = _CITATION.sub(to_footnote, content or "").replace("]:blue[", "˒")
+    if text:
+        st.markdown(fix_cjk_bold(text))
+
+    if order:
+        st.caption("📚 引用文獻")
+        for i, rid in enumerate(order, start=1):
+            m = refs[rid]
+            excerpt = m.get("excerpt", "")
+            preview = excerpt[:60] + ("…" if len(excerpt) > 60 else "")
+            with st.expander(f"[{i}] {m.get('filename')}：{preview}"):
+                st.write(f"「…{excerpt}…」")
+                if m.get("user_note"):
+                    st.caption(f"備註：{m['user_note']}")
+
+    uncited = [m for rid, m in this_turn.items() if rid not in order]
+    if uncited:
+        with st.expander(f"其他搜尋到、但沒有被引用的文獻段落（{len(uncited)} 段）"):
+            for m in uncited:
+                st.caption(f"📄 {m.get('filename')}")
+                st.write(f"「…{m.get('excerpt', '')}…」")
+
+
 def render_data_quality_caption(data_quality: Optional[Dict]) -> None:
     if not data_quality or data_quality.get("error"):
         return

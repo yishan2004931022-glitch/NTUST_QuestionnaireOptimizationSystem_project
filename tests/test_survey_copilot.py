@@ -2100,6 +2100,30 @@ class TestReferenceDocuments:
         assert set(matches[0]["matched_terms"]) == {"facilitating", "conditions", "attitude", "supported"}
         assert len(matches) == 2, "overlapping windows around the same passage must collapse into one"
 
+    def test_search_tool_numbers_passages_for_inline_citation(self):
+        # The reply cites passages as [R1], [R2]... which the page turns into
+        # footnotes; ids must be unique across searches in a session, and the
+        # tool passes on only the best few passages.
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        filler = " filler" * 80
+        audit_db.create_reference_document(
+            "u1", decl["id"], "paper.txt", filler.join(f" trust passage {i}" for i in range(8)) + filler,
+        )
+        session = {"declaration_id": decl["id"]}
+        first = main_module._tool_exec_search_reference_documents(session, None, {"query": "trust"})["matches"]
+        second = main_module._tool_exec_search_reference_documents(session, None, {"query": "passage"})["matches"]
+        assert len(first) == main_module.REFERENCE_MATCHES_PER_SEARCH
+        assert [m["ref_id"] for m in first] == [f"R{i}" for i in range(1, 6)]
+        assert second[0]["ref_id"] == "R6"
+
+    def test_search_excerpt_collapses_broken_line_breaks(self):
+        # A Word-exported PDF's text layer had a line break after every word,
+        # so excerpts rendered one word per line.
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        audit_db.create_reference_document("u1", decl["id"], "paper.pdf", "the\n\nfacilitating\nconditions\n\nbring threats")
+        excerpt = audit_db.search_reference_documents(decl["id"], "facilitating conditions")[0]["excerpt"]
+        assert excerpt == "the facilitating conditions bring threats"
+
     def test_search_reference_documents_no_match_returns_empty(self):
         decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
         audit_db.create_reference_document("u1", decl["id"], "paper.txt", "irrelevant text here")
