@@ -125,6 +125,20 @@ CREATE TABLE IF NOT EXISTS reference_documents (
 );
 
 CREATE INDEX IF NOT EXISTS idx_reference_documents_declaration ON reference_documents(declaration_id);
+
+-- Removing a document (e.g. the same paper uploaded twice) is recorded as a
+-- new row here rather than by editing or deleting the document row, so the
+-- whole module stays append-only: list/search skip documents that have a
+-- removal, and the document plus who removed it when remain on record.
+CREATE TABLE IF NOT EXISTS reference_document_removals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL REFERENCES reference_documents(id),
+    declaration_id INTEGER REFERENCES declarations(id),
+    user_id TEXT NOT NULL,
+    removed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reference_document_removals_document ON reference_document_removals(document_id);
 """
 
 
@@ -448,12 +462,33 @@ def create_reference_document(
     }
 
 
+def record_reference_document_removal(document_id: int, declaration_id: int, user_id: str) -> Optional[Dict[str, Any]]:
+    """Take one document of this declaration off the list and out of search,
+    by appending a removal record. Returns the document's metadata, or None
+    when there's no such (not yet removed) document under this declaration --
+    so a session can never remove another declaration's (another user's) file."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, filename, file_hash FROM reference_documents WHERE id = ? AND declaration_id = ? "
+            "AND id NOT IN (SELECT document_id FROM reference_document_removals)",
+            (document_id, declaration_id),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "INSERT INTO reference_document_removals (document_id, declaration_id, user_id, removed_at) VALUES (?, ?, ?, ?)",
+            (document_id, declaration_id, user_id, _now()),
+        )
+    return dict(row)
+
+
 def list_reference_documents(declaration_id: int) -> List[Dict[str, Any]]:
     """Metadata only (no extracted_text) -- for showing what's on file, not for search."""
     with _connect() as conn:
         rows = conn.execute(
             "SELECT id, user_id, declaration_id, uploaded_at, filename, user_note, file_hash, length(extracted_text) as text_length "
-            "FROM reference_documents WHERE declaration_id = ? ORDER BY id",
+            "FROM reference_documents WHERE declaration_id = ? "
+            "AND id NOT IN (SELECT document_id FROM reference_document_removals) ORDER BY id",
             (declaration_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -484,7 +519,8 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
     terms = [t for t in re.split(r"[\s,，、;；]+", query.strip().lower()) if t]
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT id, filename, user_note, extracted_text FROM reference_documents WHERE declaration_id = ?",
+            "SELECT id, filename, user_note, extracted_text FROM reference_documents "
+            "WHERE declaration_id = ? AND id NOT IN (SELECT document_id FROM reference_document_removals)",
             (declaration_id,),
         ).fetchall()
 

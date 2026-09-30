@@ -604,6 +604,28 @@ async def list_reference_documents_endpoint(request: Request):
     return {"documents": audit_db.list_reference_documents(declaration_id)}
 
 
+@app.delete("/reference-documents/{document_id}")
+async def delete_reference_document_endpoint(request: Request, document_id: int):
+    """Remove a document from this declaration's literature (e.g. a duplicate
+    upload of the same paper). Recorded as an appended removal (the
+    document row is never edited or deleted): it stops appearing in the list
+    and in search, and the removal itself is also logged to audit_log."""
+    session = _get_user_session(request)
+    declaration_id = session.get("declaration_id")
+    if declaration_id is None:
+        raise HTTPException(status_code=400, detail="目前沒有宣告，沒有可以刪除的文獻。")
+    deleted = audit_db.record_reference_document_removal(document_id, declaration_id, _resolve_user_id(request))
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="找不到這份文獻，可能已經刪除，或不屬於目前的宣告。")
+    audit_db.log_action(
+        _resolve_user_id(request), "delete_reference_document",
+        dataset_id=session.get("dataset_id"), declaration_id=declaration_id,
+        request_params={"document_id": document_id, "filename": deleted["filename"], "file_hash": deleted["file_hash"]},
+        is_exploratory=False,
+    )
+    return {"success": True, "deleted": deleted}
+
+
 @app.post("/session/reset")
 async def session_reset(request: Request):
     """Reset current caller's session."""

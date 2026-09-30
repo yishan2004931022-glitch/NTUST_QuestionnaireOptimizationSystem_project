@@ -2064,6 +2064,37 @@ class TestReferenceDocuments:
         assert docs[0]["user_note"] == "Trust 量表來源"
         assert "extracted_text" not in docs[0], "list endpoint must not leak full text"
 
+    def test_delete_removes_document_from_list_and_search_but_keeps_audit_trail(
+        self, synthetic_df, construct_dict, structural_model,
+    ):
+        # e.g. the same paper uploaded twice (PDF + Word export) doubling every
+        # search result. Soft delete: gone from list/search, row and the
+        # removal itself stay in the audit trail.
+        client = _make_client()
+        client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})
+        _upload_synthetic(client, synthetic_df)
+        for name in ("paper.pdf.txt", "paper_copy.txt"):
+            client.post("/reference-documents", files={"file": (name, b"facilitating conditions threats", "text/plain")})
+        docs = client.get("/reference-documents").json()["documents"]
+        copy_id = next(d["id"] for d in docs if d["filename"] == "paper_copy.txt")
+
+        r = client.delete(f"/reference-documents/{copy_id}")
+        assert r.status_code == 200
+        assert [d["filename"] for d in client.get("/reference-documents").json()["documents"]] == ["paper.pdf.txt"]
+        declaration_id = docs[0]["declaration_id"]
+        assert [m["filename"] for m in audit_db.search_reference_documents(declaration_id, "threats")] == ["paper.pdf.txt"]
+        assert client.delete(f"/reference-documents/{copy_id}").status_code == 404
+        actions = [e["action"] for e in client.get("/audit/history").json()["entries"]]
+        assert "delete_reference_document" in actions
+
+    def test_cannot_delete_another_declarations_document(self, synthetic_df, construct_dict, structural_model):
+        other = audit_db.create_declaration("someone_else", {"A": ["A1"]}, {})
+        doc = audit_db.create_reference_document("someone_else", other["id"], "theirs.txt", "private text")
+        client = _make_client()
+        client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})
+        assert client.delete(f"/reference-documents/{doc['id']}").status_code == 404
+        assert audit_db.search_reference_documents(other["id"], "private") != []
+
     def test_upload_rejects_file_with_no_extractable_text(self, synthetic_df, construct_dict, structural_model):
         client = _make_client()
         client.post("/declare", json={"measurement_model": construct_dict, "structural_model": structural_model})

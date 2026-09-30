@@ -538,3 +538,11 @@ def upload_reference_document(filename: str, file_bytes: bytes, user_note: str =
 
 def list_reference_documents() -> Dict[str, Any]:
     return get("/reference-documents")
+
+
+def delete_reference_document(document_id: int) -> Dict[str, Any]:
+    try:
+        resp = requests.delete(f"{BACKEND_URL}/reference-documents/{document_id}", headers=_headers(), timeout=30)
+    except requests.RequestException as e:
+        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+    return _handle(resp)

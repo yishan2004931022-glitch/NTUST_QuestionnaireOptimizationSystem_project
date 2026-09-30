@@ -14,7 +14,8 @@ ARCHITECTURE.md for the reasoning if that changes later.
 import streamlit as st
 
 from api_client import (
-    collect_reference_matches, fix_cjk_bold, is_error, list_reference_documents, post_file, post_json,
+    collect_reference_matches, delete_reference_document, fix_cjk_bold, is_error, list_reference_documents,
+    post_file, post_json,
     render_data_quality_caption, render_ipma, render_measurement, render_optimize_result, render_reply_with_citations,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
@@ -142,10 +143,33 @@ with st.sidebar:
         st.session_state["ref_docs_cache"] = list_reference_documents()
     docs = st.session_state["ref_docs_cache"]
     if not is_error(docs) and docs.get("documents"):
-        with st.expander(f"已上傳的文獻（{len(docs['documents'])} 份）"):
+        with st.expander(f"已上傳的文獻（{len(docs['documents'])} 份）", expanded=True):
+            pending = st.session_state.get("ref_doc_pending_delete")
             for d in docs["documents"]:
                 note = f"　備註：{d['user_note']}" if d.get("user_note") else ""
-                st.caption(f"📄 {d.get('filename')}（{d.get('text_length', 0)} 字元）{note}")
+                name_col, btn_col = st.columns([5, 1])
+                name_col.caption(f"📄 {d.get('filename')}（{d.get('text_length', 0)} 字元）{note}")
+                if pending != d["id"]:
+                    if btn_col.button("🗑", key=f"ref_doc_del_{d['id']}", help="刪除這份文獻"):
+                        st.session_state["ref_doc_pending_delete"] = d["id"]
+                        st.rerun()
+                    continue
+                st.warning(f"確定要刪除「{d.get('filename')}」嗎？刪除後 AI 就不會再搜尋到它（稽核紀錄仍會保留）。")
+                yes_col, no_col = st.columns(2)
+                if yes_col.button("確定刪除", key=f"ref_doc_del_yes_{d['id']}", type="primary"):
+                    result = delete_reference_document(d["id"])
+                    st.session_state.pop("ref_doc_pending_delete", None)
+                    if is_error(result):
+                        show_error(result)
+                    else:
+                        # Let the same file be uploaded again later if wanted.
+                        st.session_state.pop("ref_doc_last_uploaded", None)
+                        st.session_state.pop("ref_docs_cache", None)
+                        st.toast(f"已刪除「{d.get('filename')}」")
+                        st.rerun()
+                if no_col.button("取消", key=f"ref_doc_del_no_{d['id']}"):
+                    st.session_state.pop("ref_doc_pending_delete", None)
+                    st.rerun()
 
     st.divider()
     st.subheader("構面／結構路徑圖")
