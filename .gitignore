@@ -53,10 +53,3 @@ Thumbs.db
 # Local Graphviz install (installed into the project dir instead of
 # Program Files -- binaries/DLLs, not source, never belongs in git)
 /Graphviz/
-
-# Raw questionnaire responses (incl. respondent IPs/member IDs) and the
-# unpublished manuscript -- research data, never belongs in git
-/問卷和論文資料/*
-# ...except the two sample datasets the docs point to
-!/問卷和論文資料/Test_1.xlsx
-!/問卷和論文資料/survey.csv
