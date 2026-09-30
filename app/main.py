@@ -560,7 +560,9 @@ async def upload_reference_document(request: Request, file: UploadFile = File(..
             from pypdf import PdfReader
             import io
             reader = PdfReader(io.BytesIO(content))
-            extracted_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            # Pages joined with a form feed so search can report which PDF
+            # page a cited passage is on (see search_reference_documents).
+            extracted_text = "\f".join(page.extract_text() or "" for page in reader.pages)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"PDF 解析失敗：{e}")
     else:
@@ -1620,6 +1622,8 @@ CHAT_SYSTEM_PROMPT = (
     "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
     "引用文獻時，在用到那段內容的句子後面標上它的 ref_id，格式是 [R3]（多段就寫 [R3][R5]），系統會把它變成註腳並在回覆下方附上原文；"
     "正文用中文轉述重點即可，最多夾一小句關鍵原文，不要整段貼上原文，也不要自己在回覆最後另外列一份文獻清單。"
+    "只有那段原文**確實寫到**的內容才能標 [R編號]：你自己的推論、一般統計知識、以及工具算出來的數字都不要標文獻；"
+    "同一段原文沒寫到的論點，不能因為放在同一段落就一起標上它。引用前先確認原文真的支持那一句，不支持就不要標。"
     "找到的話要引用文獻原文措辭再給建議；沒找到就照實說「沒有找到相關文獻依據，這是我自己的建議，不是文獻改寫」，不要假裝有依據。"
     "任何「新增題項」或「改寫題項」的建議，都要附帶一句：這個建議還沒有實際作答資料可以驗證信效度，"
     "需要重新收集資料才能確認實際表現——不能讓使用者誤以為這種建議已經像刪除/保留既有題項那樣經過真實資料驗證。\n"
@@ -1668,6 +1672,9 @@ CHAT_SYSTEM_PROMPT = (
     "解釋這種構面的信度/權重時，要講清楚這是「一階構面之間」的關係，不是題項層級的關係；"
     "這種構面沒有 Q2predict 數字是正常的（seminr 沒有二階模型的樣本外預測方法，不是計算失敗），不要當成錯誤或缺陷提出來。\n"
     "17. 用繁體中文回覆。"
+    "另外：(a) p 值落在 0.04–0.06 之間（或 p 值與 95% 信賴區間的判斷不一致）時，要提醒這是邊界結果、換一次抽樣就可能改變，不要說得很肯定；"
+    "(b) 工具結果裡有 model_notes 時，要把這次實際估計的模型設定（例如包含了哪個二階構面、哪些構面以形成性估計、結構路徑怎麼改）告訴使用者；"
+    "(c) rerun_optimization 的結果要照 summary 裡的分類講，原本就顯著的路徑沒有被重新估計。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -2274,7 +2281,37 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
         result_summary=result,
         is_exploratory=True,
     )
-    return {"audit_entry_id": entry_id, **result}
+    return {"audit_entry_id": entry_id, "summary": _optimization_summary(result, session), **result}
+
+
+def _optimization_summary(result: dict, session: Dict) -> dict:
+    """Plain statement of what the search did, so the reply can't misread it.
+    Live, the model said an already-significant path "became significant
+    after this re-run" and that the other paths "stayed significant after
+    removing 5% of samples" -- but already-significant paths are neither
+    searched nor re-estimated, and each search only touches its own path."""
+    by_status: Dict[str, List[str]] = {}
+    for entry in result.get("stage_b") or []:
+        by_status.setdefault(entry.get("status"), []).append(entry.get("path"))
+    ignored = []
+    if session.get("formative_constructs"):
+        ignored.append(f"形成性構面（{'、'.join(session['formative_constructs'])}）")
+    if session.get("higher_order_constructs"):
+        ignored.append(f"二階構面（{'、'.join(session['higher_order_constructs'])}）")
+    notes = [
+        "already_significant 的路徑在原始資料就顯著：沒有搜尋、沒有刪除任何樣本、也沒有重新估計，不能說成「刪除樣本後仍顯著」或「這次變顯著」。",
+        "搜尋只針對原本不顯著的路徑逐條進行，每條路徑各自刪除有 L1 標記的少量樣本，不會刪除整份資料的樣本。",
+        "這個優化引擎使用 Python 快速版（題項平均），數字以快速版為準。",
+    ]
+    if ignored:
+        notes.append(f"這個引擎不會套用{'、'.join(ignored)}的設定，全部構面都以反映性、一階的方式計算。")
+    return {
+        "stage_a_passed": (result.get("stage_a") or {}).get("passed"),
+        "already_significant_not_searched": by_status.get("already_significant", []),
+        "became_significant_after_removal": by_status.get("success", []),
+        "still_not_significant": by_status.get("failed", []),
+        "notes": notes,
+    }
 
 
 def _tool_exec_search_reference_documents(session: Dict, request: Request, args: dict) -> dict:
@@ -2347,6 +2384,18 @@ def _trim_seminr_result_for_llm(
     AVE/alpha for it as normal instead of mistaking it for formative output.
     """
     htmt = ((result.get("validity") or {}).get("htmt")) or {}
+    # HTMT is a reflective-measurement criterion; for a formative construct
+    # it isn't meaningful (live, a reply discussed 環境背景/組織環境 HTMT 0.912
+    # right after 環境背景 was declared formative). Drop those pairs.
+    formative_set = set(formative_constructs or [])
+    htmt_excluded_note = None
+    if formative_set:
+        htmt = {
+            row: {col: v for col, v in cols.items() if col not in formative_set}
+            for row, cols in htmt.items() if row not in formative_set
+        }
+        htmt = {row: cols for row, cols in htmt.items() if cols}
+        htmt_excluded_note = f"HTMT 只適用於反映性構面，已排除形成性構面 {'、'.join(sorted(formative_set))} 的配對。"
     # seminr's HTMT matrix is triangular (one construct never appears as a
     # row), so count every construct named on either axis.
     construct_count = len(set(htmt) | {col for cols in htmt.values() for col in cols})
@@ -2391,6 +2440,8 @@ def _trim_seminr_result_for_llm(
         "f_squared": f_squared,
         "predictive": result.get("predictive"),
     }
+    if htmt_excluded_note:
+        trimmed["htmt_note"] = htmt_excluded_note
     if result.get("mediation"):
         trimmed["mediation"] = result["mediation"]
     if result.get("moderation"):
@@ -2454,6 +2505,14 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         if bad:
             return {"error": f"高階構面設定有問題：{bad}"}
 
+        structural_model, substituted = _substitute_higher_order(structural_model, higher_order)
+        unconnected = [n for n in higher_order if not _in_structural_model(n, structural_model)]
+        if unconnected:
+            return {"error": (
+                f"二階構面 {'、'.join(unconnected)} 沒有出現在任何結構路徑裡，它的一階構面也沒有被用來預測其他構面，"
+                "R 不會估計它。請先說明它要影響哪個構面（或被哪些構面影響），再驗證。"
+            )}
+
     l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs, formative_constructs)
     if not l2_passed:
         return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
@@ -2507,7 +2566,53 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         result_summary=result,
         is_exploratory=False,
     )
-    return _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
+    trimmed = _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
+    # Declarations persist across turns, so an analysis asked about one thing
+    # (e.g. a formative construct) can silently include a second-order
+    # construct declared earlier. Spell out the model actually estimated.
+    model_notes = []
+    if higher_order:
+        model_notes.append(
+            "這次的 R 模型包含二階構面："
+            + "；".join(f"{n}＝{'、'.join(spec.get('dimensions', []))}" for n, spec in higher_order.items())
+            + ("。結構路徑中的一階構面已改由二階構面取代：" + "；".join(substituted) if substituted else "")
+        )
+    if formative_constructs:
+        model_notes.append(f"這次的 R 模型把 {'、'.join(sorted(formative_constructs))} 當成形成性構面估計。")
+    if model_notes:
+        trimmed["model_notes"] = model_notes
+        trimmed["structural_model_used"] = structural_model
+    return trimmed
+
+
+def _in_structural_model(name: str, structural_model: Dict[str, List[str]]) -> bool:
+    return name in structural_model or any(name in ivs for ivs in structural_model.values())
+
+
+def _substitute_higher_order(
+    structural_model: Dict[str, List[str]], higher_order: Dict[str, dict],
+) -> tuple:
+    """Declaring "A, B, C together form second-order X" means X takes their
+    place as a predictor. Without this the declared paths still pointed from
+    A, B, C, X was connected to nothing, and seminr silently estimated the
+    first-order model -- live, a "TOE" validation came back with no TOE path
+    or reliability at all while the reply described it as validated.
+    Returns (structural model for this R call, human-readable changes); a
+    second-order construct that is already in a path is left as declared."""
+    sm = {dv: list(ivs) for dv, ivs in structural_model.items()}
+    changes = []
+    for name, spec in (higher_order or {}).items():
+        if _in_structural_model(name, sm):
+            continue
+        dims = set(spec.get("dimensions") or [])
+        for dv, ivs in sm.items():
+            if dv in dims or not dims & set(ivs):
+                continue
+            replaced = [iv for iv in ivs if iv in dims]
+            kept = [iv for iv in ivs if iv not in dims]
+            sm[dv] = kept + [name]
+            changes.append(f"{'、'.join(replaced)} → {dv} 改為 {name} → {dv}")
+    return sm, changes
 
 
 def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:

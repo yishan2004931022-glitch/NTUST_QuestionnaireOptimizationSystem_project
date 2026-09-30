@@ -20,6 +20,7 @@ UPDATE or DELETE anywhere in this module, by design (ARCHITECTURE.md L5).
   optimize_unified) -- a post-hoc sample search is exploratory by
   construction, regardless of what was declared.
 """
+import bisect
 import hashlib
 import json
 import re
@@ -530,7 +531,19 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
         # Word-exported manuscript): excerpts rendered one word per line, and
         # a phrase split across lines could never match. Collapse all runs of
         # whitespace before searching so excerpts come back as clean prose.
-        text = re.sub(r"\s+", " ", row["extracted_text"] or "")
+        # PDF pages are stored separated by a form feed (upload_reference_
+        # document); keep track of where each page starts in the collapsed
+        # text so every passage can say which PDF page it came from. Documents
+        # uploaded before that (or plain text) have no page information.
+        raw_pages = (row["extracted_text"] or "").split("\f")
+        page_starts, parts, pos = [], [], 0
+        for page_text in raw_pages:
+            cleaned = re.sub(r"\s+", " ", page_text).strip()
+            page_starts.append(pos)
+            parts.append(cleaned)
+            pos += len(cleaned) + 1
+        text = " ".join(parts)
+        has_pages = len(raw_pages) > 1
         haystack = text.lower()
         for term in terms:
             start = 0
@@ -542,13 +555,14 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
                 window_end = min(len(text), idx + len(term) + context_chars // 2)
                 window = haystack[window_start:window_end]
                 matched = [t for t in terms if t in window]
-                candidates.append((len(matched), row["id"], window_start, window_end, matched, row, text))
+                page = bisect.bisect_right(page_starts, idx) if has_pages else None
+                candidates.append((len(matched), row["id"], window_start, window_end, matched, row, text, page))
                 start = idx + len(term)
 
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
     matches: List[Dict[str, Any]] = []
     taken: Dict[int, List[tuple]] = {}
-    for score, doc_id, ws, we, matched, row, text in candidates:
+    for score, doc_id, ws, we, matched, row, text, page in candidates:
         if any(ws < te and we > ts for ts, te in taken.get(doc_id, [])):
             continue
         taken.setdefault(doc_id, []).append((ws, we))
@@ -557,6 +571,7 @@ def search_reference_documents(declaration_id: int, query: str, context_chars: i
             "filename": row["filename"],
             "user_note": row["user_note"],
             "matched_terms": matched,
+            "page": page,
             "excerpt": text[ws:we].strip(),
         })
         if len(matches) >= 10:  # cap so one very repetitive document can't flood the LLM's context

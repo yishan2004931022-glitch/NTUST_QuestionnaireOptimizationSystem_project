@@ -351,6 +351,10 @@ def render_seminr_validation(result: Dict) -> None:
     """Render a run_seminr_validation()-shaped result: HTMT + f-squared +
     Q2predict always present, mediation/moderation/weights/vif_items/
     higher_order_constructs only when requested/relevant (phases 2-6, 8)."""
+    for note in result.get("model_notes") or []:
+        st.info(f"ℹ️ {note}")
+    if result.get("htmt_note"):
+        st.caption(result["htmt_note"])
     if result.get("paths"):
         with st.expander("路徑係數（R/seminr 完整版，論文數字以此為準）", expanded=True):
             show_table([
@@ -458,6 +462,13 @@ _CITATION = re.compile(r"\[(R\d+(?:\s*[,，、]\s*R\d+)*)\]")
 _SUPERSCRIPT = str.maketrans("0123456789,", "⁰¹²³⁴⁵⁶⁷⁸⁹˒")
 
 
+def _source_label(match: Dict) -> str:
+    """「投稿0729.pdf・第 8 頁」 -- the page is the PDF's physical page, and
+    only exists for PDFs uploaded after page tracking was added."""
+    page = match.get("page")
+    return f"{match.get('filename')}・第 {page} 頁" if page else str(match.get("filename"))
+
+
 def collect_reference_matches(turns: List[Dict]) -> Dict[str, Dict]:
     """ref_id -> passage, over every search_reference_documents result in the
     conversation, so a reply can cite a passage found in an earlier turn."""
@@ -510,7 +521,7 @@ def render_reply_with_citations(content: str, tool_calls: Optional[List[Dict]] =
             m = refs[rid]
             excerpt = m.get("excerpt", "")
             preview = excerpt[:60] + ("…" if len(excerpt) > 60 else "")
-            with st.expander(f"[{i}] {m.get('filename')}：{preview}"):
+            with st.expander(f"[{i}] {_source_label(m)}：{preview}"):
                 st.write(f"「…{excerpt}…」")
                 if m.get("user_note"):
                     st.caption(f"備註：{m['user_note']}")
@@ -519,7 +530,7 @@ def render_reply_with_citations(content: str, tool_calls: Optional[List[Dict]] =
     if uncited:
         with st.expander(f"其他搜尋到、但沒有被引用的文獻段落（{len(uncited)} 段）"):
             for m in uncited:
-                st.caption(f"📄 {m.get('filename')}")
+                st.caption(f"📄 {_source_label(m)}")
                 st.write(f"「…{m.get('excerpt', '')}…」")
 
 

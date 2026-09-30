@@ -200,8 +200,23 @@ def _render_tool_call(name: str, result: dict) -> None:
             st.caption(f"📚 {result.get('note', '沒有找到相關文獻段落。')}")
         return
 
-    with st.container(border=True):
-        if name == "set_declaration":
+    if name == "set_declaration":
+        # Every field set_declaration can update gets a line; before, an
+        # update of only expected_outcome / formative / higher-order drew an
+        # empty bordered box.
+        lines = []
+        if result.get("expected_outcome"):
+            lines.append(f"已記下你的預期結果：「{result['expected_outcome']}」（只用來對照解釋結果，不會影響任何計算）")
+        if result.get("formative_constructs"):
+            lines.append(f"形成性構面：{'、'.join(result['formative_constructs'])}（改用外部權重與題項 VIF 判斷，不用 AVE／α）")
+        for ho_name, info in (result.get("higher_order_constructs") or {}).items():
+            kind = "形成性" if info.get("formative") else "反映性"
+            lines.append(f"二階構面 {ho_name}（{kind}）＝ {'、'.join(info.get('dimensions', []))}")
+        if not (lines or result.get("construct_dict") or result.get("structural_model") or result.get("declaration_id")):
+            return
+        with st.container(border=True):
+            for line in lines:
+                st.caption(f"✅ {line}")
             if result.get("construct_dict"):
                 st.caption("已更新構面宣告")
                 st.json(result["construct_dict"])
@@ -210,7 +225,10 @@ def _render_tool_call(name: str, result: dict) -> None:
                 st.json(result["structural_model"])
             if result.get("declaration_id"):
                 st.info(f"已建立宣告 #{result['declaration_id']}（{result.get('declaration_created_at', '')}），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告。")
-        elif name == "run_full_pipeline":
+        return
+
+    with st.container(border=True):
+        if name == "run_full_pipeline":
             render_data_quality_caption(result.get("data_quality"))
             if result.get("measurement"):
                 st.markdown("**測量模型（L2）**")

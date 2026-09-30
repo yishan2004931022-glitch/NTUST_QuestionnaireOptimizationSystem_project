@@ -262,7 +262,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 | 工具 | 渲染方式 |
 |---|---|
 | 任何工具回傳 `error` | 黃色警示「⚠️ 執行 `工具名` 時：錯誤訊息」 |
-| `set_declaration` | 「已更新構面宣告」／「已更新結構路徑宣告」＋ JSON |
+| `set_declaration` | 更新了什麼就列什麼：預期結果、形成性構面、二階構面各一行，加上「已更新構面宣告／結構路徑宣告」JSON、已建立宣告的說明；什麼都沒有可顯示時不畫框（原本只更新預期結果或形成性構面時會出現一個空白外框） |
 | `run_full_pipeline` | `render_data_quality_caption` ＋ `render_measurement` ＋ `render_structural` |
 | `rerun_optimization` | 「審計紀錄 #id」＋ `render_optimize_result` |
 | `run_seminr_validation` | `render_seminr_validation`：最上方是「路徑係數（R/seminr 完整版，論文數字以此為準）」表（β、t、p、95% CI、顯著性），接著 HTMT、f²（附 Cohen 門檻 0.02／0.15／0.35）、Q²predict 等 |
@@ -311,6 +311,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 | 寫入 | `session["optimized_construct_dict"]`、`last_pipeline_result.optimize_full_search`；稽核 `optimize_full_search`（**探索性**，`triggered_by: chat`） |
 | 回傳 | `{audit_entry_id, stage_a, stage_b, data_quality, construct_review_suggestions…}` |
 | 規則 | 系統提示第 10 條：只有使用者主動要求才可以呼叫；結果不符預期不能成為呼叫理由 |
+| 結果摘要 | 回傳多一個系統產生的 `summary`：原本就顯著、沒有搜尋也沒有重新估計的路徑；刪樣本後變顯著的路徑；仍不顯著的路徑；以及說明（已顯著的路徑不能說成「刪樣本後仍顯著」或「這次變顯著」；每條路徑各自搜尋；此引擎是 Python 快速版，不套用形成性／二階構面設定）。09-30 實測 AI 把原本就顯著的促成條件說成「這次重算才變顯著」 |
 
 ### 5.4 `search_reference_documents` — 文獻關鍵字搜尋
 
@@ -318,6 +319,7 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 |---|---|
 | 參數 | `query`（必填） |
 | 前置 | session 必須有 `declaration_id`（文獻綁在宣告上）；已移除的文獻不會被搜尋 |
+| 頁碼 | PDF 上傳時各頁以分頁符號串接，搜尋時據此算出每段所在的 **PDF 頁碼**（`page`），註腳顯示「投稿0729.pdf・第 12 頁」。頁碼是 PDF 檔的實際頁序，不一定等於期刊印刷頁碼；純文字檔、以及加入此功能前上傳的 PDF 沒有頁碼（重新上傳即可） |
 | 處理 | 查詢字串依空白、逗號拆成多個關鍵字；每個關鍵字的每個命中都取前後約 400 字作為候選段落，依段落內含的不同關鍵字數排序、去掉重疊段落，最多回傳 10 段（附 `matched_terms`）。刻意不用向量嵌入。原本整串當成一個子字串比對，AI 用「促成條件 態度 負向 影響 關係」這類查詢時永遠找不到；論文又是英文，所以工具說明與規則 9 都要求中文找不到時改用英文術語（例如 facilitating conditions）再搜一次。每次最多傳 5 段給 AI（`REFERENCE_MATCHES_PER_SEARCH`），每段帶 session 內唯一的 `ref_id`（R1、R2…）供引用；搜尋前先把連續空白與換行壓成一個空格（有些 PDF 文字層每個字後面都換行，段落原本會一字一行） |
 | 回傳 | `{matches: [{filename, user_note, excerpt…}]}`；沒找到時 `note` 會說明「沒有任何文獻」或「有 N 份但沒有包含這個關鍵字的段落」 |
 | 規則 | 系統提示第 9 條：刪改增題前必須先搜尋；找到要引用原文，沒找到要照實說 |
@@ -330,6 +332,9 @@ AI 的文字回覆顯示前會先經過 `fix_cjk_bold`：CommonMark 對「`**區
 | 參數 | `bootstrap`（預設 5000，`SEMINR_BOOTSTRAP_DEFAULT`）、`mediation`（[{from, through[], to}]）、`moderation`（[{iv, moderator, dv}]）、`formative_constructs`、`higher_order` |
 | bootstrap 次數 | seminr 的 p 值＝2 × min(估計值 ≤ 0 的比例, > 0 的比例)，是抽樣次數的比例，所以 B 次只能以 2/B 為單位變動。原本預設 200 次，p 只能是 0.01 的倍數（實測：調節效果 p=0.05 判定不顯著，但 95% CI 不含 0）。改成 PLS-SEM 報告標準 5000 次，300×32 的模型約 14 秒。論文用的 SmartPLS 以 t 分配算 p，兩者數值會略有差異 |
 | 單題調節變數 | 調節變數（或被調節的自變數）是單題的人口統計欄位（例如年齡、性別）時，會以單題構面的形式加進這次送給 R 的測量模型；原本 seminr 會直接報錯。名稱既不是構面也不是欄位時，回傳「不是已宣告的構面，也不是資料裡的欄位」 |
+| 二階構面接進結構模型 | 宣告「A、B、C 組成二階構面 X」時，這次送給 R 的結構路徑會把作為預測變數的 A、B、C 改成 X（宣告本身不變）；X 若仍無法接到任何路徑就回傳錯誤。原本 X 沒接上任何路徑，seminr 默默估計了一階模型（09-30 實測 TOE 那題完全沒有 TOE 的結果）。改正後 BotSync 資料：TOE → 態度 β=0.176、p=0.022 |
+| 模型說明 | 結果附 `model_notes` 與 `structural_model_used`：這次實際包含哪個二階構面、哪些構面以形成性估計、結構路徑怎麼改；因為宣告會延續，後面的分析（例如形成性測試）可能帶著先前宣告的二階構面，AI 必須說明，畫面也以藍色說明框顯示 |
+| HTMT 與形成性 | HTMT 只適用於反映性構面，宣告為形成性的構面其配對會被排除並附 `htmt_note`（09-30 實測 AI 拿形成性構面的 HTMT 0.912 做討論） |
 | 前置 | 已上傳、已有構面與結構路徑；高階構面設定合法；**L2 關卡必須通過**（否則回錯誤「跑區辨效度驗證沒有意義」） |
 | 處理 | `run_seminr()` → subprocess 執行 `Rscript r/seminr_wrapper.R`：`estimate_pls()` ＋ `bootstrap_model()`；中介用 `specific_effect_significance()`（沿用已 bootstrap 的模型）；調節用 `interaction_term()`（每筆重建模型並重新 bootstrap，最慢）；形成性 `mode_B`；高階 `higher_composite(two_stage)` |
 | 沒有 R | 回錯誤「這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度」，AI 必須照實轉達 |
@@ -455,6 +460,7 @@ L3 結構路徑：顯著 [ATT → BI, EE → ATT, …]；不顯著 […]；L4 �
 | 15 | 形成性構面：加進 `formative_constructs` 並呼叫 R 版；只看外部權重顯著性與題項 VIF（>3.3 提醒）；絕不能用 AVE/α；看到 `formative_constructs_note` 要主動說明是判準用錯 | 方法論錯誤 |
 | 16 | 高階構面：加進 `higher_order_constructs` 並呼叫 R 版；dimensions 是一階構面名稱；信度／權重描述一階構面之間；沒有 Q²predict 屬正常 | 誤讀二階構面、把正常現象當錯誤 |
 | 17 | 用繁體中文回覆 | — |
+| 補充 | (a) p 值在 0.04–0.06 或與信賴區間判斷不一致時，要提醒是邊界結果；(b) 有 `model_notes` 時要說明實際估計的模型；(c) 優化結果照 `summary` 分類講。引用規則也加強：只有原文**確實寫到**的內容才能標 [R編號]，自己的推論、一般統計知識、工具算出的數字都不標（09-30 實測有引用與原文不符、同一段被標在它沒寫到的論點上） | 邊界結果說得太肯定；模型設定沒交代；誤讀優化結果；引用灌水 |
 
 ---
 

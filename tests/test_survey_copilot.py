@@ -1472,6 +1472,12 @@ class TestChatEndpoint:
         rerun_result = r.json()["tool_calls"][1]["result"]
         assert "stage_a" in rerun_result
         assert "audit_entry_id" in rerun_result
+        # Live, the model called an already-significant path newly significant;
+        # the summary states each path's outcome outright.
+        summary = rerun_result["summary"]
+        statuses = {e["path"]: e["status"] for e in rerun_result.get("stage_b") or []}
+        assert set(summary["already_significant_not_searched"]) == {p for p, s in statuses.items() if s == "already_significant"}
+        assert any("沒有重新估計" in n for n in summary["notes"])
 
         history = client.get("/audit/history").json()["entries"]
         entry = next(e for e in history if e["action"] == "optimize_full_search")
@@ -2155,6 +2161,15 @@ class TestReferenceDocuments:
         excerpt = audit_db.search_reference_documents(decl["id"], "facilitating conditions")[0]["excerpt"]
         assert excerpt == "the facilitating conditions bring threats"
 
+    def test_search_reports_pdf_page_of_each_passage(self):
+        # PDF pages are stored separated by form feeds so a citation can say
+        # which page it's on; plain text has no page.
+        decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
+        audit_db.create_reference_document("u1", decl["id"], "paper.pdf", "intro text\fmethods text\fH5 facilitating conditions")
+        audit_db.create_reference_document("u1", decl["id"], "notes.txt", "facilitating conditions note")
+        pages = {m["filename"]: m["page"] for m in audit_db.search_reference_documents(decl["id"], "facilitating")}
+        assert pages == {"paper.pdf": 3, "notes.txt": None}
+
     def test_search_reference_documents_no_match_returns_empty(self):
         decl = audit_db.create_declaration("u1", {"A": ["A1"]}, {})
         audit_db.create_reference_document("u1", decl["id"], "paper.txt", "irrelevant text here")
@@ -2446,6 +2461,37 @@ class TestRunSeminrValidationChatTool:
         assert "error" not in result
         assert seen["measurement"]["年齡"] == ["年齡"]
         assert seen["bootstrap"] == main_module.SEMINR_BOOTSTRAP_DEFAULT
+
+    def test_substitute_higher_order_replaces_dimensions_as_predictors(self):
+        # Live: a "TOE" second-order validation left 技術/組織/環境 → 態度 in
+        # place, TOE connected to nothing, and seminr silently estimated the
+        # first-order model.
+        sm = {"ATT": ["TR", "TE", "OE", "EC"], "BI": ["ATT"]}
+        new_sm, changes = main_module._substitute_higher_order(
+            sm, {"TOE": {"dimensions": ["TE", "OE", "EC"], "formative": False}},
+        )
+        assert new_sm == {"ATT": ["TR", "TOE"], "BI": ["ATT"]}
+        assert changes == ["TE、OE、EC → ATT 改為 TOE → ATT"]
+        assert sm["ATT"] == ["TR", "TE", "OE", "EC"], "the declared model itself must not be mutated"
+        already = {"ATT": ["TOE"]}
+        assert main_module._substitute_higher_order(already, {"TOE": {"dimensions": ["TE", "OE"]}})[0] == already
+
+    def test_higher_order_not_in_any_path_is_a_clear_error(self, synthetic_df, monkeypatch):
+        # structural is PE <- TR: neither EE nor PE predicts anything, so HO
+        # can't take their place anywhere.
+        session = self._session_with_demographic(synthetic_df)
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: pytest.fail("must not reach R"))
+        result = main_module._tool_exec_run_seminr_validation(
+            session, None, {"higher_order": {"HO": {"dimensions": ["EE", "PE"], "formative": False}}},
+        )
+        assert "HO" in result["error"]
+
+    def test_htmt_excludes_formative_construct_pairs(self):
+        result = TestTrimSeminrResultForLLM._fake_seminr_result(None, ["A", "B", "C"])
+        trimmed = main_module._trim_seminr_result_for_llm(result, formative_constructs={"A"})
+        assert "A" not in trimmed["htmt"]
+        assert all("A" not in cols for cols in trimmed["htmt"].values())
+        assert "A" in trimmed["htmt_note"]
 
     def test_unknown_moderator_is_a_clear_error(self, synthetic_df, monkeypatch):
         session = self._session_with_demographic(synthetic_df)
