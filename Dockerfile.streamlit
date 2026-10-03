@@ -11,4 +11,6 @@ COPY streamlit_app/ .
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8501
 
-CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+# chat_only.py (default): the chat assistant only. app.py: every page.
+ENV STREAMLIT_ENTRY=chat_only.py
+CMD streamlit run "$STREAMLIT_ENTRY" --server.address=0.0.0.0 --server.port=8501 --server.headless=true

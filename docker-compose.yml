@@ -51,5 +51,7 @@ services:
       - API_KEY=${API_KEY:-}
       # Set in .env before giving the URL to anyone: every page asks for it.
       - APP_PASSWORD=${APP_PASSWORD:-}
+      # chat_only.py = only the 對話助手 page; app.py = every page.
+      - STREAMLIT_ENTRY=${STREAMLIT_ENTRY:-chat_only.py}
     env_file:
       - .env

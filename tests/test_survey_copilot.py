@@ -2785,3 +2785,16 @@ class TestLoginGate:
         at = AppTest.from_file(self._script(tmp_path)).run()
         assert any(m.value == "INSIDE" for m in at.markdown)
         assert at.query_params.get("sid")
+
+
+class TestChatOnlyEntry:
+    def test_serves_only_the_chat_page(self, monkeypatch):
+        from streamlit.testing.v1 import AppTest
+        app_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "streamlit_app")
+        sys.path.insert(0, app_dir)
+        import api_client
+        monkeypatch.setattr(api_client, "APP_PASSWORD", "")
+        monkeypatch.chdir(app_dir)
+        at = AppTest.from_file("chat_only.py", default_timeout=30).run()
+        assert not at.exception
+        assert [t.value for t in at.title] == ["🗨️ 對話助手"]
