@@ -137,7 +137,12 @@ with st.sidebar:
                     f"✅ 已上傳「{uploaded.name}」：{result.get('rows')} 筆資料、{result.get('columns')} 個欄位。",
                     "自動偵測到的構面分組（可以直接沿用，也可以跟我說要怎麼調整）：",
                 ]
-                lines += [f"- {c}：{', '.join(items)}" for c, items in result["constructs"].items()]
+                for c, items in result["constructs"].items():
+                    # Worded headers are「構面 - 題目」: listing them as-is
+                    # repeated the construct name in front of every item.
+                    worded = [it.split(" - ", 1)[1].strip() if it.startswith(f"{c} - ") else it for it in items]
+                    sep = "；" if any(" - " in it for it in items) else ", "
+                    lines.append(f"- **{c}**（{len(items)} 題）：{sep.join(worded)}")
                 if result.get("structural_model"):
                     lines.append("檔案裡也附了 structural_model 工作表，讀到的結構路徑：")
                     lines += [f"- {dep} ← {', '.join(indeps)}" for dep, indeps in result["structural_model"].items()]
