@@ -2649,6 +2649,45 @@ class TestExports:
         names = set(zipfile.ZipFile(io.BytesIO(r.content)).namelist())
         assert names == {"分析報告.docx", "分析報告.pdf", "分析成果資料.xlsx", "題項定稿清單.docx", "稽核紀錄附錄.pdf"}
 
+    def test_negative_significant_path_is_not_reported_as_supported(self):
+        from app import export
+        assert export._verdict({"beta": 0.3, "p_value": 0.01}) == "支持"
+        assert export._verdict({"beta": -0.16, "p_value": 0.03}) == "顯著（負向）"
+        assert export._verdict({"beta": 0.3, "p_value": 0.2}) == "不支持"
+        bundle = {"meta": {"rows": 10}, "model": {"constructs": {}, "structural": {"B": ["A"]}},
+                  "r_paths": {"A → B": {"beta": -0.16, "t_stat": -2.2, "p_value": 0.03}}}
+        sentences = dict(export._results_sentences(bundle))["結構模型"]
+        assert "獲得支持" not in sentences[0] and "負向" in sentences[0]
+
+    def test_item_verdicts_follow_loading_and_construct_quality(self):
+        from app import export
+        items = ["A - q1", "A - q2", "A - q3", "A - q4"]
+        bundle = {"model": {"constructs": {"A": items}},
+                  "measurement_before": {"A": {"loadings": {items[0]: 0.9, items[1]: 0.6, items[2]: 0.3, items[3]: 0.8}}},
+                  "r_full": {"reliability": {"A": {"composite_reliability": 0.85, "ave": 0.55}}},
+                  "r_full_trimmed": {"vif_items": {"A": {items[3]: 6.0}}}}
+        verdicts = {r["代碼"]: r["判定"] for r in export.item_assessment(bundle)}
+        assert verdicts == {"A1": "保留", "A2": "保留・建議檢視措辭", "A3": "建議刪除", "A4": "保留・可考慮精簡"}
+        bundle["r_full"]["reliability"]["A"]["ave"] = 0.4
+        assert export.item_assessment(bundle)[1]["判定"] == "建議修改或刪除"
+
+    def test_audit_params_are_readable(self):
+        from app import export
+        text = export._brief_params({"triggered_by": "chat", "max_drop_ratio": 0.05, "require_data_quality_flag": True,
+                                     "structural_model": {"B": ["A", "C"]}})
+        assert "樣本排除上限 5%" in text and "結構模型 2 條路徑" in text and "{" not in text
+        assert export._brief_params({"message": "開始分析", "tool_calls": ["run_full_pipeline"]}).startswith("使用者：「開始分析」")
+
+    def test_workbook_puts_guide_first_and_markers_before_data(self, synthetic_df, construct_dict, structural_model):
+        import io
+        import openpyxl
+        client = self._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        wb = openpyxl.load_workbook(io.BytesIO(client.get("/export/results").content))
+        assert wb.sheetnames[0] == "說明" and wb.active.title == "說明"
+        header = [c.value for c in wb["原始資料"][1]]
+        assert header[:3] == ["原始檔案列號", "L1建議複查", "優化搜尋中被排除（路徑）"]
+        assert wb["原始資料"].freeze_panes == "D2"
+        assert [c.value for c in wb["題項清單"][1]][:3] == ["構面", "代碼", "題目"]
     def test_summary_counts_p_of_zero_as_significant(self):
         # Live: a path with p = 0 (no bootstrap draw on the other side of 0)
         # was listed as not significant because `p or 1` treated 0 as missing.
