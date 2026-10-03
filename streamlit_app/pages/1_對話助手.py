@@ -140,7 +140,7 @@ with st.sidebar:
                 for c, items in result["constructs"].items():
                     # Worded headers are「構面 - 題目」: listing them as-is
                     # repeated the construct name in front of every item.
-                    worded = [it.split(" - ", 1)[1].strip() if it.startswith(f"{c} - ") else it for it in items]
+                    worded = [it.split(" - ", 1)[1].strip().rstrip("。") if it.startswith(f"{c} - ") else it for it in items]
                     sep = "；" if any(" - " in it for it in items) else ", "
                     lines.append(f"- **{c}**（{len(items)} 題）：{sep.join(worded)}")
                 if result.get("structural_model"):
