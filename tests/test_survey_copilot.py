@@ -2625,7 +2625,10 @@ class TestExports:
         assert r.status_code == 200
         d = docx.Document(io.BytesIO(r.content))
         headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
-        assert "4. 結構模型（L3）" in headings and "6. 優化搜尋（L4，探索性）" in headings
+        assert "4. 結構模型（L3）" in headings and any(h.endswith("優化搜尋（L4，探索性）") for h in headings)
+        # Optional sections that are absent leave no gap in the numbering.
+        numbers = [int(h.split(".")[0]) for h in headings if h[:1].isdigit()]
+        assert numbers == list(range(1, len(numbers) + 1))
         cells = [c.text for t in d.tables for row in t.rows for c in row.cells]
         assert "TR → PE" in cells and "< .001" in cells
         actions = [e["action"] for e in client.get("/audit/history").json()["entries"]]

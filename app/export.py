@@ -20,6 +20,7 @@ exploratory results (anything from the L4 optimization search) are kept
 apart from confirmatory ones and labelled.
 """
 import io
+import re
 import json
 import numbers
 import os
@@ -82,6 +83,13 @@ def _file_row(idx: Any) -> Optional[int]:
     if isinstance(idx, numbers.Integral) or (isinstance(idx, str) and idx.isdigit()):
         return int(idx) + 2
     return None
+
+
+def _short_time(iso: Optional[str]) -> str:
+    """2026-10-03T06:10:46.103713+00:00 -> 2026-10-03 06:10 UTC"""
+    if not iso:
+        return "—"
+    return iso[:16].replace("T", " ") + (" UTC" if "+00:00" in iso or iso.endswith("Z") else "")
 
 
 def utc_now_text() -> str:
@@ -149,16 +157,20 @@ def report_blocks(bundle: Dict[str, Any]) -> List[Block]:
     T = _Tables()
     meta, model = bundle["meta"], bundle["model"]
     before = bundle.get("measurement_before") or {}
-    b: List[Block] = [("title", "問卷診斷與優化分析報告")]
-    b.append(T("報告基本資訊", ["項目", "內容"], [
-        ["資料檔", meta.get("filename") or "—"],
-        ["有效樣本數／欄位數", f"{meta.get('rows')} ／ {meta.get('columns')}"],
-        ["資料雜湊值（SHA-256）", meta.get("dataset_hash")],
-        ["研究設計宣告", f"#{meta['declaration_id']}（{meta.get('declaration_created_at') or '—'}）" if meta.get("declaration_id") else "尚未建立宣告"],
-        ["報告產生時間", meta.get("generated_at")],
-    ], note="資料雜湊值可確認報告對應哪一份資料；宣告時間是驗證性分析的基準點。"))
+    b: List[Block] = [("cover", {
+        "title": "問卷診斷與優化分析報告",
+        "subtitle": "PLS-SEM 測量模型、結構模型與優化搜尋結果",
+        "info": [
+            ("資料檔", meta.get("filename") or "—"),
+            ("有效樣本數／欄位數", f"{meta.get('rows')} ／ {meta.get('columns')}"),
+            ("研究設計宣告", f"#{meta['declaration_id']}（{_short_time(meta.get('declaration_created_at'))}）" if meta.get("declaration_id") else "尚未建立宣告"),
+            ("報告產生時間", meta.get("generated_at")),
+            ("資料雜湊值（SHA-256）", meta.get("dataset_hash")),
+        ],
+        "note": "資料雜湊值可確認報告對應哪一份資料；宣告時間是驗證性分析的基準點。",
+    })]
 
-    b += [("h1", "摘要"), ("bullets", _summary_lines(bundle))]
+    b.append(("summary", {"title": "摘要", "lines": _summary_lines(bundle)}))
 
     b.append(("h1", "1. 研究模型"))
     b.append(T("構面與題項", ["構面", "題數", "題目"],
@@ -242,9 +254,13 @@ def report_blocks(bundle: Dict[str, Any]) -> List[Block]:
     else:
         b.append(("note", EXPLORATORY_NOTE))
         removed = opt.get("removed_items") or []
-        b.append(T("Stage A：刪除的題項", ["構面", "刪除的題項", "說明"],
-                   [[r["construct"], "；".join(_item_label(i) for i in r["items"]), r.get("detail", "")] for r in removed],
-                   note="刪題至每個構面 AVE ≥ 0.50，每構面至少保留 2 題。" if removed else "所有構面原本就達標，沒有刪除題項。"))
+        if removed:
+            b.append(T("Stage A：刪除的題項", ["構面", "刪除的題項", "說明"],
+                       [[r["construct"], "；".join(_item_label(i) for i in r["items"]), r.get("detail", "")] for r in removed],
+                       note="刪題至每個構面 AVE ≥ 0.50，每構面至少保留 2 題。"))
+        else:
+            b.append(("h2", "Stage A：題項刪除"))
+            b.append(("p", "所有構面的 AVE 原本就達 0.50，沒有刪除任何題項。"))
         if bundle.get("r_after_reliability"):
             r_before = (bundle.get("r_full") or {}).get("reliability") or {}
             after = bundle["r_after_reliability"]
@@ -278,9 +294,15 @@ def report_blocks(bundle: Dict[str, Any]) -> List[Block]:
     b += [("h1", "8. 說明與限制"), ("bullets", [
         "結構模型與信度以 R/seminr（PLS 演算法）結果為準；Python 快速版為近似計算，數字可能略有差異。",
         "bootstrap 的 p 值為抽樣比例，p 值接近 0.05 的路徑結論可能隨抽樣改變，報告時應保守解讀。",
-        "優化搜尋（第 6 節）屬探索性分析，不能取代原始模型的驗證性結果。",
+        "「優化搜尋」一節屬探索性分析，不能取代原始模型的驗證性結果。",
         "各步驟的時間與參數見「稽核紀錄附錄」。本報告由系統自動產生，撰寫論文時請自行確認內容與研究脈絡一致。",
     ])]
+    # Optional sections (進階分析, 文獻依據) may be absent: number what's left.
+    n = 0
+    for i, (kind, payload) in enumerate(b):
+        if kind == "h1":
+            n += 1
+            b[i] = ("h1", f"{n}. " + re.sub(r"^\d+\.\s*", "", payload))
     return b
 
 
@@ -309,16 +331,20 @@ def item_list_blocks(bundle: Dict[str, Any]) -> List[Block]:
     T = _Tables()
     meta = bundle["meta"]
     rows = item_rows(bundle)
-    b: List[Block] = [("title", "題項定稿清單"),
-                      ("p", f"資料檔：{meta.get('filename') or '—'}　產生時間：{meta.get('generated_at')}"),
-                      ("note", "依目前的分析結果列出每一題的狀態，作為下一版問卷的依據。刪除建議來自探索性優化，"
-                               "改版前請確認理論定義與原量表；任何新增或改寫的題目都需要重新施測才能驗證。")]
+    kept = sum(1 for r in rows if r["狀態"].startswith("保留"))
+    flagged = sum(1 for r in rows if "建議檢視" in r["狀態"])
+    b: List[Block] = [
+        ("header", {"title": "題項定稿清單", "info": [("資料檔", meta.get("filename") or "—"), ("產生時間", meta.get("generated_at"))]}),
+        ("summary", {"title": "總覽", "lines": [
+            f"共 {len(bundle['model']['constructs'])} 個構面、{len(rows)} 題：保留 {kept} 題（其中 {flagged} 題負荷量偏低、建議檢視），刪除 {len(rows) - kept} 題。",
+            "刪除建議來自探索性優化，改版前請確認理論定義與原量表。",
+            "任何新增或改寫的題目都需要重新施測才能驗證。",
+        ]}),
+    ]
     for construct in bundle["model"]["constructs"]:
         sub = [r for r in rows if r["構面"] == construct]
         b.append(T(f"構面：{construct}", ["#", "題目", "負荷量", "狀態", "說明"],
                    [[i + 1, r["題目"], _num(r["負荷量"]), r["狀態"], r["說明"] or "—"] for i, r in enumerate(sub)]))
-    kept = sum(1 for r in rows if r["狀態"].startswith("保留"))
-    b.append(("p", f"合計 {len(rows)} 題：保留 {kept} 題、刪除 {len(rows) - kept} 題。"))
     return b
 
 
@@ -357,11 +383,17 @@ def audit_blocks(bundle: Dict[str, Any]) -> List[Block]:
     entries = bundle.get("audit") or []
     n_exp = sum(1 for e in entries if e["is_exploratory"])
     return [
-        ("title", "稽核紀錄附錄"),
-        ("p", f"資料檔：{meta.get('filename') or '—'}　資料雜湊值：{meta.get('dataset_hash')}"),
-        ("p", f"研究設計宣告：#{meta.get('declaration_id') or '—'}（{meta.get('declaration_created_at') or '—'}）　產生時間：{meta.get('generated_at')}"),
-        ("note", "系統把每一個分析動作寫入只能新增、不能修改的稽核紀錄。宣告時間之後，凡是為了搜尋顯著性而調整資料或題項的動作，"
-                 f"都標記為「探索性」，與驗證性分析分開。本次共 {len(entries)} 筆紀錄，其中探索性 {n_exp} 筆。"),
+        ("header", {"title": "稽核紀錄附錄", "info": [
+            ("資料檔", meta.get("filename") or "—"),
+            ("研究設計宣告", f"#{meta.get('declaration_id') or '—'}（{_short_time(meta.get('declaration_created_at'))}）"),
+            ("產生時間", meta.get("generated_at")),
+            ("資料雜湊值", meta.get("dataset_hash")),
+        ]}),
+        ("summary", {"title": "說明", "lines": [
+            f"共 {len(entries)} 筆紀錄：驗證性 {len(entries) - n_exp} 筆、探索性 {n_exp} 筆。",
+            "系統把每一個分析動作寫入只能新增、不能修改的稽核紀錄。",
+            "宣告時間之後，凡是為了搜尋顯著性而調整資料或題項的動作都標記為「探索性」，與驗證性分析分開。",
+        ]}),
         T("分析步驟紀錄", ["#", "時間（UTC）", "動作", "性質", "主要參數"],
           [[i + 1, e["created_at"][:19].replace("T", " "), _action_label(e["action"]), "探索性" if e["is_exploratory"] else "驗證性",
             _brief_params(e.get("request_params"))] for i, e in enumerate(entries)],
@@ -370,77 +402,260 @@ def audit_blocks(bundle: Dict[str, Any]) -> List[Block]:
 
 
 # ─── renderers ────────────────────────────────────────────────────────
+# One visual language for every document: a deep-teal accent for headings
+# and rules, a pale tint behind table headers and summary boxes, numbers
+# right-aligned, 「顯著」 in bold and 「不顯著」 in grey.
 
-def render_docx(blocks: List[Block]) -> bytes:
+ACCENT = "1F5A5E"        # headings, cover band, header rules
+ACCENT_SOFT = "E3EEEC"   # table header / summary box fill
+ZEBRA = "F6F9F8"         # alternate table rows
+MUTED = "6B7775"         # notes, captions, page furniture
+
+
+def _is_numeric_cell(v: Any) -> bool:
+    text = str(v).strip()
+    if text in ("—", ""):
+        return True
+    if text.startswith("< ") or text.startswith("["):
+        return True
+    try:
+        float(text.replace(",", ""))
+        return True
+    except ValueError:
+        return False
+
+
+def _numeric_columns(headers: List[str], rows: List[List[Any]]) -> List[bool]:
+    """A column is numeric when every non-empty cell parses as a number,
+    "< .001", a confidence interval, or "—" -- those are right-aligned."""
+    out = []
+    for i in range(len(headers)):
+        cells = [r[i] for r in rows if i < len(r)]
+        real = [c for c in cells if str(c).strip() not in ("—", "")]
+        out.append(bool(real) and all(_is_numeric_cell(c) for c in cells))
+    return out
+
+
+def render_docx(blocks: List[Block], doc_title: str = "") -> bytes:
     from docx import Document
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Pt
+    from docx.shared import Cm, Pt, RGBColor
 
+    accent, muted = RGBColor.from_string(ACCENT), RGBColor.from_string(MUTED)
     doc = Document()
-    normal = doc.styles["Normal"]
-    normal.font.name = "Calibri"
-    normal.font.size = Pt(10.5)
-    # East Asian text needs its own font slot or Word falls back per glyph.
-    normal.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft JhengHei")
+    section = doc.sections[0]
+    section.page_height, section.page_width = Cm(29.7), Cm(21.0)
+    section.orientation = WD_ORIENT.PORTRAIT
+    section.left_margin = section.right_margin = Cm(2.2)
+    section.top_margin, section.bottom_margin = Cm(2.0), Cm(2.0)
 
-    def cjk(run) -> None:
-        run.font.name = "Calibri"
-        run._element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "Microsoft JhengHei")
+    def set_fonts(style_or_run, size=None, bold=None, color=None) -> None:
+        font = style_or_run.font
+        font.name = "Calibri"
+        if size:
+            font.size = Pt(size)
+        if bold is not None:
+            font.bold = bold
+        if color is not None:
+            font.color.rgb = color
+        el = style_or_run.element if hasattr(style_or_run, "element") else style_or_run._element
+        el.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "Microsoft JhengHei")
 
-    def apa_borders(table) -> None:
-        """APA tables: no vertical lines; rules above and below the header
-        row and below the last row only."""
-        borders = OxmlElement("w:tblBorders")
+    set_fonts(doc.styles["Normal"], size=10.5)
+    doc.styles["Normal"].paragraph_format.space_after = Pt(4)
+    doc.styles["Normal"].paragraph_format.line_spacing = 1.25
+    for name, size in (("Heading 1", 15), ("Heading 2", 12)):
+        set_fonts(doc.styles[name], size=size, bold=True, color=accent)
+        doc.styles[name].paragraph_format.space_before = Pt(16 if name == "Heading 1" else 10)
+        doc.styles[name].paragraph_format.space_after = Pt(6)
+
+    def shade(cell, fill: str) -> None:
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), fill)
+        cell._tc.get_or_add_tcPr().append(shd)
+
+    def borders(table, inner_header_rule: bool = True) -> None:
+        """APA: rules above and below the header and below the last row."""
+        b = OxmlElement("w:tblBorders")
         for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
             el = OxmlElement(f"w:{edge}")
-            el.set(qn("w:val"), "single" if edge in ("top", "bottom") else "nil")
-            el.set(qn("w:sz"), "8")
-            borders.append(el)
-        table._tbl.tblPr.append(borders)
-        for cell in table.rows[0].cells:
-            tc_borders = OxmlElement("w:tcBorders")
-            bottom = OxmlElement("w:bottom")
-            bottom.set(qn("w:val"), "single")
-            bottom.set(qn("w:sz"), "6")
-            tc_borders.append(bottom)
-            cell._tc.get_or_add_tcPr().append(tc_borders)
+            if edge in ("top", "bottom"):
+                el.set(qn("w:val"), "single")
+                el.set(qn("w:sz"), "10")
+                el.set(qn("w:color"), ACCENT)
+            else:
+                el.set(qn("w:val"), "nil")
+            b.append(el)
+        # Schema order: tblBorders comes before tblLayout / tblLook.
+        tbl_pr = table._tbl.tblPr
+        anchor = next((c for c in tbl_pr if c.tag in (qn("w:shd"), qn("w:tblLayout"), qn("w:tblCellMar"), qn("w:tblLook"))), None)
+        if anchor is not None:
+            anchor.addprevious(b)
+        else:
+            tbl_pr.append(b)
+        if inner_header_rule:
+            for cell in table.rows[0].cells:
+                tcb = OxmlElement("w:tcBorders")
+                bottom = OxmlElement("w:bottom")
+                bottom.set(qn("w:val"), "single")
+                bottom.set(qn("w:sz"), "6")
+                bottom.set(qn("w:color"), ACCENT)
+                tcb.append(bottom)
+                tc_pr = cell._tc.get_or_add_tcPr()
+                # Schema order: tcBorders comes before shd.
+                shd = tc_pr.find(qn("w:shd"))
+                if shd is not None:
+                    shd.addprevious(tcb)
+                else:
+                    tc_pr.append(tcb)
 
+    def cell_text(cell, text: Any, *, bold=False, size=9.5, color=None, align=None) -> None:
+        cell.text = ""
+        p = cell.paragraphs[0]
+        p.paragraph_format.space_after = Pt(0)
+        if align:
+            p.alignment = align
+        run = p.add_run("" if text is None else str(text))
+        set_fonts(run, size=size, bold=bold, color=color)
+
+    def fit_width(table, widths_cm: List[float]) -> None:
+        """Fix the column widths. Word reads the cell widths, while LibreOffice
+        and Pages read the table grid and width, so set all three."""
+        table.autofit = False
+        tbl_pr = table._tbl.tblPr
+        tbl_w = tbl_pr.find(qn("w:tblW"))
+        if tbl_w is None:
+            tbl_w = OxmlElement("w:tblW")
+            tbl_pr.append(tbl_w)
+        tbl_w.set(qn("w:type"), "dxa")
+        tbl_w.set(qn("w:w"), str(int(sum(widths_cm) * 567)))
+        for col, w in zip(table._tbl.tblGrid.findall(qn("w:gridCol")), widths_cm):
+            col.set(qn("w:w"), str(int(w * 567)))
+        for row in table.rows:
+            for cell, w in zip(row.cells, widths_cm):
+                cell.width = Cm(w)
+
+    def footer() -> None:
+        p = section.footer.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        lead = p.add_run(f"{doc_title}　·　第 " if doc_title else "第 ")
+        set_fonts(lead, size=8.5, color=muted)
+        run = p.add_run()
+        for tag, text in (("begin", None), (None, "PAGE"), ("end", None)):
+            if tag:
+                fld = OxmlElement("w:fldChar")
+                fld.set(qn("w:fldCharType"), tag)
+                run._r.append(fld)
+            else:
+                instr = OxmlElement("w:instrText")
+                instr.set(qn("xml:space"), "preserve")
+                instr.text = text
+                run._r.append(instr)
+        set_fonts(run, size=8.5, color=muted)
+        tail = p.add_run(" 頁")
+        set_fonts(tail, size=8.5, color=muted)
+
+    def info_table(info: List[Tuple[str, Any]]) -> None:
+        t = doc.add_table(rows=0, cols=2)
+        t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        for k, v in info:
+            cells = t.add_row().cells
+            cell_text(cells[0], k, bold=True, color=accent)
+            cell_text(cells[1], v)
+        fit_width(t, [4.5, 12.1])
+        borders(t, inner_header_rule=False)
+
+    footer()
     for kind, payload in blocks:
-        if kind == "title":
-            for run in doc.add_heading(payload, level=0).runs:
-                cjk(run)
+        if kind == "cover":
+            for _ in range(5):
+                doc.add_paragraph()
+            band = doc.add_paragraph()
+            set_fonts(band.add_run("SURVEY CO-PILOT"), size=10, bold=True, color=accent)
+            title = doc.add_paragraph()
+            set_fonts(title.add_run(payload["title"]), size=26, bold=True, color=accent)
+            sub = doc.add_paragraph()
+            set_fonts(sub.add_run(payload.get("subtitle", "")), size=12, color=muted)
+            sub.paragraph_format.space_after = Pt(28)
+            info_table(payload["info"])
+            if payload.get("note"):
+                n = doc.add_paragraph()
+                n.paragraph_format.space_before = Pt(8)
+                set_fonts(n.add_run(payload["note"]), size=9, color=muted)
+            # A new section rather than a page-break run, which some viewers
+            # draw as an empty box; the footer carries over.
+            doc.add_section(WD_SECTION.NEW_PAGE)
+        elif kind == "header":
+            title = doc.add_paragraph()
+            set_fonts(title.add_run(payload["title"]), size=22, bold=True, color=accent)
+            info_table(payload.get("info") or [])
+            doc.add_paragraph()
+        elif kind == "summary":
+            t = doc.add_table(rows=1, cols=1)
+            cell = t.rows[0].cells[0]
+            shade(cell, ACCENT_SOFT)
+            cell_text(cell, payload.get("title", "摘要"), bold=True, size=11, color=accent)
+            for line in payload["lines"]:
+                p = cell.add_paragraph(style="List Bullet")
+                p.paragraph_format.space_after = Pt(2)
+                set_fonts(p.add_run(line), size=10)
+            fit_width(t, [16.6])
+            borders(t, inner_header_rule=False)
+            doc.add_paragraph()
+        elif kind == "title":
+            set_fonts(doc.add_paragraph().add_run(payload), size=22, bold=True, color=accent)
         elif kind in ("h1", "h2"):
-            for run in doc.add_heading(payload, level=1 if kind == "h1" else 2).runs:
-                cjk(run)
+            doc.add_heading(payload, level=1 if kind == "h1" else 2)
         elif kind == "p":
             doc.add_paragraph(payload)
         elif kind == "note":
-            doc.add_paragraph().add_run(payload).italic = True
+            set_fonts(doc.add_paragraph().add_run(payload), size=9, color=muted)
         elif kind == "bullets":
             for line in payload:
                 doc.add_paragraph(line, style="List Bullet")
         elif kind == "table":
-            doc.add_paragraph().add_run(f"表 {payload['number']}").bold = True
-            doc.add_paragraph().add_run(payload["title"]).italic = True
+            cap = doc.add_paragraph()
+            cap.paragraph_format.space_before = Pt(8)
+            cap.paragraph_format.keep_with_next = True
+            set_fonts(cap.add_run(f"表 {payload['number']}　"), size=10, bold=True, color=accent)
+            title_run = cap.add_run(payload["title"])
+            set_fonts(title_run, size=10)
+            title_run.italic = True
             rows = payload["rows"]
             if not rows:
-                doc.add_paragraph().add_run("（沒有資料）").italic = True
+                set_fonts(doc.add_paragraph().add_run("（沒有資料）"), size=9, color=muted)
                 continue
-            table = doc.add_table(rows=1, cols=len(payload["headers"]))
-            for cell, h in zip(table.rows[0].cells, payload["headers"]):
-                cell.text = str(h)
-                for run in cell.paragraphs[0].runs:
-                    run.bold = True
-            for r in rows:
-                for cell, v in zip(table.add_row().cells, r):
-                    cell.text = "" if v is None else str(v)
-            apa_borders(table)
+            numeric = _numeric_columns(payload["headers"], rows)
+            t = doc.add_table(rows=1, cols=len(payload["headers"]))
+            t.alignment = WD_TABLE_ALIGNMENT.CENTER
+            for i, (cell, h) in enumerate(zip(t.rows[0].cells, payload["headers"])):
+                shade(cell, ACCENT_SOFT)
+                cell_text(cell, h, bold=True, color=accent, align=WD_ALIGN_PARAGRAPH.RIGHT if numeric[i] else None)
+            for n_row, r in enumerate(rows):
+                cells = t.add_row().cells
+                for i, (cell, v) in enumerate(zip(cells, r)):
+                    text = "" if v is None else str(v)
+                    cell_text(cell, text,
+                              bold=text == "顯著",
+                              color=muted if text == "不顯著" else None,
+                              align=WD_ALIGN_PARAGRAPH.RIGHT if numeric[i] else None)
+                    if n_row % 2 == 1:
+                        shade(cell, ZEBRA)
+            fit_width(t, _column_widths(payload["headers"], rows, 16.6))
+            borders(t)
             if payload.get("note"):
                 note = doc.add_paragraph()
-                note.add_run("註：").italic = True
-                note.add_run(payload["note"])
-            doc.add_paragraph()
+                note.paragraph_format.space_before = Pt(3)
+                lead = note.add_run("註：")
+                set_fonts(lead, size=8.5, color=muted)
+                lead.italic = True
+                set_fonts(note.add_run(payload["note"]), size=8.5, color=muted)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -493,59 +708,134 @@ def _column_widths(headers: List[str], rows: List[List[Any]], total: float) -> L
     return [total * w / sum(weights) for w in weights]
 
 
-def render_pdf(blocks: List[Block], landscape_page: bool = False) -> bytes:
+def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str = "") -> bytes:
     from xml.sax.saxutils import escape
 
     from reportlab.lib import colors
+    from reportlab.lib.enums import TA_RIGHT
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
-    from reportlab.platypus import ListFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import (KeepTogether, ListFlowable, PageBreak, Paragraph, SimpleDocTemplate,
+                                    Spacer, Table, TableStyle)
 
     font = _pdf_font()
-    base = ParagraphStyle("base", fontName=font, fontSize=9.5, leading=14, wordWrap="CJK")
-    styles = {
-        "title": ParagraphStyle("title", parent=base, fontSize=17, leading=24, spaceAfter=10),
-        "h1": ParagraphStyle("h1", parent=base, fontSize=13, leading=19, spaceBefore=12, spaceAfter=6),
-        "h2": ParagraphStyle("h2", parent=base, fontSize=11, leading=16, spaceBefore=8, spaceAfter=4),
+    accent, soft, zebra, muted = (colors.HexColor("#" + c) for c in (ACCENT, ACCENT_SOFT, ZEBRA, MUTED))
+    base = ParagraphStyle("base", fontName=font, fontSize=9.5, leading=14.5, wordWrap="CJK")
+    st = {
+        "cover_band": ParagraphStyle("cb", parent=base, fontSize=10, textColor=accent, spaceAfter=6),
+        "cover_title": ParagraphStyle("ct", parent=base, fontSize=26, leading=34, textColor=accent, spaceAfter=8),
+        "cover_sub": ParagraphStyle("cs", parent=base, fontSize=12, leading=18, textColor=muted, spaceAfter=26),
+        "title": ParagraphStyle("t", parent=base, fontSize=20, leading=27, textColor=accent, spaceAfter=10),
+        "h1": ParagraphStyle("h1", parent=base, fontSize=14, leading=20, textColor=accent, spaceBefore=14, spaceAfter=6),
+        "h2": ParagraphStyle("h2", parent=base, fontSize=11.5, leading=16, textColor=accent, spaceBefore=8, spaceAfter=4),
         "p": ParagraphStyle("p", parent=base, spaceAfter=6),
-        "note": ParagraphStyle("note", parent=base, fontSize=8.5, leading=12, textColor=colors.HexColor("#444444"), spaceAfter=6),
-        "cell": ParagraphStyle("cell", parent=base, fontSize=8.5, leading=11.5),
+        "note": ParagraphStyle("n", parent=base, fontSize=8.5, leading=12.5, textColor=muted, spaceAfter=6),
+        "cap": ParagraphStyle("cap", parent=base, fontSize=10, leading=14, spaceBefore=10, spaceAfter=4),
+        "cell": ParagraphStyle("c", parent=base, fontSize=8.8, leading=12),
+        "cell_r": ParagraphStyle("cr", parent=base, fontSize=8.8, leading=12, alignment=TA_RIGHT),
+        "head": ParagraphStyle("h", parent=base, fontSize=8.8, leading=12, textColor=accent),
+        "head_r": ParagraphStyle("hr", parent=base, fontSize=8.8, leading=12, textColor=accent, alignment=TA_RIGHT),
+        "box_title": ParagraphStyle("bt", parent=base, fontSize=11, leading=16, textColor=accent, spaceAfter=4),
+        "info_k": ParagraphStyle("ik", parent=base, textColor=accent),
     }
     pagesize = landscape(A4) if landscape_page else A4
-    width = pagesize[0] - 36 * mm
+    margin = 18 * mm
+    width = pagesize[0] - 2 * margin
 
     def para(text: Any, style: str) -> Paragraph:
-        return Paragraph(escape(str(text)).replace("\n", "<br/>"), styles[style])
+        return Paragraph(escape(str(text)).replace("\n", "<br/>"), st[style])
+
+    def info_table(info: List[Tuple[str, Any]]) -> Table:
+        t = Table([[para(k, "info_k"), para(v, "p")] for k, v in info], colWidths=[width * 0.28, width * 0.72])
+        t.setStyle(TableStyle([
+            ("LINEABOVE", (0, 0), (-1, 0), 1.2, accent), ("LINEBELOW", (0, -1), (-1, -1), 1.2, accent),
+            ("LINEBELOW", (0, 0), (-1, -2), 0.3, soft),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        return t
 
     story: List[Any] = []
     for kind, payload in blocks:
-        if kind in ("title", "h1", "h2", "p", "note"):
+        if kind == "cover":
+            story += [Spacer(1, 55 * mm), para("SURVEY CO-PILOT", "cover_band"), para(payload["title"], "cover_title"),
+                      para(payload.get("subtitle", ""), "cover_sub"), info_table(payload["info"])]
+            if payload.get("note"):
+                story += [Spacer(1, 6), para(payload["note"], "note")]
+            story.append(PageBreak())
+        elif kind == "header":
+            story += [para(payload["title"], "title"), info_table(payload.get("info") or []), Spacer(1, 10)]
+        elif kind == "summary":
+            inner = [para(payload.get("title", "摘要"), "box_title"),
+                     ListFlowable([para(line, "p") for line in payload["lines"]], bulletType="bullet", start="•",
+                                  leftIndent=10, bulletColor=accent)]
+            box = Table([[inner]], colWidths=[width])
+            box.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), soft), ("LINEBEFORE", (0, 0), (0, -1), 3, accent),
+                ("LEFTPADDING", (0, 0), (-1, -1), 12), ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+                ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+            ]))
+            story += [box, Spacer(1, 10)]
+        elif kind in ("title", "h1", "h2", "p", "note"):
             story.append(para(payload, kind))
         elif kind == "bullets":
-            story.append(ListFlowable([para(line, "p") for line in payload], bulletType="bullet", start="•", leftIndent=12))
+            story.append(ListFlowable([para(line, "p") for line in payload], bulletType="bullet", start="•",
+                                      leftIndent=12, bulletColor=accent))
         elif kind == "table":
-            story.append(para(f"表 {payload['number']}　{payload['title']}", "h2"))
+            caption = Paragraph(f'<font color="#{ACCENT}">表 {payload["number"]}</font>　<i>{escape(payload["title"])}</i>', st["cap"])
             rows = payload["rows"]
             if not rows:
-                story.append(para("（沒有資料）", "note"))
+                story += [caption, para("（沒有資料）", "note")]
                 continue
-            data = [[para(h, "cell") for h in payload["headers"]]] + [[para("" if v is None else v, "cell") for v in r] for r in rows]
+            numeric = _numeric_columns(payload["headers"], rows)
+
+            def cell(v: Any, i: int) -> Paragraph:
+                text = "" if v is None else str(v)
+                style = "cell_r" if numeric[i] else "cell"
+                if text == "顯著":
+                    return Paragraph(f"<b>{escape(text)}</b>", st[style])
+                if text == "不顯著":
+                    return Paragraph(f'<font color="#{MUTED}">{escape(text)}</font>', st[style])
+                return para(text, style)
+
+            data = [[para(h, "head_r" if numeric[i] else "head") for i, h in enumerate(payload["headers"])]]
+            data += [[cell(v, i) for i, v in enumerate(r)] for r in rows]
             t = Table(data, colWidths=_column_widths(payload["headers"], rows, width), repeatRows=1)
-            t.setStyle(TableStyle([
-                ("LINEABOVE", (0, 0), (-1, 0), 0.8, colors.black),
-                ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.black),
-                ("LINEBELOW", (0, -1), (-1, -1), 0.8, colors.black),
+            style = [
+                ("BACKGROUND", (0, 0), (-1, 0), soft),
+                ("LINEABOVE", (0, 0), (-1, 0), 1.2, accent),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.6, accent),
+                ("LINEBELOW", (0, -1), (-1, -1), 1.2, accent),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ]))
-            story.append(t)
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+            style += [("BACKGROUND", (0, r), (-1, r), zebra) for r in range(2, len(data), 2)]
+            t.setStyle(TableStyle(style))
+            parts = [caption, t]
             if payload.get("note"):
-                story.append(para(f"註：{payload['note']}", "note"))
-            story.append(Spacer(1, 6))
+                parts.append(Paragraph(f'<i>註：</i>{escape(payload["note"])}', st["note"]))
+            # Keep short tables with their caption and note; long ones may split.
+            story.append(KeepTogether(parts) if len(rows) <= 15 else parts[0])
+            if len(rows) > 15:
+                story += parts[1:]
+            story.append(Spacer(1, 4))
+
+    def furniture(canvas, doc) -> None:
+        canvas.saveState()
+        canvas.setFont(font, 8)
+        canvas.setFillColor(muted)
+        canvas.setStrokeColor(soft)
+        if doc.page > 1 or not any(k == "cover" for k, _ in blocks):
+            canvas.line(margin, pagesize[1] - 12 * mm, pagesize[0] - margin, pagesize[1] - 12 * mm)
+            canvas.drawString(margin, pagesize[1] - 10 * mm, doc_title)
+        canvas.drawRightString(pagesize[0] - margin, 10 * mm, f"第 {doc.page} 頁")
+        canvas.restoreState()
+
     buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=pagesize, leftMargin=18 * mm, rightMargin=18 * mm,
-                      topMargin=16 * mm, bottomMargin=16 * mm).build(story)
+    SimpleDocTemplate(buf, pagesize=pagesize, leftMargin=margin, rightMargin=margin,
+                      topMargin=18 * mm, bottomMargin=18 * mm, title=doc_title, author="Survey Co-Pilot").build(
+        story, onFirstPage=furniture, onLaterPages=furniture)
     return buf.getvalue()
 
 
@@ -621,25 +911,79 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
         pd.DataFrame(quality_rows or [{"說明": "沒有任何樣本觸發品質訊號"}]).to_excel(w, sheet_name="樣本品質", index=False)
         pd.DataFrame(exclusion_rows or [{"說明": "沒有執行優化搜尋，或沒有任何路徑透過排除樣本達到顯著"}]).to_excel(w, sheet_name="樣本排除紀錄", index=False)
         pd.DataFrame(sm_rows, columns=["dependent", "independent"]).to_excel(w, sheet_name="structural_model", index=False)
+        _style_workbook(w.book)
     return buf.getvalue()
+
+
+def _style_workbook(wb) -> None:
+    """Make every sheet readable as-is: accent header row, frozen header and
+    filter, widths from content (CJK counted double), 3-decimal numbers,
+    and row tints for what needs attention (flagged / excluded / removed)."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    head_fill = PatternFill("solid", fgColor=ACCENT)
+    head_font = Font(bold=True, color="FFFFFF")
+    tints = {"review": PatternFill("solid", fgColor="FFF4D6"), "excluded": PatternFill("solid", fgColor="FBE3E1"),
+             "removed": PatternFill("solid", fgColor="FBE3E1"), "check": PatternFill("solid", fgColor="FFF4D6")}
+
+    def units(v) -> int:
+        return sum(2 if ord(ch) >= 0x2E80 else 1 for ch in str(v if v is not None else ""))
+
+    for ws in wb.worksheets:
+        ws.sheet_properties.tabColor = ACCENT if ws.title in ("說明", "原始資料") else "9DB8B5"
+        header = [c.value for c in ws[1]]
+        for c in ws[1]:
+            c.fill, c.font = head_fill, head_font
+            c.alignment = Alignment(vertical="center", wrap_text=True)
+        ws.row_dimensions[1].height = 22
+        ws.freeze_panes = "A2"
+        if ws.max_row > 1 and ws.title != "說明":
+            ws.auto_filter.ref = ws.dimensions
+        for idx, col in enumerate(ws.iter_cols(min_row=1, max_row=min(ws.max_row, 400)), start=1):
+            width = max(units(c.value) for c in col) + 2
+            ws.column_dimensions[get_column_letter(idx)].width = min(max(width, 8), 60 if ws.title != "說明" else 120)
+            for c in col[1:]:
+                if isinstance(c.value, float):
+                    c.number_format = "0.000"
+                if units(c.value) > 60:
+                    c.alignment = Alignment(wrap_text=True, vertical="top")
+
+        def tint_rows(column: str, test, fill) -> None:
+            if column not in header:
+                return
+            j = header.index(column) + 1
+            for r in range(2, ws.max_row + 1):
+                if test(ws.cell(r, j).value):
+                    for c in ws[r]:
+                        c.fill = fill
+
+        if ws.title == "原始資料":
+            tint_rows("L1建議複查", lambda v: v == "是", tints["review"])
+            tint_rows("優化搜尋中被排除（路徑）", lambda v: bool(v), tints["excluded"])
+        elif ws.title == "題項清單":
+            tint_rows("狀態", lambda v: isinstance(v, str) and v.startswith("刪除"), tints["removed"])
+            tint_rows("狀態", lambda v: isinstance(v, str) and "建議檢視" in v, tints["check"])
+        elif ws.title == "樣本品質":
+            tint_rows("建議複查", lambda v: v == "是", tints["review"])
 
 
 # ─── public builders ──────────────────────────────────────────────────
 
 def build_report_docx(bundle: Dict[str, Any]) -> bytes:
-    return render_docx(report_blocks(bundle))
+    return render_docx(report_blocks(bundle), doc_title="問卷診斷與優化分析報告")
 
 
 def build_report_pdf(bundle: Dict[str, Any]) -> bytes:
-    return render_pdf(report_blocks(bundle))
+    return render_pdf(report_blocks(bundle), doc_title="問卷診斷與優化分析報告")
 
 
 def build_item_list_docx(bundle: Dict[str, Any]) -> bytes:
-    return render_docx(item_list_blocks(bundle))
+    return render_docx(item_list_blocks(bundle), doc_title="題項定稿清單")
 
 
 def build_audit_pdf(bundle: Dict[str, Any]) -> bytes:
-    return render_pdf(audit_blocks(bundle), landscape_page=True)
+    return render_pdf(audit_blocks(bundle), landscape_page=True, doc_title="稽核紀錄附錄")
 
 
 PACKAGE_FILES = [
