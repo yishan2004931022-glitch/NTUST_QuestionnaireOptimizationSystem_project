@@ -2586,3 +2586,50 @@ class TestLLMSuggestionsAddItem:
         result = main_module._guardrail_suggestions(suggestions, low_loading_map={}, reverse_map={})
         assert result[0]["action"] == "add_item", "guardrail must not reclassify add_item into keep/delete/etc"
         assert result[0]["suggested_rewrite"] == "New item wording"
+
+
+class TestExports:
+    """成果下載: Word report + Excel workbook built from the session/audit."""
+
+    def _client_after_optimization(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        request = type("R", (), {"headers": {}, "state": type("S", (), {})(), "client": None})()
+        main_module._tool_exec_set_declaration(session, request, {"construct_dict": construct_dict, "structural_model": structural_model})
+        main_module._tool_exec_rerun_optimization(session, request, {"max_drop_ratio": 0.10, "boot_iterations": 50})
+        return client
+
+    def test_results_workbook_keeps_original_data_and_flags(self, synthetic_df, construct_dict, structural_model):
+        import io
+        client = self._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        r = client.get("/export/results")
+        assert r.status_code == 200
+        sheets = pd.read_excel(io.BytesIO(r.content), sheet_name=None)
+        assert {"說明", "原始資料", "題項清單", "樣本品質", "樣本排除紀錄", "structural_model"} <= set(sheets)
+        original = sheets["原始資料"]
+        assert len(original) == len(synthetic_df), "the original data must not lose rows"
+        assert original["原始檔案列號"].iloc[0] == 2
+        assert set(sheets["structural_model"].columns) == {"dependent", "independent"}
+
+    def test_report_contains_sections_and_r_paths(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        import io
+        import docx
+        client = self._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        fake = {"paths": {"TR  ->  PE": {"beta": 0.4, "t_stat": 5.0, "p_value": 0.0002, "ci_2_5": 0.2, "ci_97_5": 0.6}},
+                "validity": {"htmt": {"PE": {"TR": 0.5}}}, "f_squared": {}, "predictive": {},
+                "reliability": {"TR": {"cronbach_alpha": 0.9, "rho_a": 0.9, "composite_reliability": 0.92, "ave": 0.7}},
+                "r_squared": {"PE": {"r_squared": 0.3, "adj_r_squared": 0.29}}}
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: fake)
+        r = client.get("/export/report")
+        assert r.status_code == 200
+        d = docx.Document(io.BytesIO(r.content))
+        headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
+        assert "4. 結構模型（L3）" in headings and "6. 優化搜尋（L4，探索性）" in headings
+        cells = [c.text for t in d.tables for row in t.rows for c in row.cells]
+        assert "TR → PE" in cells and "< .001" in cells
+        actions = [e["action"] for e in client.get("/audit/history").json()["entries"]]
+        assert "export_report" in actions and "export_report_seminr" in actions
+
+    def test_export_requires_upload(self):
+        assert _make_client().get("/export/results").status_code == 400

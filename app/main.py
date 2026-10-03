@@ -50,6 +50,7 @@ from app.stats_engine import (
 from app.r_bridge import run_efa, run_seminr, RBridgeError
 from app.session_store import save_session, load_session, clear_session
 from app import db as audit_db
+from app import export as report_export
 
 app = FastAPI(
     title="Survey Co-Pilot API",
@@ -2543,7 +2544,10 @@ def _trim_seminr_result_for_llm(
     return trimmed
 
 
-def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict) -> dict:
+def _tool_exec_run_seminr_validation(
+    session: Dict, request: Request, args: dict,
+    audit_action: str = "chat_run_seminr_validation", raw: bool = False,
+) -> dict:
     """
     Runs the full R/seminr engine to get HTMT (discriminant validity),
     f-squared (effect size), and Q2predict (predictive relevance) -- numbers
@@ -2644,7 +2648,7 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
         return {"error": f"區辨效度驗證失敗：{result['error']}"}
 
     audit_db.log_action(
-        _resolve_user_id(request), "chat_run_seminr_validation",
+        _resolve_user_id(request), audit_action,
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
         request_params={
             "measurement": measurement, "structural": structural_model,
@@ -2671,6 +2675,10 @@ def _tool_exec_run_seminr_validation(session: Dict, request: Request, args: dict
     if model_notes:
         trimmed["model_notes"] = model_notes
         trimmed["structural_model_used"] = structural_model
+    if raw:
+        # The export report needs what the LLM view drops (R², seminr's own
+        # reliability table); same model, same single R run.
+        return {**trimmed, "_full": result, "_structural_used": structural_model}
     return trimmed
 
 
@@ -3503,6 +3511,127 @@ frontend_dir = os.environ.get("FRONTEND_DIR", "")
 if frontend_dir:
     os.makedirs(frontend_dir, exist_ok=True)
     app.mount("/admin", StaticFiles(directory=frontend_dir, html=True), name="admin")
+
+
+# ─── Downloadable deliverables (成果下載) ──────────────────────────────
+def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
+    """Collect everything the report / workbook show, from the session and
+    the audit trail. No new statistics: the measurement numbers are the same
+    functions the diagnostics use, and the R block is one regular
+    run_seminr_validation call (logged as export_report_seminr)."""
+    df = session.get("df")
+    if df is None:
+        raise HTTPException(status_code=400, detail="請先上傳問卷資料。")
+    construct_dict = session.get("construct_dict") or {}
+    latent = {c: items for c, items in construct_dict.items() if len(items) >= 2}
+    user_id = _resolve_user_id(request)
+    dataset_id = session.get("dataset_id")
+    audit = list(reversed(audit_db.get_audit_history(user_id, dataset_id=dataset_id, limit=200))) if dataset_id else []
+    upload = next((e for e in reversed(audit) if e["action"] == "upload"), None)
+    declaration = audit_db.get_declaration(session["declaration_id"]) if session.get("declaration_id") else None
+
+    def latest(action: str, key: Optional[str] = None):
+        for e in reversed(audit):
+            if e["action"] == action and (key is None or (e.get("request_params") or {}).get(key)):
+                return e
+        return None
+
+    measurement_before = {
+        c: {"alpha": calc_cronbach(df, items).get("alpha"), **calc_loadings_ave_cr(df, items)} for c, items in latent.items()
+    }
+    bundle = {
+        "meta": {
+            "filename": ((upload or {}).get("request_params") or {}).get("filename"),
+            "rows": int(len(df)), "columns": int(len(df.columns)),
+            "dataset_hash": hashlib.sha256(df.to_csv(index=False).encode("utf-8")).hexdigest(),
+            "declaration_id": session.get("declaration_id"),
+            "declaration_created_at": (declaration or {}).get("created_at"),
+            "generated_at": report_export.utc_now_text(),
+        },
+        "model": {
+            "constructs": latent,
+            "structural": session.get("chat_structural_model") or {},
+            "formative": session.get("formative_constructs") or [],
+            "higher_order": session.get("higher_order_constructs") or {},
+            "demographics": session.get("demographic_columns") or [],
+            "expected_outcome": session.get("expected_outcome"),
+        },
+        "data_quality": _compute_data_quality(session),
+        "measurement_before": measurement_before,
+        "audit": [{"created_at": e["created_at"], "action": e["action"], "is_exploratory": e["is_exploratory"]} for e in audit],
+        "advanced": {
+            "mediation": ((latest("chat_run_seminr_validation", "mediation") or {}).get("result_summary") or {}).get("mediation"),
+            "moderation": ((latest("chat_run_seminr_validation", "moderation") or {}).get("result_summary") or {}).get("moderation"),
+            "ipma": (latest("chat_run_ipma") or {}).get("result_summary"),
+        },
+    }
+
+    opt = (session.get("last_pipeline_result") or {}).get("optimize_full_search")
+    if opt:
+        optimized = session.get("optimized_construct_dict") or {}
+        bundle["optimization"] = {
+            "removed_items": [
+                {"construct": e["construct"], "items": e["removed_items"], "detail": e.get("detail", "")}
+                for e in (opt.get("stage_a") or {}).get("log", []) if e.get("removed_items")
+            ],
+            "measurement_after": {
+                c: {"alpha": calc_cronbach(df, items).get("alpha"), **calc_loadings_ave_cr(df, items)}
+                for c, items in optimized.items() if len(items) >= 2 and items != latent.get(c)
+            },
+            "stage_b": opt.get("stage_b") or [],
+            "max_drop_ratio": ((latest("optimize_full_search") or {}).get("request_params") or {}).get("max_drop_ratio"),
+        }
+
+    if with_r:
+        try:
+            r = _tool_exec_run_seminr_validation(session, request, {}, audit_action="export_report_seminr", raw=True)
+        except Exception as e:  # never let the optional R block sink the whole report
+            r = {"error": str(e)}
+        if r.get("error"):
+            bundle["r_error"] = f"R 完整版沒有執行成功：{r['error']}"
+        else:
+            htmt = r.get("htmt") or {}
+            bundle.update({
+                "r_full": r["_full"],
+                "r_full_trimmed": r,
+                "r_paths": r.get("paths") or {},
+                "r_model_notes": r.get("model_notes") or [],
+                "r_bootstrap": SEMINR_BOOTSTRAP_DEFAULT,
+                "htmt_rows": (
+                    [(a, b, v) for a, cols in htmt.items() for b, v in cols.items()] if htmt
+                    else [(f["pair"][0], f["pair"][1], f["htmt"]) for f in r.get("htmt_flagged") or []]
+                ),
+            })
+    return bundle
+
+
+@app.get("/export/report")
+async def export_report(request: Request):
+    """Word report of the current analysis (runs R once for the final numbers)."""
+    session = _get_user_session(request)
+    bundle = build_export_bundle(session, request, with_r=True)
+    audit_db.log_action(_resolve_user_id(request), "export_report", dataset_id=session.get("dataset_id"),
+                        declaration_id=session.get("declaration_id"), is_exploratory=False)
+    return Response(
+        content=report_export.build_report_docx(bundle),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": 'attachment; filename="analysis_report.docx"'},
+    )
+
+
+@app.get("/export/results")
+async def export_results(request: Request):
+    """Excel workbook: original data (flagged, unmodified), optimized data,
+    item list, sample quality, exclusion log, structural_model sheet."""
+    session = _get_user_session(request)
+    bundle = build_export_bundle(session, request, with_r=False)
+    audit_db.log_action(_resolve_user_id(request), "export_results", dataset_id=session.get("dataset_id"),
+                        declaration_id=session.get("declaration_id"), is_exploratory=False)
+    return Response(
+        content=report_export.build_results_xlsx(bundle, session["df"]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="analysis_results.xlsx"'},
+    )
 
 
 @app.get("/health")

@@ -561,6 +561,17 @@ def list_reference_documents() -> Dict[str, Any]:
     return get("/reference-documents")
 
 
+def get_bytes(path: str, timeout: int = 300):
+    """GET a binary download (report / workbook). Returns bytes, or an error dict."""
+    try:
+        resp = requests.get(f"{BACKEND_URL}{path}", headers=_headers(), timeout=timeout)
+    except requests.RequestException as e:
+        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+    if resp.status_code >= 400:
+        return _handle(resp)
+    return resp.content
+
+
 def delete_reference_document(document_id: int) -> Dict[str, Any]:
     try:
         resp = requests.delete(f"{BACKEND_URL}/reference-documents/{document_id}", headers=_headers(), timeout=30)

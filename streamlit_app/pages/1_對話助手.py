@@ -14,7 +14,7 @@ ARCHITECTURE.md for the reasoning if that changes later.
 import streamlit as st
 
 from api_client import (
-    collect_reference_matches, delete_reference_document, fix_cjk_bold, is_error, list_reference_documents,
+    collect_reference_matches, delete_reference_document, fix_cjk_bold, get_bytes, is_error, list_reference_documents,
     post_file, post_json,
     render_data_quality_caption, render_ipma, render_measurement, render_optimize_result, render_reply_with_citations,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
@@ -178,6 +178,30 @@ with st.sidebar:
         show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat")
     else:
         st.caption("上傳資料後會顯示在這裡。")
+
+    st.divider()
+    st.subheader("📦 成果下載")
+    if not current_constructs:
+        st.caption("上傳資料並完成分析後，可以在這裡下載報告與資料。")
+    else:
+        st.caption("檔案依目前的資料、宣告與分析紀錄產生；原始資料不會被修改，探索性的優化結果會另外標示。")
+        if st.button("產生分析報告（Word）", key="export_report_btn"):
+            with st.spinner("產生報告中（會用 R 完整版重算一次，約 15–30 秒）..."):
+                st.session_state["export_report_bytes"] = get_bytes("/export/report")
+        if st.button("產生成果資料（Excel）", key="export_results_btn"):
+            with st.spinner("產生資料檔中..."):
+                st.session_state["export_results_bytes"] = get_bytes("/export/results")
+        for key, label, fname, mime in [
+            ("export_report_bytes", "⬇️ 下載分析報告", "分析報告.docx",
+             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("export_results_bytes", "⬇️ 下載成果資料", "分析成果資料.xlsx",
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ]:
+            data = st.session_state.get(key)
+            if is_error(data):
+                show_error(data)
+            elif data:
+                st.download_button(label, data=data, file_name=fname, mime=mime, key=f"{key}_dl")
 
     st.divider()
     if st.button("🔄 重置對話"):
