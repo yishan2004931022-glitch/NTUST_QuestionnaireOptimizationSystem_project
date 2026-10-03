@@ -3558,7 +3558,10 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         },
         "data_quality": _compute_data_quality(session),
         "measurement_before": measurement_before,
-        "audit": [{"created_at": e["created_at"], "action": e["action"], "is_exploratory": e["is_exploratory"]} for e in audit],
+        "audit": [{"created_at": e["created_at"], "action": e["action"], "is_exploratory": e["is_exploratory"],
+                   "request_params": e.get("request_params")} for e in audit],
+        "citations": _cited_passages(audit),
+        "reference_documents": audit_db.list_reference_documents(session["declaration_id"]) if session.get("declaration_id") else [],
         "advanced": {
             "mediation": ((latest("chat_run_seminr_validation", "mediation") or {}).get("result_summary") or {}).get("mediation"),
             "moderation": ((latest("chat_run_seminr_validation", "moderation") or {}).get("result_summary") or {}).get("moderation"),
@@ -3602,7 +3605,41 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
                     else [(f["pair"][0], f["pair"][1], f["htmt"]) for f in r.get("htmt_flagged") or []]
                 ),
             })
+            removed = bool((bundle.get("optimization") or {}).get("removed_items"))
+            if removed:
+                # Before/after (R) for the item-pruned model: same declared
+                # paths, Stage A's construct definitions.
+                pruned = dict(session)
+                pruned["construct_dict"] = {**construct_dict, **(session.get("optimized_construct_dict") or {})}
+                try:
+                    after = _tool_exec_run_seminr_validation(pruned, request, {}, audit_action="export_report_seminr_optimized", raw=True)
+                except Exception as e:
+                    after = {"error": str(e)}
+                if not after.get("error"):
+                    bundle["r_after_paths"] = after.get("paths") or {}
+                    bundle["r_after_reliability"] = (after["_full"].get("reliability") or {})
     return bundle
+
+
+def _cited_passages(audit: List[Dict]) -> List[Dict]:
+    """Literature passages the assistant actually cited ([R#] in a reply),
+    with the question that prompted them, from the chat audit trail."""
+    out, seen = [], set()
+    for e in audit:
+        if e["action"] != "chat_message":
+            continue
+        summary = e.get("result_summary") or {}
+        cited = set(re.findall(r"R\d+", " ".join(re.findall(r"\[(R\d+(?:\s*[,，、]\s*R\d+)*)\]", summary.get("reply") or ""))))
+        for tr in summary.get("tool_results") or []:
+            if tr.get("name") != "search_reference_documents":
+                continue
+            for m in (tr.get("result") or {}).get("matches") or []:
+                key = (m.get("filename"), (m.get("excerpt") or "")[:80])
+                if m.get("ref_id") in cited and key not in seen:
+                    seen.add(key)
+                    out.append({"question": (e.get("request_params") or {}).get("message", ""), "filename": m.get("filename"),
+                                "page": m.get("page"), "excerpt": m.get("excerpt") or ""})
+    return out
 
 
 @app.get("/export/report")
@@ -3616,6 +3653,21 @@ async def export_report(request: Request):
         content=report_export.build_report_docx(bundle),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": 'attachment; filename="analysis_report.docx"'},
+    )
+
+
+@app.get("/export/package")
+async def export_package(request: Request):
+    """Every deliverable in one zip -- report (.docx/.pdf), results workbook,
+    item list, audit appendix -- built from one bundle (R runs once)."""
+    session = _get_user_session(request)
+    bundle = build_export_bundle(session, request, with_r=True)
+    audit_db.log_action(_resolve_user_id(request), "export_package", dataset_id=session.get("dataset_id"),
+                        declaration_id=session.get("declaration_id"), is_exploratory=False)
+    return Response(
+        content=report_export.build_package_zip(bundle, session["df"]),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="analysis_package.zip"'},
     )
 
 

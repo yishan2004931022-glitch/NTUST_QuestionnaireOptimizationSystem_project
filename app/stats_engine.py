@@ -756,6 +756,10 @@ def optimize_structural_path(
                 "drop_count": drop_count,
                 "drop_pct": round(drop_count / len(df) * 100, 1),
                 "dropped_indices": dropped_ids,
+                # Each removed respondent's Cook's Distance on this path's
+                # regression -- the statistical half of the "statistical +
+                # L1 flag" reason, reported in the exported exclusion log.
+                "dropped_cooks_d": {int(df.index[i]): round(float(cooks_d[i]), 4) for i in drop_idx},
                 "final_p": round(p_val, 3),
                 "final_t": round(t_val, 3),
                 "final_beta": round(beta, 3),

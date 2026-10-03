@@ -2633,3 +2633,24 @@ class TestExports:
 
     def test_export_requires_upload(self):
         assert _make_client().get("/export/results").status_code == 400
+
+    def test_package_zip_has_every_deliverable(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        import io
+        import zipfile
+        client = self._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: {
+            "paths": {"TR  ->  PE": {"beta": 0.7, "t_stat": 9.0, "p_value": 0.0, "ci_2_5": 0.5, "ci_97_5": 0.8}},
+            "validity": {"htmt": {}}, "f_squared": {}, "predictive": {}, "reliability": {}, "r_squared": {}})
+        r = client.get("/export/package")
+        assert r.status_code == 200
+        names = set(zipfile.ZipFile(io.BytesIO(r.content)).namelist())
+        assert names == {"分析報告.docx", "分析報告.pdf", "分析成果資料.xlsx", "題項定稿清單.docx", "稽核紀錄附錄.pdf"}
+
+    def test_summary_counts_p_of_zero_as_significant(self):
+        # Live: a path with p = 0 (no bootstrap draw on the other side of 0)
+        # was listed as not significant because `p or 1` treated 0 as missing.
+        from app import export
+        bundle = {"meta": {"rows": 10}, "model": {"constructs": {}}, "r_paths": {"A → B": {"beta": 0.7, "p_value": 0.0}}}
+        lines = export._summary_lines(bundle)
+        assert any("1 / 1 條路徑顯著" in line for line in lines)
+        assert not any("未達顯著" in line for line in lines)

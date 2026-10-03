@@ -1,31 +1,44 @@
 # -*- coding: utf-8 -*-
 """
-Downloadable deliverables for an analysis: a Word report and an Excel
-results workbook.
+Downloadable deliverables for an analysis (成果下載):
+
+- 分析報告 (.docx + .pdf)  -- report_blocks()
+- 分析成果資料 (.xlsx)      -- build_results_xlsx()
+- 題項定稿清單 (.docx)      -- item_list_blocks()
+- 稽核紀錄附錄 (.pdf)       -- audit_blocks()
+
+Each document is first described as a list of blocks (headings,
+paragraphs, numbered APA-style tables) and then rendered to Word or PDF,
+so the two report formats can never drift apart.
 
 Everything here is pure document assembly over an already-computed
-"bundle" dict (built by build_export_bundle in app/main.py) -- no
-statistics are computed in this module, so every number in the files is
-one the analysis endpoints produced. Two rules carry over from the rest
-of the system:
-- the original data is never modified: optimized versions are separate
-  sheets, and excluded respondents are listed with their reasons, not
-  silently dropped;
-- confirmatory and exploratory results are kept apart and labelled
-  (anything from the L4 optimization search is exploratory).
+"bundle" (build_export_bundle in app/main.py) -- no statistics are
+computed in this module. Two rules carry over from the rest of the
+system: the original data is never modified (optimized versions are
+separate, excluded respondents are listed with their reasons), and
+exploratory results (anything from the L4 optimization search) are kept
+apart from confirmatory ones and labelled.
 """
 import io
+import json
 import numbers
+import os
+import zipfile
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
 EXPLORATORY_NOTE = (
-    "以下為探索性分析結果：路徑是在看過資料後，透過刪除題項或少量樣本搜尋而得，"
+    "以下為探索性分析結果：是在看過資料後，透過刪除題項或少量樣本搜尋而得，"
     "不能作為研究假設成立的證據；寫入論文時需註明為探索性，並同時報告原始（未優化）結果。"
 )
+STATUS_TEXT = {"already_significant": "原本就顯著（未搜尋）", "success": "刪除樣本後達顯著", "failed": "上限內仍不顯著"}
 
+Block = Tuple[str, Any]
+
+
+# ─── small formatting helpers ─────────────────────────────────────────
 
 def _num(v: Any, digits: int = 3) -> str:
     if v is None or (isinstance(v, float) and pd.isna(v)):
@@ -53,208 +66,14 @@ def _sig(p: Any) -> str:
         return "—"
 
 
+def _ci(v: Dict) -> str:
+    return f"[{_num(v.get('ci_2_5'))}, {_num(v.get('ci_97_5'))}]"
+
+
 def _item_label(item: str) -> str:
     """「信任 - 我相信…」 -> 「我相信…」; code-style headers stay as they are."""
     return item.split(" - ", 1)[1].strip() if " - " in item else item
 
-
-# ─── Word report ──────────────────────────────────────────────────────
-
-def build_report_docx(bundle: Dict[str, Any]) -> bytes:
-    from docx import Document
-    from docx.oxml.ns import qn
-    from docx.shared import Pt
-
-    doc = Document()
-    normal = doc.styles["Normal"]
-    normal.font.name = "Calibri"
-    normal.font.size = Pt(10.5)
-    # East Asian text needs its own font slot or Word falls back per glyph.
-    normal.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft JhengHei")
-
-    def heading(text: str, level: int = 1) -> None:
-        h = doc.add_heading(text, level=level)
-        for run in h.runs:
-            run.font.name = "Calibri"
-            run._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft JhengHei")
-
-    def para(text: str, italic: bool = False) -> None:
-        p = doc.add_paragraph()
-        run = p.add_run(text)
-        run.italic = italic
-
-    def table(headers: List[str], rows: List[List[Any]], note: Optional[str] = None) -> None:
-        if not rows:
-            para("（沒有資料）", italic=True)
-            return
-        t = doc.add_table(rows=1, cols=len(headers))
-        t.style = "Table Grid"
-        for cell, h in zip(t.rows[0].cells, headers):
-            cell.text = str(h)
-            for run in cell.paragraphs[0].runs:
-                run.bold = True
-        for r in rows:
-            cells = t.add_row().cells
-            for cell, v in zip(cells, r):
-                cell.text = "" if v is None else str(v)
-        if note:
-            para(note, italic=True)
-        doc.add_paragraph()
-
-    meta = bundle["meta"]
-    model = bundle["model"]
-
-    doc.add_heading("問卷診斷與優化分析報告", level=0)
-    table(["項目", "內容"], [
-        ["資料檔", meta.get("filename") or "—"],
-        ["有效樣本數", meta.get("rows")],
-        ["欄位數", meta.get("columns")],
-        ["資料雜湊值（SHA-256）", meta.get("dataset_hash")],
-        ["研究設計宣告", f"#{meta['declaration_id']}（{meta.get('declaration_created_at') or '—'}）" if meta.get("declaration_id") else "—（尚未建立宣告）"],
-        ["報告產生時間", meta.get("generated_at")],
-    ], note="資料雜湊值可用來確認報告對應的是哪一份資料；宣告時間是驗證性分析的基準點。")
-
-    heading("1. 研究模型")
-    table(
-        ["構面", "題數", "題項"],
-        [[c, len(items), "\n".join(_item_label(i) for i in items)] for c, items in model["constructs"].items()],
-    )
-    table(
-        ["依變數", "自變數"],
-        [[dv, "、".join(ivs)] for dv, ivs in model["structural"].items()],
-    )
-    extras = []
-    if model.get("formative"):
-        extras.append(["形成性構面", "、".join(model["formative"])])
-    for name, spec in (model.get("higher_order") or {}).items():
-        kind = "形成性" if spec.get("formative") else "反映性"
-        extras.append([f"二階構面 {name}（{kind}）", "、".join(spec.get("dimensions") or [])])
-    if model.get("demographics"):
-        extras.append(["人口統計／控制變數", "、".join(model["demographics"])])
-    if model.get("expected_outcome"):
-        extras.append(["研究者的預期結果", model["expected_outcome"]])
-    if extras:
-        table(["設定", "內容"], extras)
-
-    heading("2. 資料品質（L1）")
-    dq = bundle.get("data_quality") or {}
-    if dq.get("error"):
-        para(f"資料品質檢測失敗：{dq['error']}", italic=True)
-    else:
-        para(
-            f"使用訊號：{'、'.join(dq.get('signals_used') or [])}；同時符合 {dq.get('min_signals_required')} 個以上訊號的樣本列為建議複查。"
-            f"共 {dq.get('flagged_count', 0)} / {dq.get('total_respondents', 0)} 筆。只標記、不刪除，完整名單見 Excel 的「樣本品質」工作表。"
-        )
-
-    heading("3. 測量模型（L2）")
-    r_rel = (bundle.get("r_full") or {}).get("reliability") or {}
-    if r_rel:
-        table(
-            ["構面", "Cronbach's α", "ρA", "CR（ρC）", "AVE"],
-            [[c, _num(v.get("cronbach_alpha")), _num(v.get("rho_a")), _num(v.get("composite_reliability")), _num(v.get("ave"))]
-             for c, v in r_rel.items()],
-            note="來源：R/seminr（PLS 演算法）。判準：α、CR ≥ 0.70，AVE ≥ 0.50。形成性與二階構面不適用 AVE／α 判準。",
-        )
-    before = bundle.get("measurement_before") or {}
-    table(
-        ["構面", "α", "CR", "AVE", "負荷量 < 0.70 的題項"],
-        [[c, _num(v.get("alpha")), _num(v.get("CR")), _num(v.get("AVE")),
-          "；".join(f"{_item_label(i)}（{_num(l)}）" for i, l in (v.get("loadings") or {}).items() if l is not None and l < 0.7) or "—"]
-         for c, v in before.items()],
-        note="來源：Python 快速版（題項平均近似）。題項負荷量見 Excel 的「題項清單」工作表。",
-    )
-    htmt = bundle.get("htmt_rows") or []
-    if htmt:
-        heading("區別效度（HTMT）", level=2)
-        table(["構面 A", "構面 B", "HTMT"], [[a, b, _num(v)] for a, b, v in htmt],
-              note="判準：< 0.85（嚴格）或 < 0.90（寬鬆）。形成性構面不適用 HTMT，已排除。")
-
-    heading("4. 結構模型（L3）")
-    r_paths = bundle.get("r_paths") or {}
-    if r_paths:
-        table(
-            ["路徑", "β", "t", "p", "95% CI", "結果"],
-            [[path, _num(v.get("beta")), _num(v.get("t_stat"), 2), _p(v.get("p_value")),
-              f"[{_num(v.get('ci_2_5'))}, {_num(v.get('ci_97_5'))}]", _sig(v.get("p_value"))]
-             for path, v in r_paths.items()],
-            note=f"來源：R/seminr，bootstrap {bundle.get('r_bootstrap', '—')} 次。論文數字請以此表為準。",
-        )
-        for note in bundle.get("r_model_notes") or []:
-            para(note, italic=True)
-    else:
-        para(bundle.get("r_error") or "R 完整版未執行，以下僅有 Python 快速版結果。", italic=True)
-    r2 = (bundle.get("r_full") or {}).get("r_squared") or {}
-    if r2:
-        table(["依變數", "R²", "調整後 R²"], [[dv, _num(v.get("r_squared")), _num(v.get("adj_r_squared"))] for dv, v in r2.items()])
-    f2 = (bundle.get("r_full_trimmed") or {}).get("f_squared") or {}
-    if f2:
-        table(["前因構面", "依變數", "f²"], [[iv, dv, _num(v)] for iv, cols in f2.items() for dv, v in cols.items()],
-              note="Cohen 判準：0.02 小、0.15 中、0.35 大。")
-
-    adv = bundle.get("advanced") or {}
-    if adv.get("mediation") or adv.get("moderation") or adv.get("ipma"):
-        heading("5. 進階分析")
-        if adv.get("mediation"):
-            heading("中介（間接效果）", level=2)
-            table(["路徑", "間接效果", "p", "95% CI", "結果"],
-                  [[k, _num(v.get("beta")), _p(v.get("p_value")), f"[{_num(v.get('ci_2_5'))}, {_num(v.get('ci_97_5'))}]", _sig(v.get("p_value"))]
-                   for k, v in adv["mediation"].items() if not v.get("error")])
-        if adv.get("moderation"):
-            heading("調節（交互作用）", level=2)
-            table(["交互作用項", "β", "p", "95% CI", "結果"],
-                  [[k, _num(v.get("beta")), _p(v.get("p_value")), f"[{_num(v.get('ci_2_5'))}, {_num(v.get('ci_97_5'))}]", _sig(v.get("p_value"))]
-                   for k, v in adv["moderation"].items() if not v.get("error")])
-        if adv.get("ipma"):
-            ipma = adv["ipma"]
-            heading(f"重要性-表現分析（IPMA，目標：{ipma.get('target_construct')}）", level=2)
-            table(["前因構面", "重要性（總效果）", "表現（0–100）"],
-                  [[c, _num(v.get("importance")), _num(v.get("performance"), 1)] for c, v in (ipma.get("map") or {}).items()],
-                  note="優先改善對象為重要性高、表現低的構面；表現以資料中實際觀察到的最小、最大值換算。")
-        para("進階分析取自本資料最近一次的對應分析紀錄。", italic=True)
-
-    opt = bundle.get("optimization")
-    heading("6. 優化搜尋（L4，探索性）")
-    if not opt:
-        para("本次沒有執行優化搜尋。")
-    else:
-        para(EXPLORATORY_NOTE, italic=True)
-        removed = opt.get("removed_items") or []
-        table(["構面", "刪除的題項", "說明"],
-              [[r["construct"], "；".join(_item_label(i) for i in r["items"]), r.get("detail", "")] for r in removed],
-              note="Stage A：刪題至每個構面 AVE ≥ 0.50（每構面至少保留 2 題）。")
-        after = opt.get("measurement_after") or {}
-        if after:
-            table(["構面", "α（前 → 後）", "CR（前 → 後）", "AVE（前 → 後）"],
-                  [[c, f"{_num(before.get(c, {}).get('alpha'))} → {_num(v.get('alpha'))}",
-                    f"{_num(before.get(c, {}).get('CR'))} → {_num(v.get('CR'))}",
-                    f"{_num(before.get(c, {}).get('AVE'))} → {_num(v.get('AVE'))}"] for c, v in after.items()])
-        status_text = {"already_significant": "原本就顯著（未搜尋）", "success": "刪除樣本後達顯著", "failed": "上限內仍不顯著"}
-        table(["路徑", "結果", "刪除樣本數", "最終 p"],
-              [[e.get("path"), status_text.get(e.get("status"), e.get("status")), e.get("drop_count") or 0, _p(e.get("final_p"))]
-               for e in opt.get("stage_b") or []],
-              note=f"Stage B：只刪除同時被 L1 標記的樣本，上限 {opt.get('max_drop_ratio', '—')}。被刪除的樣本與原因見 Excel 的「樣本排除紀錄」。")
-
-    heading("7. 分析紀錄（稽核附錄）")
-    table(["時間（UTC）", "動作", "性質"],
-          [[e["created_at"][:19].replace("T", " "), e["action"], "探索性" if e["is_exploratory"] else "驗證性"]
-           for e in bundle.get("audit") or []],
-          note="完整參數與結果保存在系統的稽核紀錄（只能新增、不能修改）。")
-
-    heading("8. 說明與限制")
-    for line in [
-        "結構模型與信度以 R/seminr（PLS 演算法）結果為準；Python 快速版為近似計算，數字可能略有差異。",
-        "bootstrap 的 p 值為抽樣比例，p 值接近 0.05 的路徑結論可能隨抽樣改變，報告時應保守解讀。",
-        "優化搜尋（第 6 節）屬探索性分析，不能取代原始模型的驗證性結果。",
-        "本報告由系統自動產生；論文撰寫時請自行確認各表格內容與研究脈絡一致。",
-    ]:
-        doc.add_paragraph(line, style="List Bullet")
-
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
-
-
-# ─── Excel workbook ───────────────────────────────────────────────────
 
 def _file_row(idx: Any) -> Optional[int]:
     """Row number in the uploaded file (header = row 1). load_data's dropna()
@@ -265,11 +84,477 @@ def _file_row(idx: Any) -> Optional[int]:
     return None
 
 
+def utc_now_text() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+class _Tables:
+    """Numbers tables in order of appearance, APA style (表 1, 表 2 ...)."""
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def __call__(self, title: str, headers: List[str], rows: List[List[Any]], note: Optional[str] = None) -> Block:
+        self.n += 1
+        return ("table", {"number": self.n, "title": title, "headers": headers, "rows": rows, "note": note})
+
+
+# ─── content: analysis report ─────────────────────────────────────────
+
+def _summary_lines(bundle: Dict[str, Any]) -> List[str]:
+    meta, dq = bundle["meta"], bundle.get("data_quality") or {}
+    lines = [f"有效樣本 {meta.get('rows')} 筆，{len(bundle['model']['constructs'])} 個構面。"]
+    if dq.get("total_respondents"):
+        lines.append(f"資料品質：{dq.get('flagged_count', 0)} 筆樣本同時觸發多個品質訊號，列為建議複查（未刪除）。")
+    rel = (bundle.get("r_full") or {}).get("reliability") or {}
+    if rel:
+        ok = [c for c, v in rel.items() if (v.get("ave") or 0) >= 0.5 and (v.get("composite_reliability") or 0) >= 0.7]
+        lines.append(f"測量模型：{len(ok)} / {len(rel)} 個構面的 CR ≥ 0.70 且 AVE ≥ 0.50（R/seminr）。")
+    paths = bundle.get("r_paths") or {}
+    if paths:
+        # p can be exactly 0 (no bootstrap draw on the other side of 0): don't
+        # let `or` treat it as missing -- that listed 態度 → 使用意向 as not significant.
+        sig = [p for p, v in paths.items() if v.get("p_value") is not None and v["p_value"] < 0.05]
+        neg = [p for p in sig if (paths[p].get("beta") or 0) < 0]
+        lines.append(f"結構模型：{len(sig)} / {len(paths)} 條路徑顯著" + (f"，其中 {'、'.join(neg)} 為負向" if neg else "") + "。")
+        nonsig = [p for p in paths if p not in sig]
+        if nonsig:
+            lines.append(f"未達顯著的路徑：{'、'.join(nonsig)}。")
+    opt = bundle.get("optimization")
+    if opt:
+        became = [e["path"] for e in opt.get("stage_b") or [] if e.get("status") == "success"]
+        lines.append(
+            "優化搜尋（探索性）："
+            + (f"{'、'.join(became)} 在刪除少量品質可疑樣本後達顯著" if became else "沒有路徑因刪除樣本而變顯著")
+            + "；此結果不能作為假設成立的證據。"
+        )
+    return lines
+
+
+def _r_path_table(T: _Tables, title: str, paths: Dict, bootstrap: Any) -> Block:
+    return T(title, ["路徑", "β", "t", "p", "95% CI", "結果"],
+             [[p, _num(v.get("beta")), _num(v.get("t_stat"), 2), _p(v.get("p_value")), _ci(v), _sig(v.get("p_value"))]
+              for p, v in paths.items()],
+             note=f"R/seminr（PLS 演算法），bootstrap {bootstrap} 次。論文數字請以此表為準。")
+
+
+def _reliability_table(T: _Tables, title: str, rel: Dict) -> Block:
+    return T(title, ["構面", "Cronbach's α", "ρA", "CR（ρC）", "AVE"],
+             [[c, _num(v.get("cronbach_alpha")), _num(v.get("rho_a")), _num(v.get("composite_reliability")), _num(v.get("ave"))]
+              for c, v in rel.items()],
+             note="R/seminr。判準：α、CR ≥ 0.70，AVE ≥ 0.50。形成性構面不適用 AVE／α，二階構面的數值描述的是一階構面之間的關係。")
+
+
+def report_blocks(bundle: Dict[str, Any]) -> List[Block]:
+    T = _Tables()
+    meta, model = bundle["meta"], bundle["model"]
+    before = bundle.get("measurement_before") or {}
+    b: List[Block] = [("title", "問卷診斷與優化分析報告")]
+    b.append(T("報告基本資訊", ["項目", "內容"], [
+        ["資料檔", meta.get("filename") or "—"],
+        ["有效樣本數／欄位數", f"{meta.get('rows')} ／ {meta.get('columns')}"],
+        ["資料雜湊值（SHA-256）", meta.get("dataset_hash")],
+        ["研究設計宣告", f"#{meta['declaration_id']}（{meta.get('declaration_created_at') or '—'}）" if meta.get("declaration_id") else "尚未建立宣告"],
+        ["報告產生時間", meta.get("generated_at")],
+    ], note="資料雜湊值可確認報告對應哪一份資料；宣告時間是驗證性分析的基準點。"))
+
+    b += [("h1", "摘要"), ("bullets", _summary_lines(bundle))]
+
+    b.append(("h1", "1. 研究模型"))
+    b.append(T("構面與題項", ["構面", "題數", "題目"],
+               [[c, len(items), "\n".join(_item_label(i) for i in items)] for c, items in model["constructs"].items()]))
+    b.append(T("結構路徑（研究假設）", ["依變數", "自變數"], [[dv, "、".join(ivs)] for dv, ivs in model["structural"].items()]))
+    extras = []
+    if model.get("formative"):
+        extras.append(["形成性構面", "、".join(model["formative"])])
+    for name, spec in (model.get("higher_order") or {}).items():
+        extras.append([f"二階構面 {name}（{'形成性' if spec.get('formative') else '反映性'}）", "、".join(spec.get("dimensions") or [])])
+    if model.get("demographics"):
+        extras.append(["人口統計／控制變數", "、".join(model["demographics"])])
+    if model.get("expected_outcome"):
+        extras.append(["研究者的預期結果（僅供對照，不影響計算）", model["expected_outcome"]])
+    if extras:
+        b.append(T("其他模型設定", ["設定", "內容"], extras))
+
+    b.append(("h1", "2. 資料品質（L1）"))
+    dq = bundle.get("data_quality") or {}
+    b.append(("p", f"資料品質檢測失敗：{dq['error']}" if dq.get("error") else
+              f"使用訊號：{'、'.join(dq.get('signals_used') or [])}；同時符合 {dq.get('min_signals_required')} 個以上訊號的樣本列為建議複查，"
+              f"共 {dq.get('flagged_count', 0)} / {dq.get('total_respondents', 0)} 筆。只標記、不刪除，名單見成果資料的「樣本品質」工作表。"))
+
+    b.append(("h1", "3. 測量模型（L2）"))
+    r_rel = (bundle.get("r_full") or {}).get("reliability") or {}
+    if r_rel:
+        b.append(_reliability_table(T, "信度與收斂效度", r_rel))
+    b.append(T("題項負荷量偏低（< 0.70）的構面", ["構面", "α", "CR", "AVE", "負荷量 < 0.70 的題項"],
+               [[c, _num(v.get("alpha")), _num(v.get("CR")), _num(v.get("AVE")),
+                 "；".join(f"{_item_label(i)}（{_num(l)}）" for i, l in (v.get("loadings") or {}).items() if l is not None and l < 0.7) or "—"]
+                for c, v in before.items()],
+               note="Python 快速版（題項平均近似）。每題負荷量見成果資料的「題項清單」。"))
+    if bundle.get("htmt_rows"):
+        b.append(T("區別效度（HTMT）", ["構面 A", "構面 B", "HTMT"], [[a, c, _num(v)] for a, c, v in bundle["htmt_rows"]],
+                   note="判準：< 0.85（嚴格）或 < 0.90（寬鬆）。構面多時只列出超過 0.85 的配對；形成性構面不適用，已排除。"))
+    weights = (bundle.get("r_full_trimmed") or {}).get("weights") or {}
+    if weights:
+        b.append(T("形成性構面外部權重", ["題項 → 構面", "權重", "p", "結果"],
+                   [[_item_label(k.split("->")[0].strip()) + " → " + k.split("->")[-1].strip(), _num(v.get("weight")), _p(v.get("p_value")), _sig(v.get("p_value"))]
+                    for k, v in weights.items()],
+                   note="形成性構面以權重顯著性與題項 VIF（< 3.3）判斷；權重不顯著的題項應優先依理論定義決定是否保留。"))
+
+    b.append(("h1", "4. 結構模型（L3）"))
+    r_paths = bundle.get("r_paths") or {}
+    if r_paths:
+        b.append(_r_path_table(T, "路徑係數與顯著性", r_paths, bundle.get("r_bootstrap", "—")))
+        for note in bundle.get("r_model_notes") or []:
+            b.append(("note", note))
+    else:
+        b.append(("note", bundle.get("r_error") or "R 完整版未執行。"))
+    r2 = (bundle.get("r_full") or {}).get("r_squared") or {}
+    if r2:
+        b.append(T("解釋力（R²）", ["依變數", "R²", "調整後 R²"], [[dv, _num(v.get("r_squared")), _num(v.get("adj_r_squared"))] for dv, v in r2.items()]))
+    f2 = (bundle.get("r_full_trimmed") or {}).get("f_squared") or {}
+    if f2:
+        b.append(T("效果量（f²）", ["前因構面", "依變數", "f²"], [[iv, dv, _num(v)] for iv, cols in f2.items() for dv, v in cols.items()],
+                   note="Cohen 判準：0.02 小、0.15 中、0.35 大。"))
+
+    adv = bundle.get("advanced") or {}
+    if adv.get("mediation") or adv.get("moderation") or adv.get("ipma"):
+        b.append(("h1", "5. 進階分析"))
+        if adv.get("mediation"):
+            b.append(T("中介（間接效果）", ["路徑", "間接效果", "p", "95% CI", "結果"],
+                       [[k, _num(v.get("beta")), _p(v.get("p_value")), _ci(v), _sig(v.get("p_value"))]
+                        for k, v in adv["mediation"].items() if not v.get("error")]))
+        if adv.get("moderation"):
+            b.append(T("調節（交互作用）", ["交互作用項", "β", "p", "95% CI", "結果"],
+                       [[k, _num(v.get("beta")), _p(v.get("p_value")), _ci(v), _sig(v.get("p_value"))]
+                        for k, v in adv["moderation"].items() if not v.get("error")]))
+        if adv.get("ipma"):
+            ipma = adv["ipma"]
+            b.append(T(f"重要性-表現分析（IPMA，目標：{ipma.get('target_construct')}）", ["前因構面", "重要性（總效果）", "表現（0–100）"],
+                       [[c, _num(v.get("importance")), _num(v.get("performance"), 1)] for c, v in (ipma.get("map") or {}).items()],
+                       note="優先改善對象為重要性高、表現低的構面；表現以資料中實際觀察到的最小、最大值換算。"))
+        b.append(("note", "進階分析取自本資料最近一次的對應分析紀錄。"))
+
+    b.append(("h1", "6. 優化搜尋（L4，探索性）"))
+    opt = bundle.get("optimization")
+    if not opt:
+        b.append(("p", "本次沒有執行優化搜尋。"))
+    else:
+        b.append(("note", EXPLORATORY_NOTE))
+        removed = opt.get("removed_items") or []
+        b.append(T("Stage A：刪除的題項", ["構面", "刪除的題項", "說明"],
+                   [[r["construct"], "；".join(_item_label(i) for i in r["items"]), r.get("detail", "")] for r in removed],
+                   note="刪題至每個構面 AVE ≥ 0.50，每構面至少保留 2 題。" if removed else "所有構面原本就達標，沒有刪除題項。"))
+        if bundle.get("r_after_reliability"):
+            r_before = (bundle.get("r_full") or {}).get("reliability") or {}
+            after = bundle["r_after_reliability"]
+            b.append(T("刪題前後的信度與收斂效度（R/seminr）", ["構面", "CR（前 → 後）", "AVE（前 → 後）"],
+                       [[c, f"{_num((r_before.get(c) or {}).get('composite_reliability'))} → {_num(v.get('composite_reliability'))}",
+                         f"{_num((r_before.get(c) or {}).get('ave'))} → {_num(v.get('ave'))}"] for c, v in after.items()]))
+        if bundle.get("r_after_paths"):
+            b.append(T("刪題前後的路徑（R/seminr）", ["路徑", "β（前 → 後）", "p（前 → 後）"],
+                       [[p, f"{_num((r_paths.get(p) or {}).get('beta'))} → {_num(v.get('beta'))}",
+                         f"{_p((r_paths.get(p) or {}).get('p_value'))} → {_p(v.get('p_value'))}"] for p, v in bundle["r_after_paths"].items()]))
+        b.append(T("Stage B：逐條路徑的樣本排除搜尋", ["路徑", "原始 p", "結果", "刪除樣本數", "搜尋後 β", "搜尋後 p"],
+                   [[e.get("path"), _p((r_paths.get(e.get("path")) or {}).get("p_value")) if r_paths else "—",
+                     STATUS_TEXT.get(e.get("status"), e.get("status")), e.get("drop_count") or 0,
+                     _num(e.get("final_beta")) if e.get("status") == "success" else "—",
+                     _p(e.get("final_p")) if e.get("status") == "success" else "—"]
+                    for e in opt.get("stage_b") or []],
+                   note=f"只刪除同時「Cook's Distance 高」且「被 L1 標記」的樣本，上限 {opt.get('max_drop_ratio', '—')}。"
+                        "原始 p 為 R/seminr，搜尋後為 Python 快速版。每條路徑各自搜尋，被刪除的樣本與 Cook's D 見成果資料的「樣本排除紀錄」。"))
+
+    cites = bundle.get("citations") or []
+    docs = bundle.get("reference_documents") or []
+    if cites or docs:
+        b.append(("h1", "7. 文獻依據"))
+        if docs:
+            b.append(T("上傳的參考文獻", ["檔名", "備註"], [[d.get("filename"), d.get("user_note") or "—"] for d in docs]))
+        if cites:
+            b.append(T("分析過程中引用的文獻段落", ["問題", "文獻", "頁碼", "引用段落"],
+                       [[c["question"], c["filename"], c.get("page") or "—", f"「…{c['excerpt'][:220]}…」"] for c in cites],
+                       note="頁碼為 PDF 檔的實際頁序。引用段落取自對話助手回覆中標註的文獻。"))
+
+    b += [("h1", "8. 說明與限制"), ("bullets", [
+        "結構模型與信度以 R/seminr（PLS 演算法）結果為準；Python 快速版為近似計算，數字可能略有差異。",
+        "bootstrap 的 p 值為抽樣比例，p 值接近 0.05 的路徑結論可能隨抽樣改變，報告時應保守解讀。",
+        "優化搜尋（第 6 節）屬探索性分析，不能取代原始模型的驗證性結果。",
+        "各步驟的時間與參數見「稽核紀錄附錄」。本報告由系統自動產生，撰寫論文時請自行確認內容與研究脈絡一致。",
+    ])]
+    return b
+
+
+# ─── content: item list (題項定稿清單) ─────────────────────────────────
+
+def item_rows(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    before = bundle.get("measurement_before") or {}
+    opt = bundle.get("optimization") or {}
+    removed = {i: r for r in opt.get("removed_items") or [] for i in r["items"]}
+    rows = []
+    for construct, items in bundle["model"]["constructs"].items():
+        loadings = (before.get(construct) or {}).get("loadings") or {}
+        for item in items:
+            loading = loadings.get(item)
+            if item in removed:
+                status, reason = "刪除（探索性優化）", removed[item].get("detail", "")
+            elif loading is not None and loading < 0.7:
+                status, reason = "保留（負荷量偏低，建議檢視）", "負荷量 < 0.70，但構面整體信效度達標，未刪除"
+            else:
+                status, reason = "保留", ""
+            rows.append({"構面": construct, "欄位名稱": item, "題目": _item_label(item), "負荷量": loading, "狀態": status, "說明": reason})
+    return rows
+
+
+def item_list_blocks(bundle: Dict[str, Any]) -> List[Block]:
+    T = _Tables()
+    meta = bundle["meta"]
+    rows = item_rows(bundle)
+    b: List[Block] = [("title", "題項定稿清單"),
+                      ("p", f"資料檔：{meta.get('filename') or '—'}　產生時間：{meta.get('generated_at')}"),
+                      ("note", "依目前的分析結果列出每一題的狀態，作為下一版問卷的依據。刪除建議來自探索性優化，"
+                               "改版前請確認理論定義與原量表；任何新增或改寫的題目都需要重新施測才能驗證。")]
+    for construct in bundle["model"]["constructs"]:
+        sub = [r for r in rows if r["構面"] == construct]
+        b.append(T(f"構面：{construct}", ["#", "題目", "負荷量", "狀態", "說明"],
+                   [[i + 1, r["題目"], _num(r["負荷量"]), r["狀態"], r["說明"] or "—"] for i, r in enumerate(sub)]))
+    kept = sum(1 for r in rows if r["狀態"].startswith("保留"))
+    b.append(("p", f"合計 {len(rows)} 題：保留 {kept} 題、刪除 {len(rows) - kept} 題。"))
+    return b
+
+
+# ─── content: audit appendix (稽核紀錄附錄) ────────────────────────────
+
+ACTION_LABELS = {
+    "upload": "上傳資料", "declare": "建立研究設計宣告", "chat_message": "對話",
+    "chat_run_full_pipeline": "快速診斷（L1–L3）", "chat_analyze_data_quality": "資料品質（L1）",
+    "chat_analyze_measurement_structural": "測量與結構模型（L2–L3）", "chat_run_seminr_validation": "R 完整版驗證",
+    "chat_run_ipma": "IPMA", "optimize_full_search": "優化搜尋（L4）", "upload_reference_document": "上傳文獻",
+    "delete_reference_document": "刪除文獻", "export_report_seminr": "匯出時的 R 重算",
+    "export_report_seminr_optimized": "匯出時的 R 重算（刪題後模型）",
+    "export_report": "匯出分析報告", "export_results": "匯出成果資料", "export_package": "匯出全部成果",
+}
+
+
+def _action_label(action: str) -> str:
+    label = ACTION_LABELS.get(action)
+    if label:
+        return f"{label}\n({action})"
+    if action.endswith("_l2_override"):
+        return f"略過 L2 關卡（已登記理由）\n({action})"
+    return action
+
+
+def _brief_params(params: Any, limit: int = 160) -> str:
+    if not params:
+        return "—"
+    text = json.dumps(params, ensure_ascii=False, default=str)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def audit_blocks(bundle: Dict[str, Any]) -> List[Block]:
+    T = _Tables()
+    meta = bundle["meta"]
+    entries = bundle.get("audit") or []
+    n_exp = sum(1 for e in entries if e["is_exploratory"])
+    return [
+        ("title", "稽核紀錄附錄"),
+        ("p", f"資料檔：{meta.get('filename') or '—'}　資料雜湊值：{meta.get('dataset_hash')}"),
+        ("p", f"研究設計宣告：#{meta.get('declaration_id') or '—'}（{meta.get('declaration_created_at') or '—'}）　產生時間：{meta.get('generated_at')}"),
+        ("note", "系統把每一個分析動作寫入只能新增、不能修改的稽核紀錄。宣告時間之後，凡是為了搜尋顯著性而調整資料或題項的動作，"
+                 f"都標記為「探索性」，與驗證性分析分開。本次共 {len(entries)} 筆紀錄，其中探索性 {n_exp} 筆。"),
+        T("分析步驟紀錄", ["#", "時間（UTC）", "動作", "性質", "主要參數"],
+          [[i + 1, e["created_at"][:19].replace("T", " "), _action_label(e["action"]), "探索性" if e["is_exploratory"] else "驗證性",
+            _brief_params(e.get("request_params"))] for i, e in enumerate(entries)],
+          note="參數過長時已截斷；完整內容保存在系統稽核紀錄中。"),
+    ]
+
+
+# ─── renderers ────────────────────────────────────────────────────────
+
+def render_docx(blocks: List[Block]) -> bytes:
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    doc = Document()
+    normal = doc.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = Pt(10.5)
+    # East Asian text needs its own font slot or Word falls back per glyph.
+    normal.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft JhengHei")
+
+    def cjk(run) -> None:
+        run.font.name = "Calibri"
+        run._element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "Microsoft JhengHei")
+
+    def apa_borders(table) -> None:
+        """APA tables: no vertical lines; rules above and below the header
+        row and below the last row only."""
+        borders = OxmlElement("w:tblBorders")
+        for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            el = OxmlElement(f"w:{edge}")
+            el.set(qn("w:val"), "single" if edge in ("top", "bottom") else "nil")
+            el.set(qn("w:sz"), "8")
+            borders.append(el)
+        table._tbl.tblPr.append(borders)
+        for cell in table.rows[0].cells:
+            tc_borders = OxmlElement("w:tcBorders")
+            bottom = OxmlElement("w:bottom")
+            bottom.set(qn("w:val"), "single")
+            bottom.set(qn("w:sz"), "6")
+            tc_borders.append(bottom)
+            cell._tc.get_or_add_tcPr().append(tc_borders)
+
+    for kind, payload in blocks:
+        if kind == "title":
+            for run in doc.add_heading(payload, level=0).runs:
+                cjk(run)
+        elif kind in ("h1", "h2"):
+            for run in doc.add_heading(payload, level=1 if kind == "h1" else 2).runs:
+                cjk(run)
+        elif kind == "p":
+            doc.add_paragraph(payload)
+        elif kind == "note":
+            doc.add_paragraph().add_run(payload).italic = True
+        elif kind == "bullets":
+            for line in payload:
+                doc.add_paragraph(line, style="List Bullet")
+        elif kind == "table":
+            doc.add_paragraph().add_run(f"表 {payload['number']}").bold = True
+            doc.add_paragraph().add_run(payload["title"]).italic = True
+            rows = payload["rows"]
+            if not rows:
+                doc.add_paragraph().add_run("（沒有資料）").italic = True
+                continue
+            table = doc.add_table(rows=1, cols=len(payload["headers"]))
+            for cell, h in zip(table.rows[0].cells, payload["headers"]):
+                cell.text = str(h)
+                for run in cell.paragraphs[0].runs:
+                    run.bold = True
+            for r in rows:
+                for cell, v in zip(table.add_row().cells, r):
+                    cell.text = "" if v is None else str(v)
+            apa_borders(table)
+            if payload.get("note"):
+                note = doc.add_paragraph()
+                note.add_run("註：").italic = True
+                note.add_run(payload["note"])
+            doc.add_paragraph()
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+_PDF_FONT: Optional[str] = None
+
+
+def _pdf_font() -> str:
+    """Register a CJK-capable font for reportlab. reportlab can't embed
+    CFF/OpenType fonts (Noto CJK), so look for a TrueType one: PDF_FONT_PATH,
+    WenQuanYi Zen Hei (installed in the Docker image), Arial Unicode (macOS).
+    Fall back to Adobe's built-in CID font, which viewers substitute."""
+    global _PDF_FONT
+    if _PDF_FONT:
+        return _PDF_FONT
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    candidates = [os.environ.get("PDF_FONT_PATH"), "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                  "/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
+    for path in filter(None, candidates):
+        if os.path.exists(path):
+            try:
+                pdfmetrics.registerFont(TTFont("CJK", path, subfontIndex=0) if path.endswith(".ttc") else TTFont("CJK", path))
+                _PDF_FONT = "CJK"
+                return _PDF_FONT
+            except Exception:
+                continue
+    pdfmetrics.registerFont(UnicodeCIDFont("MSung-Light"))
+    _PDF_FONT = "MSung-Light"
+    return _PDF_FONT
+
+
+def _column_widths(headers: List[str], rows: List[List[Any]], total: float) -> List[float]:
+    """Share the width by each column's typical text length (longest line,
+    capped), so a short 「構面」 column doesn't take as much room as the
+    item wording beside it."""
+    def width_units(line: str) -> int:
+        # CJK glyphs are about twice as wide as Latin letters and digits.
+        return sum(2 if ord(ch) >= 0x2E80 else 1 for ch in line)
+
+    def length(v: Any) -> int:
+        return max((width_units(line) for line in str(v if v is not None else "").split("\n")), default=0)
+    weights = []
+    for i, h in enumerate(headers):
+        longest = max([length(h)] + [length(r[i]) for r in rows if i < len(r)])
+        weights.append(min(max(longest, 9), 70))
+    return [total * w / sum(weights) for w in weights]
+
+
+def render_pdf(blocks: List[Block], landscape_page: bool = False) -> bytes:
+    from xml.sax.saxutils import escape
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import ListFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    font = _pdf_font()
+    base = ParagraphStyle("base", fontName=font, fontSize=9.5, leading=14, wordWrap="CJK")
+    styles = {
+        "title": ParagraphStyle("title", parent=base, fontSize=17, leading=24, spaceAfter=10),
+        "h1": ParagraphStyle("h1", parent=base, fontSize=13, leading=19, spaceBefore=12, spaceAfter=6),
+        "h2": ParagraphStyle("h2", parent=base, fontSize=11, leading=16, spaceBefore=8, spaceAfter=4),
+        "p": ParagraphStyle("p", parent=base, spaceAfter=6),
+        "note": ParagraphStyle("note", parent=base, fontSize=8.5, leading=12, textColor=colors.HexColor("#444444"), spaceAfter=6),
+        "cell": ParagraphStyle("cell", parent=base, fontSize=8.5, leading=11.5),
+    }
+    pagesize = landscape(A4) if landscape_page else A4
+    width = pagesize[0] - 36 * mm
+
+    def para(text: Any, style: str) -> Paragraph:
+        return Paragraph(escape(str(text)).replace("\n", "<br/>"), styles[style])
+
+    story: List[Any] = []
+    for kind, payload in blocks:
+        if kind in ("title", "h1", "h2", "p", "note"):
+            story.append(para(payload, kind))
+        elif kind == "bullets":
+            story.append(ListFlowable([para(line, "p") for line in payload], bulletType="bullet", start="•", leftIndent=12))
+        elif kind == "table":
+            story.append(para(f"表 {payload['number']}　{payload['title']}", "h2"))
+            rows = payload["rows"]
+            if not rows:
+                story.append(para("（沒有資料）", "note"))
+                continue
+            data = [[para(h, "cell") for h in payload["headers"]]] + [[para("" if v is None else v, "cell") for v in r] for r in rows]
+            t = Table(data, colWidths=_column_widths(payload["headers"], rows, width), repeatRows=1)
+            t.setStyle(TableStyle([
+                ("LINEABOVE", (0, 0), (-1, 0), 0.8, colors.black),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.black),
+                ("LINEBELOW", (0, -1), (-1, -1), 0.8, colors.black),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]))
+            story.append(t)
+            if payload.get("note"):
+                story.append(para(f"註：{payload['note']}", "note"))
+            story.append(Spacer(1, 6))
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=pagesize, leftMargin=18 * mm, rightMargin=18 * mm,
+                      topMargin=16 * mm, bottomMargin=16 * mm).build(story)
+    return buf.getvalue()
+
+
+# ─── Excel workbook ───────────────────────────────────────────────────
+
 def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
     model = bundle["model"]
     dq = bundle.get("data_quality") or {}
     opt = bundle.get("optimization") or {}
-    before = bundle.get("measurement_before") or {}
 
     flagged = {r["index"]: r for r in dq.get("respondents") or [] if r.get("recommend_review")}
     excluded: Dict[Any, List[str]] = {}
@@ -283,50 +568,45 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
     original["優化搜尋中被排除（路徑）"] = ["；".join(excluded.get(idx, [])) for idx in df.index]
 
     removed_items = {i for r in opt.get("removed_items") or [] for i in r["items"]}
-    item_rows = []
-    for construct, items in model["constructs"].items():
-        loadings = (before.get(construct) or {}).get("loadings") or {}
-        removal = next((r for r in opt.get("removed_items") or [] if r["construct"] == construct), None)
-        for item in items:
-            item_rows.append({
-                "構面": construct,
-                "欄位名稱": item,
-                "題目": _item_label(item),
-                "負荷量": loadings.get(item),
-                "狀態": "刪除（探索性優化）" if item in removed_items else "保留",
-                "說明": (removal or {}).get("detail", "") if item in removed_items else "",
-            })
-
     quality_rows = [{
-        "原始檔案列號": _file_row(r["index"]),
-        "資料索引": r["index"],
-        "觸發訊號": "、".join(r.get("signals_triggered") or []),
-        "訊號數": r.get("signal_count"),
+        "原始檔案列號": _file_row(r["index"]), "資料索引": r["index"],
+        "觸發訊號": "、".join(r.get("signals_triggered") or []), "訊號數": r.get("signal_count"),
         "建議複查": "是" if r.get("recommend_review") else "",
     } for r in dq.get("respondents") or [] if r.get("signal_count")]
 
     exclusion_rows = []
     for e in opt.get("stage_b") or []:
+        cooks = e.get("dropped_cooks_d") or {}
         for idx in e.get("dropped_indices") or []:
             r = flagged.get(idx) or {}
             exclusion_rows.append({
-                "路徑": e.get("path"),
-                "原始檔案列號": _file_row(idx),
-                "資料索引": idx,
+                "路徑": e.get("path"), "原始檔案列號": _file_row(idx), "資料索引": idx,
+                "Cook's D（該路徑迴歸）": cooks.get(idx, cooks.get(str(idx))),
                 "L1 觸發訊號": "、".join(r.get("signals_triggered") or []),
-                "該路徑最終 p": e.get("final_p"),
+                "該路徑搜尋後 p": e.get("final_p"),
             })
+
+    higher_order = model.get("higher_order") or {}
+    construct_rows = [{
+        "構面": c, "題數": len(items), "欄位名稱": "；".join(items),
+        "測量方式": "形成性" if c in (model.get("formative") or []) else "反映性",
+        "所屬二階構面": "、".join(n for n, s in higher_order.items() if c in (s.get("dimensions") or [])),
+    } for c, items in model["constructs"].items()]
+    construct_rows += [{"構面": n, "題數": 0, "欄位名稱": "（由一階構面組成）",
+                        "測量方式": f"二階（{'形成性' if s.get('formative') else '反映性'}）",
+                        "所屬二階構面": "一階構面：" + "、".join(s.get("dimensions") or [])} for n, s in higher_order.items()]
 
     sm_rows = [{"dependent": dv, "independent": iv} for dv, ivs in model["structural"].items() for iv in ivs]
     readme = pd.DataFrame({"說明": [
         f"資料檔：{bundle['meta'].get('filename')}　資料雜湊值：{bundle['meta'].get('dataset_hash')}",
         f"研究設計宣告：#{bundle['meta'].get('declaration_id')}　產生時間：{bundle['meta'].get('generated_at')}",
-        "「原始資料」：上傳時的資料（已排除有缺值的列），並標記 L1 建議複查與優化搜尋中被排除的樣本。原始資料沒有被修改。",
-        "「優化後資料」：刪除 Stage A 移除的題項欄位；樣本沒有刪除，因為每條路徑排除的樣本不同，請見「樣本排除紀錄」。",
-        "「題項清單」：每一題的負荷量與保留／刪除狀態。",
+        "「原始資料」：上傳時的資料（已排除有缺值的列），標記 L1 建議複查與優化搜尋中被排除的樣本。原始資料沒有被修改。",
+        "「優化後資料」：刪除 Stage A 移除的題項欄位（只有刪過題時才會出現）；樣本沒有刪除，因為每條路徑排除的樣本不同。",
+        "「構面對照」：構面、題項欄位、反映性／形成性、所屬二階構面。",
+        "「題項清單」：每一題的負荷量與保留／刪除狀態及原因。",
         "「樣本品質」：L1 多訊號偵測結果（只列出至少觸發一個訊號的樣本）。",
-        "「樣本排除紀錄」：優化搜尋（探索性）中，每條路徑排除了哪些樣本與原因。",
-        "「structural_model」：結構路徑；與「優化後資料」一起另存成 .xlsx 即可重新上傳系統重算。",
+        "「樣本排除紀錄」：優化搜尋中每條路徑排除了哪些樣本，以及 Cook's D 與 L1 訊號（排除需同時具備兩者）。",
+        "「structural_model」：結構路徑；把「優化後資料」（或「原始資料」去掉標記欄）和這個工作表另存成 .xlsx，即可重新上傳系統或匯入 SmartPLS。",
         EXPLORATORY_NOTE,
     ]})
 
@@ -336,12 +616,45 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
         original.to_excel(w, sheet_name="原始資料", index=False)
         if removed_items:
             df.drop(columns=sorted(removed_items)).to_excel(w, sheet_name="優化後資料", index=False)
-        pd.DataFrame(item_rows).to_excel(w, sheet_name="題項清單", index=False)
+        pd.DataFrame(construct_rows).to_excel(w, sheet_name="構面對照", index=False)
+        pd.DataFrame(item_rows(bundle)).to_excel(w, sheet_name="題項清單", index=False)
         pd.DataFrame(quality_rows or [{"說明": "沒有任何樣本觸發品質訊號"}]).to_excel(w, sheet_name="樣本品質", index=False)
-        pd.DataFrame(exclusion_rows or [{"說明": "沒有執行優化搜尋，或沒有排除任何樣本"}]).to_excel(w, sheet_name="樣本排除紀錄", index=False)
+        pd.DataFrame(exclusion_rows or [{"說明": "沒有執行優化搜尋，或沒有任何路徑透過排除樣本達到顯著"}]).to_excel(w, sheet_name="樣本排除紀錄", index=False)
         pd.DataFrame(sm_rows, columns=["dependent", "independent"]).to_excel(w, sheet_name="structural_model", index=False)
     return buf.getvalue()
 
 
-def utc_now_text() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+# ─── public builders ──────────────────────────────────────────────────
+
+def build_report_docx(bundle: Dict[str, Any]) -> bytes:
+    return render_docx(report_blocks(bundle))
+
+
+def build_report_pdf(bundle: Dict[str, Any]) -> bytes:
+    return render_pdf(report_blocks(bundle))
+
+
+def build_item_list_docx(bundle: Dict[str, Any]) -> bytes:
+    return render_docx(item_list_blocks(bundle))
+
+
+def build_audit_pdf(bundle: Dict[str, Any]) -> bytes:
+    return render_pdf(audit_blocks(bundle), landscape_page=True)
+
+
+PACKAGE_FILES = [
+    ("分析報告.docx", build_report_docx),
+    ("分析報告.pdf", build_report_pdf),
+    ("題項定稿清單.docx", build_item_list_docx),
+    ("稽核紀錄附錄.pdf", build_audit_pdf),
+]
+
+
+def build_package_zip(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
+    """All deliverables in one zip (one R run for all of them)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, build in PACKAGE_FILES:
+            z.writestr(name, build(bundle))
+        z.writestr("分析成果資料.xlsx", build_results_xlsx(bundle, df))
+    return buf.getvalue()

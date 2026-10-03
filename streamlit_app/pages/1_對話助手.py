@@ -11,6 +11,10 @@ L6 (post-optimization discussion) is intentionally NOT wired into this
 tool loop yet -- it stays on the「優化模擬器」page for now; see
 ARCHITECTURE.md for the reasoning if that changes later.
 """
+import io
+import zipfile
+from datetime import datetime
+
 import streamlit as st
 
 from api_client import (
@@ -26,6 +30,20 @@ st.caption(
     "上傳問卷資料後，直接用對話跟我討論構面設定、看診斷結果、決定要不要調整參數重新分析。"
     "所有回答只根據後端實際算出來的統計數字，不會自己編數字（規則見系統提示詞）。"
 )
+
+EXPORT_FILES = [
+    ("分析報告.docx", "📄 分析報告（Word）", "可直接編輯、把 APA 表格貼進論文"),
+    ("分析報告.pdf", "📄 分析報告（PDF）", "給老師或口試委員閱讀"),
+    ("分析成果資料.xlsx", "📊 成果資料（Excel）", "原始／優化後資料、題項清單、樣本排除紀錄，可重新上傳或匯入 SmartPLS"),
+    ("題項定稿清單.docx", "📝 題項定稿清單（Word）", "每一題保留或刪除與原因，下一版問卷的依據"),
+    ("稽核紀錄附錄.pdf", "🧾 稽核紀錄附錄（PDF）", "每一步分析的時間與參數，論文附錄用"),
+]
+
+
+def _unzip(data: bytes) -> dict:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return {name: z.read(name) for name in z.namelist()}
+
 
 turns_key = "assistant_turns"
 st.session_state.setdefault(turns_key, [])
@@ -85,6 +103,7 @@ with st.sidebar:
                             "以上內容只供對照，以下是新資料的分析。"
                         ),
                     })
+                st.session_state.pop("export_package", None)  # files from the previous data no longer apply
                 st.session_state["construct_dict"] = result["constructs"]
                 if result.get("structural_model"):
                     st.session_state["declared_structural_model"] = result["structural_model"]
@@ -181,27 +200,41 @@ with st.sidebar:
 
     st.divider()
     st.subheader("📦 成果下載")
-    if not current_constructs:
-        st.caption("上傳資料並完成分析後，可以在這裡下載報告與資料。")
-    else:
-        st.caption("檔案依目前的資料、宣告與分析紀錄產生；原始資料不會被修改，探索性的優化結果會另外標示。")
-        if st.button("產生分析報告（Word）", key="export_report_btn"):
-            with st.spinner("產生報告中（會用 R 完整版重算一次，約 15–30 秒）..."):
-                st.session_state["export_report_bytes"] = get_bytes("/export/report")
-        if st.button("產生成果資料（Excel）", key="export_results_btn"):
-            with st.spinner("產生資料檔中..."):
-                st.session_state["export_results_bytes"] = get_bytes("/export/results")
-        for key, label, fname, mime in [
-            ("export_report_bytes", "⬇️ 下載分析報告", "分析報告.docx",
-             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-            ("export_results_bytes", "⬇️ 下載成果資料", "分析成果資料.xlsx",
-             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        ]:
-            data = st.session_state.get(key)
-            if is_error(data):
-                show_error(data)
-            elif data:
-                st.download_button(label, data=data, file_name=fname, mime=mime, key=f"{key}_dl")
+    with st.container(border=True):
+        if not current_constructs:
+            st.caption("上傳資料並完成分析後，可以在這裡產生報告與資料檔。")
+        else:
+            package = st.session_state.get("export_package")
+            if not package:
+                st.caption("依目前的資料、宣告與分析紀錄，一次產生以下檔案（約 20–40 秒）：")
+                st.markdown("\n".join(f"- **{title}**：{desc}" for _, title, desc in EXPORT_FILES))
+                if st.button("產生全部成果檔案", key="export_generate", type="primary", width="stretch"):
+                    with st.spinner("產生中，會用 R 完整版重算一次…"):
+                        data = get_bytes("/export/package")
+                    if is_error(data):
+                        show_error(data)
+                    else:
+                        st.session_state["export_package"] = {
+                            "zip": data,
+                            "files": _unzip(data),
+                            "generated_at": datetime.now().strftime("%H:%M"),
+                            "turns": len(st.session_state[turns_key]),
+                        }
+                        st.rerun()
+            else:
+                st.success(f"✅ 已產生（{package['generated_at']}）")
+                if len(st.session_state[turns_key]) != package["turns"]:
+                    st.warning("產生之後又做了新的分析，檔案可能不是最新的，建議重新產生。")
+                st.download_button("⬇️ 下載全部（ZIP）", data=package["zip"], file_name="分析成果.zip",
+                                   mime="application/zip", key="export_dl_zip", type="primary", width="stretch")
+                st.caption("或個別下載：")
+                for name, title, desc in EXPORT_FILES:
+                    if name in package["files"]:
+                        st.download_button(f"{title}", data=package["files"][name], file_name=name,
+                                           key=f"export_dl_{name}", width="stretch", help=desc)
+                if st.button("重新產生", key="export_regenerate", type="tertiary"):
+                    st.session_state.pop("export_package", None)
+                    st.rerun()
 
     st.divider()
     if st.button("🔄 重置對話"):

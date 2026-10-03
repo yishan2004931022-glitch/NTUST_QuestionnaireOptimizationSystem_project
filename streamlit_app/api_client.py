@@ -236,19 +236,38 @@ def show_table(rows: List[Dict[str, Any]]) -> None:
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
+_STAGE_A_FAILED = ("⚠️ 無可救藥", "❌ 計算錯誤")
+
+
 def render_optimize_stage_a(stage_a: Dict) -> None:
     log = stage_a.get("log", [])
-    ok = sum(1 for e in log if e["action"] not in ("⚠️ 無可救藥", "❌ 計算錯誤"))
+    ok = sum(1 for e in log if e["action"] not in _STAGE_A_FAILED)
+    removed = [e for e in log if e.get("removed_items")]
     if stage_a.get("passed"):
-        st.success(f"Stage A 全數通過（{ok}/{len(log)} 構面達標）")
+        st.success(f"**Stage A 題項關卡：通過**（{ok}/{len(log)} 個構面達標"
+                   + (f"，{len(removed)} 個構面刪了題" if removed else "，沒有刪除任何題項") + "）")
     else:
-        st.error(f"Stage A 未通過（{ok}/{len(log)} 構面達標），Stage B 不會執行")
-    with st.expander(f"展開查看 {len(log)} 個構面的明細"):
-        for entry in log:
-            icon = "🟢" if entry["action"] not in ("⚠️ 無可救藥", "❌ 計算錯誤") else "🔴"
-            st.write(f"{icon} **{entry['construct']}** — {entry['action']}：{entry['detail']}")
-            if entry.get("removed_items"):
-                st.caption(f"刪除的題項：{', '.join(entry['removed_items'])}")
+        st.error(f"**Stage A 題項關卡：未通過**（{ok}/{len(log)} 個構面達標），所以沒有進行 Stage B 樣本搜尋")
+    with st.expander("各構面明細"):
+        show_table([{
+            "構面": e["construct"],
+            "結果": ("🔴 " if e["action"] in _STAGE_A_FAILED else "🟢 ") + e["action"],
+            "刪除的題項": "、".join(e.get("removed_items") or []) or "—",
+            "說明": e.get("detail", ""),
+        } for e in log])
+
+
+def _group_suggestions(suggestions: List[Dict]) -> Dict[str, List[str]]:
+    """Paths whose suggestion text is the same apart from the path name
+    share one entry -- the engine writes the same advice for every path that
+    stays non-significant, which used to print the paragraph once per path."""
+    groups: Dict[str, List[str]] = {}
+    for item in suggestions:
+        path, text = item.get("path", ""), item.get("suggestion", "")
+        if text.startswith(path):
+            text = text[len(path):].lstrip(" ：:")
+        groups.setdefault(text, []).append(path)
+    return groups
 
 
 def render_optimize_stage_b(stage_b: List[Dict], data_quality: Optional[Dict] = None, suggestions: Optional[List[Dict]] = None) -> None:
@@ -257,34 +276,47 @@ def render_optimize_stage_b(stage_b: List[Dict], data_quality: Optional[Dict] = 
     counts = {"already_significant": 0, "success": 0, "failed": 0}
     for entry in stage_b:
         counts[entry.get("status")] = counts.get(entry.get("status"), 0) + 1
+    st.markdown("**Stage B 樣本排除搜尋**（只針對原本不顯著的路徑，逐條進行）")
     c1, c2, c3 = st.columns(3)
-    c1.metric("原始已顯著", counts["already_significant"])
-    c2.metric("搜尋後達顯著", counts["success"])
-    c3.metric("未能顯著", counts["failed"])
+    c1.metric("原本就顯著", counts["already_significant"])
+    c2.metric("刪除樣本後顯著", counts["success"])
+    c3.metric("仍不顯著", counts["failed"])
 
-    for entry in stage_b:
-        status = entry.get("status")
-        if status == "already_significant":
-            st.success(f"🟢 {entry['path']} — 原始資料已顯著，未搜尋")
-        elif status == "success":
-            with st.expander(f"✨ {entry['path']} — 剔除 {entry.get('drop_count')} 份樣本後達到顯著（P={entry.get('final_p')}）"):
-                st.write("刪除的樣本索引：", entry.get("dropped_indices"))
-        elif status == "failed":
-            st.error(f"🔴 {entry['path']} — 在上限內找不到有 L1 理由支持的刪法")
-        else:
-            st.warning(f"{entry['path']} — {status}")
-
+    labels = {"already_significant": "🟢 原本就顯著（未搜尋）", "success": "✨ 刪除樣本後顯著", "failed": "🔴 上限內仍不顯著"}
+    show_table([{
+        "路徑": e.get("path"),
+        "結果": labels.get(e.get("status"), e.get("status")),
+        "刪除樣本數": e.get("drop_count") if e.get("status") == "success" else "—",
+        "搜尋後 β": e.get("final_beta") if e.get("status") == "success" else "—",
+        "搜尋後 p": e.get("final_p") if e.get("status") == "success" else "—",
+    } for e in stage_b])
     if data_quality:
-        st.caption(f"這次搜尋可用的 L1 標記樣本數：{data_quality['flagged_count']} / {data_quality['total_respondents']}")
+        st.caption(f"可以刪除的樣本只限 L1 標記的 {data_quality['flagged_count']} / {data_quality['total_respondents']} 筆，"
+                   "而且必須同時是該路徑 Cook's Distance 高的樣本。")
+
+    for e in stage_b:
+        if e.get("status") == "success" and e.get("dropped_indices"):
+            cooks = e.get("dropped_cooks_d") or {}
+            with st.expander(f"{e['path']}：刪除了哪些樣本"):
+                show_table([{
+                    "原始檔案列號": int(i) + 2 if str(i).isdigit() else "—",
+                    "Cook's D": cooks.get(i, cooks.get(str(i), "—")),
+                } for i in e["dropped_indices"]])
 
     if suggestions:
-        st.subheader("需要人工判斷的建議（系統不會自動執行）")
-        for s in suggestions:
-            st.warning(f"**{s['path']}**：{s['suggestion']}")
+        with st.container(border=True):
+            st.markdown("**🧭 後續可以考慮的方向**（需要你自己判斷，系統不會自動執行）")
+            for text, paths in _group_suggestions(suggestions).items():
+                head, _, options = text.partition("可考慮：")
+                st.markdown(f"**{'、'.join(paths)}**：{head.strip()}")
+                items = [o.strip(" 。") for o in re.split(r"\(\d+\)", options) if o.strip(" 。")]
+                if items:
+                    st.markdown("\n".join(f"- {o}" for o in items))
 
 
 def render_optimize_result(result: Dict, show_raw: bool = True) -> None:
     """Render a full optimize_unified()-shaped result (stage_a/stage_b/...)."""
+    st.caption("🔍 探索性分析：在看過資料後，透過刪題或刪除少量樣本搜尋顯著性。結果不能作為研究假設成立的證據。")
     render_optimize_stage_a(result.get("stage_a", {}))
     if result.get("stage_b"):
         render_optimize_stage_b(result["stage_b"], result.get("data_quality"), result.get("construct_review_suggestions"))
