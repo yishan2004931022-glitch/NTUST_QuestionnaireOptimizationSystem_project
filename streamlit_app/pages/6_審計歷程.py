@@ -5,7 +5,9 @@ import streamlit as st
 
 from api_client import get, is_error, show_error
 
+from api_client import require_login
 st.set_page_config(page_title="審計歷程 | Survey Co-Pilot", page_icon="📜", layout="wide")
+require_login()
 st.title("📜 審計歷程（L5）")
 st.caption("這個 session 的每一步操作都留下不可變的紀錄，可以完整重放從原始資料到最終數字的每一步。")
 

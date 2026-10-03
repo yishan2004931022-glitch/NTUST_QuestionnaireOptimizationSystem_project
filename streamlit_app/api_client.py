@@ -2,12 +2,16 @@
 """
 Thin HTTP client shared by every Streamlit page.
 
-Every browser tab gets its own random x-session-id (stored in
-st.session_state), so concurrent users of this dashboard don't collide with
-each other's uploaded data -- this mirrors the same session model the
-FastAPI backend already uses for API callers (see app/main.py
-_resolve_user_id).
+Every browser tab gets its own random x-session-id, so concurrent users of
+this dashboard don't collide with each other's uploaded data -- this mirrors
+the same session model the FastAPI backend already uses for API callers (see
+app/main.py _resolve_user_id). The id is also kept in the URL (?sid=...), so
+refreshing the page reconnects to the same analysis instead of starting over.
+
+When APP_PASSWORD is set, every page asks for it first (require_login).
 """
+import hashlib
+import hmac
 import os
 import re
 import uuid
@@ -19,6 +23,8 @@ import streamlit as st
 
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
 API_KEY = os.environ.get("API_KEY", "")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+_SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def parse_line_dict(text: str) -> Dict[str, List[str]]:
@@ -87,8 +93,47 @@ def fix_cjk_bold(text: str) -> str:
 
 def session_id() -> str:
     if "session_id" not in st.session_state:
-        st.session_state["session_id"] = str(uuid.uuid4())
-    return st.session_state["session_id"]
+        sid = st.query_params.get("sid", "")
+        st.session_state["session_id"] = sid if _SID_RE.match(sid) else str(uuid.uuid4())
+    sid = st.session_state["session_id"]
+    # Switching pages drops query params; put it back on every run so a
+    # refresh on any page still finds the session.
+    if st.query_params.get("sid") != sid:
+        st.query_params["sid"] = sid
+    return sid
+
+
+def _login_token(sid: str) -> str:
+    """Proof of login tied to this session, kept in the URL (?k=...) so a
+    refresh doesn't ask for the password again. Changing APP_PASSWORD
+    invalidates every token."""
+    return hmac.new(APP_PASSWORD.encode("utf-8"), sid.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def require_login() -> None:
+    """Call right after st.set_page_config on every page. Without
+    APP_PASSWORD (local development) it only pins the session id."""
+    sid = session_id()
+    if not APP_PASSWORD:
+        return
+    token = _login_token(sid)
+    if st.session_state.get("_logged_in") or hmac.compare_digest(st.query_params.get("k", ""), token):
+        st.session_state["_logged_in"] = True
+        if st.query_params.get("k") != token:
+            st.query_params["k"] = token
+        return
+    st.title("📋 Survey Co-Pilot")
+    st.caption("PLS-SEM 問卷診斷與優化系統")
+    with st.form("login"):
+        password = st.text_input("使用密碼", type="password")
+        submitted = st.form_submit_button("進入系統", type="primary")
+    if submitted:
+        if hmac.compare_digest(password, APP_PASSWORD):
+            st.session_state["_logged_in"] = True
+            st.query_params["k"] = token
+            st.rerun()
+        st.error("密碼不正確。")
+    st.stop()
 
 
 def _headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -121,6 +166,17 @@ def get(path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 60) -
 def post_json(path: str, payload: Dict[str, Any], timeout: int = 120) -> Dict[str, Any]:
     try:
         resp = requests.post(
+            f"{BACKEND_URL}{path}", headers=_headers({"Content-Type": "application/json"}),
+            json=payload, timeout=timeout,
+        )
+    except requests.RequestException as e:
+        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+    return _handle(resp)
+
+
+def put_json(path: str, payload: Dict[str, Any], timeout: int = 30) -> Dict[str, Any]:
+    try:
+        resp = requests.put(
             f"{BACKEND_URL}{path}", headers=_headers({"Content-Type": "application/json"}),
             json=payload, timeout=timeout,
         )

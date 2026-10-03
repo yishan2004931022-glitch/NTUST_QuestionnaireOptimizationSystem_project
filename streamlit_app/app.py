@@ -5,7 +5,9 @@ import streamlit as st
 from api_client import BACKEND_URL, get, session_id
 from components.ai_assistant import render_ai_assistant
 
+from api_client import require_login
 st.set_page_config(page_title="Survey Co-Pilot", page_icon="📋", layout="wide")
+require_login()
 
 st.title("📋 Survey Co-Pilot")
 st.caption("PLS-SEM 問卷診斷與優化系統")

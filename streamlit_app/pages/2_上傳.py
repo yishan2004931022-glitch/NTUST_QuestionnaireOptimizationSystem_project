@@ -4,7 +4,9 @@ import streamlit as st
 
 from api_client import is_error, parse_line_dict, post_file, post_json, show_diagram, show_error
 
+from api_client import require_login
 st.set_page_config(page_title="上傳 | Survey Co-Pilot", page_icon="📤", layout="wide")
+require_login()
 st.title("📤 上傳問卷資料")
 
 with st.expander("📋 檔案格式說明（第一次上傳請先看這裡）"):

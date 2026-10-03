@@ -183,6 +183,7 @@ python -m pytest -q
 
 Use this checklist before exposing the API beyond a trusted admin network.
 
+- [ ] `APP_PASSWORD`: set it in `.env` -- every Streamlit page asks for it; without it anyone with the URL can use the system (and your LLM quota).
 - [ ] `API_KEY`: set a strong shared key in `.env`; rotate periodically.
 - [ ] `LLM_API_KEY`: store in a real secret manager instead of `.env` for production.
 - [ ] Per-user isolation: require every client to send a distinct `x-session-id` (or an issued token) -- without one, all callers share the `default` session.

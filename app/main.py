@@ -8,6 +8,7 @@ Session identification (preferred order):
 3. No provider -> single default session (default)
 """
 import copy
+import asyncio
 import hashlib
 import json
 import logging
@@ -48,7 +49,7 @@ from app.stats_engine import (
     render_diagram_png,
 )
 from app.r_bridge import run_efa, run_seminr, RBridgeError
-from app.session_store import save_session, load_session, clear_session
+from app.session_store import save_session, load_session, clear_session, save_full_session, load_full_session
 from app import db as audit_db
 from app import export as report_export
 
@@ -140,6 +141,17 @@ def _bootstrap_tokens() -> None:
     _load_tokens()
     _purge_expired()
     _save_tokens()
+
+
+@app.middleware("http")
+async def persist_session(request: Request, call_next):
+    response = await call_next(request)
+    if SESSION_PERSIST and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        user_id = _resolve_user_id(request)
+        session = _inprocess_sessions.get(_user_session_key(user_id))
+        if session:
+            await asyncio.to_thread(save_full_session, session, user_id, SESSION_SNAPSHOT_DIR)
+    return response
 
 
 @app.middleware("http")
@@ -244,10 +256,22 @@ def _user_session_key(user_id: str) -> str:
 
 _inprocess_sessions: Dict[str, Dict] = {}
 
+# Sessions are snapshotted to disk after every request that can change
+# them and restored on first use, so a page refresh (same session id, kept
+# in the URL by the frontend) or a backend restart / redeploy doesn't lose
+# an analysis. SESSION_PERSIST=0 turns it off (the test suite does).
+SESSION_PERSIST = os.environ.get("SESSION_PERSIST", "1") != "0"
+SESSION_SNAPSHOT_DIR = os.environ.get("SESSION_DIR", "/app/data/latest_session")
+
 
 def _get_user_session(request: Request) -> Dict:
     user_id = _resolve_user_id(request)
-    return _inprocess_sessions.setdefault(_user_session_key(user_id), {})
+    key = _user_session_key(user_id)
+    if key not in _inprocess_sessions and SESSION_PERSIST:
+        restored = load_full_session(user_id, SESSION_SNAPSHOT_DIR)
+        if restored:
+            _inprocess_sessions[key] = restored
+    return _inprocess_sessions.setdefault(key, {})
 
 
 def _set_user_session(request: Request, payload: Dict) -> Dict:
@@ -3403,6 +3427,20 @@ async def diagram_image(request: Request, body: DiagramInput):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"圖表渲染失敗：{e}")
     return Response(content=png_bytes, media_type="image/png")
+
+
+@app.get("/ui-state")
+async def get_ui_state(request: Request):
+    """What the chat page had on screen (rendered turns), so a refresh can
+    redraw the conversation instead of starting blank."""
+    return {"ui_state": _get_user_session(request).get("ui_state") or {}}
+
+
+@app.put("/ui-state")
+async def put_ui_state(request: Request, body: dict):
+    # Display-only state: never read by any analysis or by the LLM.
+    _get_user_session(request)["ui_state"] = body.get("ui_state") or {}
+    return {"success": True}
 
 
 @app.get("/session/info")

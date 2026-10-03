@@ -41,7 +41,9 @@ from api_client import (
     render_optimize_stage_a, render_optimize_stage_b, render_structural, show_diagram, show_error,
 )
 
+from api_client import require_login
 st.set_page_config(page_title="客服式助手 | Survey Co-Pilot", page_icon="🤖", layout="wide")
+require_login()
 st.title("🤖 客服式助手（進階，實驗版）")
 st.caption(
     "跟舊版分頁一樣，一次只做一步：上傳 → L1 資料品質 → L2/L3 測量結構診斷 → L4 優化，"

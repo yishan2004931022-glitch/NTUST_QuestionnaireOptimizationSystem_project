@@ -8,9 +8,11 @@ Per-user directory layout:
     - construct_dict.json
     - optimized_construct_dict.json
     - meta.json
+    - session.pkl   (the whole in-memory analysis session; see save_full_session)
 """
 import json
 import os
+import pickle
 import re
 from typing import Any, Dict, Optional
 
@@ -154,10 +156,42 @@ def load_session(directory: str = DEFAULT_DIR, request=None, user_id: Optional[s
 
 def clear_session(directory: str = DEFAULT_DIR, request=None, user_id: Optional[str] = None) -> None:
     target = user_session_root(request, directory, user_id) if (request is not None or user_id is not None) else directory
-    for name in ["df.parquet", "construct_dict.json", "optimized_construct_dict.json", "meta.json", "df.csv"]:
+    for name in ["df.parquet", "construct_dict.json", "optimized_construct_dict.json", "meta.json", "df.csv", "session.pkl"]:
         try:
             p = os.path.join(target, name)
             if os.path.exists(p):
                 os.remove(p)
         except OSError:
             pass
+
+
+def save_full_session(session: Dict[str, Any], user_id: str, directory: Optional[str] = None) -> bool:
+    """Snapshot the whole in-memory session (data, declarations, chat
+    history, last results, the chat page's rendered turns) so a backend
+    restart or redeploy doesn't lose anyone's analysis. Written to a temp
+    file and renamed, so a crash mid-write never leaves a half snapshot."""
+    target = user_session_root(None, directory or DEFAULT_DIR, user_id)
+    _ensure_dir(target)
+    path = os.path.join(target, "session.pkl")
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(session, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:  # unpicklable value or read-only disk: keep serving from memory
+        import logging
+        logging.getLogger(__name__).warning("Full session snapshot skipped: %s", exc)
+        return False
+
+
+def load_full_session(user_id: str, directory: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    path = os.path.join(user_session_root(None, directory or DEFAULT_DIR, user_id), "session.pkl")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None

@@ -7,7 +7,9 @@ from api_client import (
     render_optimize_result, render_optimize_stage_a, render_optimize_stage_b, show_error,
 )
 
+from api_client import require_login
 st.set_page_config(page_title="優化模擬器 | Survey Co-Pilot", page_icon="⚙️", layout="wide")
+require_login()
 st.title("⚙️ 統一優化引擎（L4）")
 st.caption(
     "Stage A：測量模型強制關卡，任何構面救不起來就整個煞車，Stage B 不會執行。"

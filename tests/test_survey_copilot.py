@@ -2696,3 +2696,92 @@ class TestExports:
         lines = export._summary_lines(bundle)
         assert any("1 / 1 條路徑顯著" in line for line in lines)
         assert not any("未達顯著" in line for line in lines)
+
+
+class TestSessionPersistence:
+    """Refresh / redeploy: the session must come back from its disk snapshot."""
+
+    @pytest.fixture
+    def persist(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(main_module, "SESSION_PERSIST", True)
+        monkeypatch.setattr(main_module, "SESSION_SNAPSHOT_DIR", str(tmp_path))
+        return tmp_path
+
+    def test_session_survives_a_backend_restart(self, persist, synthetic_df):
+        client = _make_client()
+        client.headers["x-session-id"] = "0b6c2f6e-0000-4000-8000-000000000001"
+        assert _upload_synthetic(client, synthetic_df).status_code == 200
+        _inprocess_sessions.clear()  # what a restart does to memory
+        info = client.get("/session/info").json()
+        assert info["has_data"] and info["rows"] == len(synthetic_df)
+
+    def test_ui_state_round_trip_and_isolation(self, persist, synthetic_df):
+        a = _make_client()
+        a.headers["x-session-id"] = "sid-a"
+        turns = [{"role": "user", "content": "開始分析"}, {"role": "assistant", "content": "好的"}]
+        assert a.put("/ui-state", json={"ui_state": {"turns": turns}}).status_code == 200
+        _inprocess_sessions.clear()
+        assert a.get("/ui-state").json()["ui_state"]["turns"] == turns
+        b = _make_client(clear=False)
+        b.headers["x-session-id"] = "sid-b"
+        assert b.get("/ui-state").json()["ui_state"] == {}
+
+    def test_persistence_off_keeps_nothing(self, monkeypatch, tmp_path, synthetic_df):
+        monkeypatch.setattr(main_module, "SESSION_PERSIST", False)
+        monkeypatch.setattr(main_module, "SESSION_SNAPSHOT_DIR", str(tmp_path))
+        client = _make_client()
+        client.headers["x-session-id"] = "sid-off"
+        _upload_synthetic(client, synthetic_df)
+        assert not list(tmp_path.rglob("session.pkl"))
+
+
+class TestLoginGate:
+    """The Streamlit pages ask for APP_PASSWORD before anything else."""
+
+    def _script(self, tmp_path):
+        script = tmp_path / "page.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {os.path.join(os.path.dirname(os.path.dirname(__file__)), 'streamlit_app')!r})\n"
+            "import streamlit as st\n"
+            "import api_client\n"
+            "api_client.require_login()\n"
+            "st.write('INSIDE')\n", encoding="utf-8")
+        return str(script)
+
+    def test_password_required_and_remembered_in_url(self, tmp_path, monkeypatch):
+        from streamlit.testing.v1 import AppTest
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "streamlit_app"))
+        import api_client
+        monkeypatch.setattr(api_client, "APP_PASSWORD", "secret")
+        at = AppTest.from_file(self._script(tmp_path)).run()
+        assert not any(m.value == "INSIDE" for m in at.markdown)
+        at.text_input[0].input("wrong")
+        at.button[0].click().run()
+        assert at.error and not any(m.value == "INSIDE" for m in at.markdown)
+        at.text_input[0].input("secret")
+        at.button[0].click().run()
+        assert any(m.value == "INSIDE" for m in at.markdown)
+        first = lambda v: v[0] if isinstance(v, list) else v
+        sid, k = first(at.query_params["sid"]), first(at.query_params["k"])
+        assert k == api_client._login_token(sid)
+        # A refresh: new browser state, same URL -> straight in, same session.
+        again = AppTest.from_file(self._script(tmp_path))
+        again.query_params["sid"], again.query_params["k"] = sid, k
+        again.run()
+        assert any(m.value == "INSIDE" for m in again.markdown)
+        assert again.session_state["session_id"] == sid
+        # A forged token doesn't get in.
+        forged = AppTest.from_file(self._script(tmp_path))
+        forged.query_params["sid"], forged.query_params["k"] = sid, "0" * 24
+        forged.run()
+        assert not any(m.value == "INSIDE" for m in forged.markdown)
+
+    def test_no_password_means_open(self, tmp_path, monkeypatch):
+        from streamlit.testing.v1 import AppTest
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "streamlit_app"))
+        import api_client
+        monkeypatch.setattr(api_client, "APP_PASSWORD", "")
+        at = AppTest.from_file(self._script(tmp_path)).run()
+        assert any(m.value == "INSIDE" for m in at.markdown)
+        assert at.query_params.get("sid")

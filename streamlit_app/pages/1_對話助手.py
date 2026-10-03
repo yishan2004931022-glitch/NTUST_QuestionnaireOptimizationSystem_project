@@ -11,20 +11,24 @@ L6 (post-optimization discussion) is intentionally NOT wired into this
 tool loop yet -- it stays on the「優化模擬器」page for now; see
 ARCHITECTURE.md for the reasoning if that changes later.
 """
+import hashlib
 import io
+import json
 import zipfile
 from datetime import datetime
 
 import streamlit as st
 
 from api_client import (
-    collect_reference_matches, delete_reference_document, fix_cjk_bold, get_bytes, is_error, list_reference_documents,
-    post_file, post_json,
+    collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error, list_reference_documents,
+    post_file, post_json, put_json,
     render_data_quality_caption, render_ipma, render_measurement, render_optimize_result, render_reply_with_citations,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
 
+from api_client import require_login
 st.set_page_config(page_title="對話助手 | Survey Co-Pilot", page_icon="🗨️", layout="wide")
+require_login()
 st.title("🗨️ 對話助手")
 st.caption(
     "上傳問卷資料後，直接用對話跟我討論構面設定、看診斷結果、決定要不要調整參數重新分析。"
@@ -47,6 +51,23 @@ def _unzip(data: bytes) -> dict:
 
 turns_key = "assistant_turns"
 st.session_state.setdefault(turns_key, [])
+
+# After a refresh the browser state is gone but the session id (in the URL)
+# isn't: redraw the conversation the backend kept for this session.
+if not st.session_state.get("_ui_restored"):
+    st.session_state["_ui_restored"] = True
+    saved = get("/ui-state")
+    if not is_error(saved) and not st.session_state[turns_key]:
+        st.session_state[turns_key] = (saved.get("ui_state") or {}).get("turns") or []
+
+
+def _save_turns() -> None:
+    """Keep the backend's copy of the conversation in step (only when it changed)."""
+    turns = st.session_state[turns_key]
+    fingerprint = hashlib.md5(json.dumps(turns, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    if st.session_state.get("_ui_saved") != fingerprint:
+        if not is_error(put_json("/ui-state", {"ui_state": {"turns": turns}})):
+            st.session_state["_ui_saved"] = fingerprint
 
 
 # ─── Sidebar: upload, live diagram, reset ─────────────────────────────
@@ -336,6 +357,7 @@ for turn in st.session_state[turns_key]:
                 shown_search_notes.add(result.get("note"))
             _render_tool_call(tc["name"], result)
 
+_save_turns()  # every change above is followed by st.rerun(), so this run sees it
 prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt")
 if prompt:
     st.session_state[turns_key].append({"role": "user", "content": prompt})

@@ -10,7 +10,9 @@ import streamlit as st
 
 from api_client import get, is_error, show_error
 
+from api_client import require_login
 st.set_page_config(page_title="情境比較 | Survey Co-Pilot", page_icon="🧪", layout="wide")
+require_login()
 st.title("🧪 情境並列比較（L4）")
 st.caption(
     "把這個 session 之前跑過的每一次「統一優化搜尋」並排比較，事後檢視當初還試過哪些方案。"
