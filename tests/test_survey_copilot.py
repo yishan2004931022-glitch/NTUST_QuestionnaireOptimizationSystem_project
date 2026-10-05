@@ -2835,3 +2835,36 @@ class TestTranscriptExport:
         blocks = export.transcript_blocks(self._bundle([]))
         assert ("p", "這個分析還沒有對話紀錄。") in blocks
         assert export.build_transcript_pdf(self._bundle([]))[:4] == b"%PDF"
+
+
+class TestEnglishReport:
+    def test_english_report_and_package(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        import io, re, zipfile
+        import docx
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        fake = {"paths": {"TR → PE": {"beta": 0.4, "t_stat": 5.1, "p_value": 0.0, "ci_2_5": 0.2, "ci_97_5": 0.6},
+                          "PE → BI": {"beta": -0.2, "t_stat": -2.3, "p_value": 0.02, "ci_2_5": -0.4, "ci_97_5": -0.05}},
+                "validity": {"htmt": {"PE": {"TR": 0.5}}}, "f_squared": {}, "predictive": {},
+                "reliability": {"TR": {"cronbach_alpha": 0.9, "rho_a": 0.9, "composite_reliability": 0.92, "ave": 0.7}},
+                "r_squared": {"PE": {"r_squared": 0.3, "adj_r_squared": 0.29}}}
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: fake)
+        plain = zipfile.ZipFile(io.BytesIO(client.get("/export/package").content)).namelist()
+        assert not any(n.endswith("_EN.docx") for n in plain)
+        z = zipfile.ZipFile(io.BytesIO(client.get("/export/package?english=true").content))
+        assert {"Analysis_Report_EN.docx", "Analysis_Report_EN.pdf", "分析報告.docx"} <= set(z.namelist())
+        d = docx.Document(io.BytesIO(z.read("Analysis_Report_EN.docx")))
+        headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
+        numbered = [h for h in headings if h[:1].isdigit()]
+        assert "4. Structural model (L3)" in numbered
+        assert [int(h.split(".")[0]) for h in numbered] == list(range(1, len(numbered) + 1))
+        assert not any(re.search(r"[\u4e00-\u9fff]", h) for h in numbered), "section headings must be English"
+        cells = [c.text for t in d.tables for row in t.rows for c in row.cells]
+        assert "Supported" in cells and "Significant (negative)" in cells
+        captions = [p.text for p in d.paragraphs if p.text.startswith("Table ")]
+        assert captions and "表" not in "".join(captions)
+
+    def test_english_summary_counts_p_of_zero(self):
+        from app import export
+        bundle = {"meta": {"rows": 10}, "model": {"constructs": {}}, "r_paths": {"A → B": {"beta": 0.7, "p_value": 0.0}}}
+        lines = export._summary_lines(bundle, "en")
+        assert any("1 of 1 paths are significant" in line for line in lines)

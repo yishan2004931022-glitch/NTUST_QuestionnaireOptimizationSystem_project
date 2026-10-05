@@ -42,6 +42,9 @@ EXPORT_FILES = [
     ("題項定稿清單.docx", "📝 題項定稿清單（Word）", "逐題判定與理由，加上只留保留題目的下一版問卷草稿"),
     ("稽核紀錄附錄.pdf", "🧾 稽核紀錄附錄（PDF）", "時間軸與每一步分析的內容摘要（探索性步驟另外標示），論文附錄用"),
     ("對話紀錄.pdf", "💬 對話紀錄（PDF）", "完整的討論內容、每則回覆執行的分析與引用文獻，附在研究紀錄裡"),
+    # Only in the package when 「同時產生英文版分析報告」 is ticked.
+    ("Analysis_Report_EN.docx", "📄 英文版分析報告（Word）", "投英文期刊用；構面名稱與題目維持原文"),
+    ("Analysis_Report_EN.pdf", "📄 英文版分析報告（PDF）", "投英文期刊用；構面名稱與題目維持原文"),
 ]
 
 
@@ -234,10 +237,12 @@ with st.sidebar:
             package = st.session_state.get("export_package")
             if not package:
                 st.caption("依目前的資料、宣告與分析紀錄，一次產生以下檔案（約 20–40 秒）：")
-                st.markdown("\n".join(f"- **{title}**：{desc}" for _, title, desc in EXPORT_FILES))
+                st.markdown("\n".join(f"- **{title}**：{desc}" for name, title, desc in EXPORT_FILES if not name.endswith(("_EN.docx", "_EN.pdf"))))
+                english = st.checkbox("同時產生英文版分析報告", key="export_english",
+                                      help="多產生一份英文的分析報告（Word 與 PDF），投英文期刊時用。構面名稱、題目文字等你輸入的內容維持原文。")
                 if st.button("產生全部成果檔案", key="export_generate", type="primary", width="stretch"):
                     with st.spinner("產生中，會用 R 完整版重算一次…"):
-                        data = get_bytes("/export/package")
+                        data = get_bytes("/export/package" + ("?english=true" if english else ""))
                     if is_error(data):
                         show_error(data)
                     else:

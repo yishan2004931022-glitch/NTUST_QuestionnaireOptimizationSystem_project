@@ -3704,7 +3704,7 @@ async def export_report(request: Request):
 
 
 @app.get("/export/package")
-async def export_package(request: Request):
+async def export_package(request: Request, english: bool = False):
     """Every deliverable in one zip -- report (.docx/.pdf), results workbook,
     item list, audit appendix -- built from one bundle (R runs once)."""
     session = _get_user_session(request)
@@ -3712,7 +3712,7 @@ async def export_package(request: Request):
     audit_db.log_action(_resolve_user_id(request), "export_package", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"])),
+        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"], english)),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="analysis_package.zip"'},
     )
