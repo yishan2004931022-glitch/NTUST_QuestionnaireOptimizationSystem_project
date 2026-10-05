@@ -2647,7 +2647,7 @@ class TestExports:
         r = client.get("/export/package")
         assert r.status_code == 200
         names = set(zipfile.ZipFile(io.BytesIO(r.content)).namelist())
-        assert names == {"分析報告.docx", "分析報告.pdf", "分析成果資料.xlsx", "題項定稿清單.docx", "稽核紀錄附錄.pdf"}
+        assert names == {"分析報告.docx", "分析報告.pdf", "分析成果資料.xlsx", "題項定稿清單.docx", "稽核紀錄附錄.pdf", "對話紀錄.pdf"}
 
     def test_negative_significant_path_is_not_reported_as_supported(self):
         from app import export
@@ -2798,3 +2798,40 @@ class TestChatOnlyEntry:
         at = AppTest.from_file("chat_only.py", default_timeout=30).run()
         assert not at.exception
         assert [t.value for t in at.title] == ["🗨️ 對話助手"]
+
+
+class TestTranscriptExport:
+    def _bundle(self, turns):
+        return {"meta": {"filename": "x.csv", "generated_at": "now"}, "transcript": turns}
+
+    def test_citations_tools_and_markdown(self):
+        from app import export
+        turns = [
+            {"role": "user", "content": "信任為什麼影響態度？"},
+            {"role": "assistant", "content": "文獻指出信任很重要 [R2]，也降低風險 [R5, R2]。\n\n| 路徑 | β |\n|---|---|\n| 信任 $\\rightarrow$ 態度 | 0.148 |",
+             "tool_calls": [{"name": "search_reference_documents", "args": {}, "result": {"matches": [
+                 {"ref_id": "R2", "filename": "a.pdf", "page": 4, "excerpt": "trust matters"},
+                 {"ref_id": "R5", "filename": "a.pdf", "page": 1, "excerpt": "risk"}]}},
+                 {"name": "run_seminr_validation", "args": {}, "result": {"error": "R failed"}}]},
+            {"role": "divider", "content": "已重新上傳"},
+        ]
+        blocks = export.transcript_blocks(self._bundle(turns))
+        turn = [p for k, p in blocks if k == "turn"][1]
+        # numbered by first mention, sources in that order with page numbers
+        assert "⟦1⟧" in turn["text"] and "⟦2,1⟧" in turn["text"]
+        assert [(n, label) for n, label, _ in turn["sources"]] == [(1, "a.pdf・第 4 頁"), (2, "a.pdf・第 1 頁")]
+        assert turn["tools"] == ["查詢參考文獻"] and turn["failed"] == ["R 完整版驗證"]
+        assert ("note", "已重新上傳") in blocks
+        pdf = export.build_transcript_pdf(self._bundle(turns))
+        assert pdf[:4] == b"%PDF"
+
+    def test_latex_and_emoji_become_plain_text(self):
+        from app import export
+        assert export._latex_to_text(r"信任 $\rightarrow$ 態度（$\beta = 0.3$, $p < 0.05$, $R^2$）") == "信任 → 態度（β = 0.3, p < 0.05, R²）"
+        assert "✅" not in export._md_inline("✅ 完成 **重點**") and "<b>重點</b>" in export._md_inline("✅ 完成 **重點**")
+
+    def test_empty_conversation(self):
+        from app import export
+        blocks = export.transcript_blocks(self._bundle([]))
+        assert ("p", "這個分析還沒有對話紀錄。") in blocks
+        assert export.build_transcript_pdf(self._bundle([]))[:4] == b"%PDF"

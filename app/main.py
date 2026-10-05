@@ -3606,6 +3606,8 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         "audit": [{"created_at": e["created_at"], "action": e["action"], "is_exploratory": e["is_exploratory"],
                    "request_params": e.get("request_params")} for e in audit],
         "citations": _cited_passages(audit),
+        # What the chat page showed (saved through /ui-state), for 對話紀錄.pdf.
+        "transcript": (session.get("ui_state") or {}).get("turns") or [],
         "reference_documents": audit_db.list_reference_documents(session["declaration_id"]) if session.get("declaration_id") else [],
         "advanced": {
             "mediation": ((latest("chat_run_seminr_validation", "mediation") or {}).get("result_summary") or {}).get("mediation"),

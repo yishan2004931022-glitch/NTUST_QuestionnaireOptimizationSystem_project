@@ -6,6 +6,7 @@ Downloadable deliverables for an analysis (成果下載):
 - 分析成果資料 (.xlsx)      -- build_results_xlsx()
 - 題項定稿清單 (.docx)      -- item_list_blocks()
 - 稽核紀錄附錄 (.pdf)       -- audit_blocks()
+- 對話紀錄 (.pdf)           -- transcript_blocks()
 
 Each document is first described as a list of blocks (headings,
 paragraphs, numbered APA-style tables) and then rendered to Word or PDF,
@@ -885,6 +886,74 @@ def audit_blocks(bundle: Dict[str, Any]) -> List[Block]:
     ]
 
 
+# ─── content: chat transcript (對話紀錄) ───────────────────────────────
+
+TOOL_LABELS = {
+    "set_declaration": "更新研究設計宣告", "run_full_pipeline": "快速診斷（L1–L3）",
+    "rerun_optimization": "優化搜尋（L4，探索性）", "search_reference_documents": "查詢參考文獻",
+    "run_seminr_validation": "R 完整版驗證", "run_ipma": "IPMA",
+    "analyze_data_quality": "資料品質（L1）", "analyze_measurement_structural": "測量與結構模型（L2–L3）",
+}
+_CITE = re.compile(r"\[(R\d+(?:\s*[,，、]\s*R\d+)*)\]")
+
+
+def _source_label(match: Dict[str, Any]) -> str:
+    page = match.get("page")
+    return f"{match.get('filename')}・第 {page} 頁" if page else str(match.get("filename"))
+
+
+def transcript_blocks(bundle: Dict[str, Any]) -> List[Block]:
+    """The chat as it was shown: questions, replies (markdown kept), which
+    analyses each reply ran, and the literature passages it cited."""
+    meta = bundle["meta"]
+    turns = bundle.get("transcript") or []
+    refs: Dict[str, Dict] = {}
+    for t in turns:
+        for tc in t.get("tool_calls") or []:
+            if tc.get("name") == "search_reference_documents" and isinstance(tc.get("result"), dict):
+                refs.update({m["ref_id"]: m for m in tc["result"].get("matches") or [] if m.get("ref_id")})
+    n_questions = sum(1 for t in turns if t.get("role") == "user")
+    b: List[Block] = [
+        ("header", {"title": "對話紀錄", "info": [
+            ("資料檔", meta.get("filename") or "—"), ("提問數", n_questions), ("產生時間", meta.get("generated_at")),
+        ]}),
+        ("summary", {"title": "說明", "lines": [
+            "對話助手的完整討論，依時間順序排列，可附在研究紀錄或論文附錄。",
+            "AI 回覆中的統計數字都來自系統實際計算；每則回覆下方列出它執行的分析與引用的文獻段落。",
+            "完整的參數與時間戳記見「稽核紀錄附錄」。",
+        ]}),
+    ]
+    if not turns:
+        b.append(("p", "這個分析還沒有對話紀錄。"))
+    for t in turns:
+        role = t.get("role")
+        if role == "divider":
+            b.append(("note", t.get("content") or ""))
+            continue
+        order: List[str] = []
+
+        def mark(m: "re.Match") -> str:
+            nums = []
+            for rid in re.split(r"\s*[,，、]\s*", m.group(1)):
+                if rid in refs:
+                    if rid not in order:
+                        order.append(rid)
+                    nums.append(str(order.index(rid) + 1))
+            return f"⟦{','.join(nums)}⟧" if nums else ""
+        tools, failed = [], []
+        for tc in t.get("tool_calls") or []:
+            label = TOOL_LABELS.get(tc.get("name"), tc.get("name"))
+            if isinstance(tc.get("result"), dict) and tc["result"].get("error"):
+                failed.append(label)
+            elif label not in tools:
+                tools.append(label)
+        b.append(("turn", {
+            "role": role, "text": _CITE.sub(mark, t.get("content") or ""), "tools": tools, "failed": failed,
+            "sources": [(i + 1, _source_label(refs[rid]), (refs[rid].get("excerpt") or "")[:220]) for i, rid in enumerate(order)],
+        }))
+    return b
+
+
 # ─── renderers ────────────────────────────────────────────────────────
 # One visual language for every document: a deep-teal accent for headings
 # and rules, a pale tint behind table headers and summary boxes, numbers
@@ -1262,6 +1331,100 @@ def _column_widths(headers: List[str], rows: List[List[Any]], total: float, unit
     return [w if s else rest * next(it) / sum(long_need) for w, s in zip(natural, short)]
 
 
+# Colour emoji aren't in the PDF font and would print as empty boxes.
+_EMOJI = re.compile("[\U0001F000-\U0001FFFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+
+
+_LATEX_SYMBOLS = {
+    "rightarrow": "→", "to": "→", "leftarrow": "←", "Rightarrow": "⇒", "beta": "β", "alpha": "α", "rho": "ρ",
+    "lambda": "λ", "chi": "χ", "sigma": "σ", "mu": "μ", "delta": "δ", "Delta": "Δ", "eta": "η", "gamma": "γ",
+    "theta": "θ", "omega": "ω", "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "neq": "≠", "approx": "≈",
+    "times": "×", "pm": "±", "cdot": "·", "sqrt": "√", "infty": "∞",
+}
+_SUPERSCRIPTS = {"2": "²", "3": "³"}
+
+
+def _latex_to_text(text: str) -> str:
+    """The model writes math as LaTeX ($\\beta$, $p < 0.05$, $\\rightarrow$),
+    which the chat page renders but a PDF would print as source."""
+    def convert(m: "re.Match") -> str:
+        body = m.group(1) or m.group(2) or ""
+        body = re.sub(r"\\(?:text|mathrm|mathit|textbf)\{([^}]*)\}", r"\1", body)
+        body = re.sub(r"\\([A-Za-z]+)", lambda c: _LATEX_SYMBOLS.get(c.group(1), c.group(1)), body)
+        body = re.sub(r"\^\{?([23])\}?", lambda c: _SUPERSCRIPTS[c.group(1)], body)
+        return body.replace("{", "").replace("}", "").replace("\\", "")
+    return re.sub(r"\$\$?([^$]+?)\$\$?|\\\((.+?)\\\)", convert, text)
+
+
+def _md_inline(text: str) -> str:
+    """Escaped text with **bold**, `code` and citation marks ⟦1⟧ as reportlab markup."""
+    from xml.sax.saxutils import escape
+    out = escape(_EMOJI.sub("", _latex_to_text(text)))
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    out = re.sub(r"`([^`]+)`", r"\1", out)
+    return re.sub(r"⟦([\d,]+)⟧", rf'<super><font color="#{ACCENT}">[\1]</font></super>', out)
+
+
+def _md_flowables(text: str, st: Dict[str, Any], width: float) -> List[Any]:
+    """The subset of markdown the assistant writes: paragraphs, headings,
+    bullet / numbered lists, tables and rules."""
+    from reportlab.lib import colors
+    from reportlab.platypus import HRFlowable, Paragraph, Table, TableStyle
+
+    out: List[Any] = []
+    lines = text.replace("\r", "").split("\n")
+    i, buf = 0, []
+
+    def flush() -> None:
+        if buf:
+            out.append(Paragraph("<br/>".join(_md_inline(x) for x in buf), st["p"]))
+            buf.clear()
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            flush()
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-{2,}:?", c) or not c for c in cells):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                n = max(len(r) for r in rows)
+                rows = [r + [""] * (n - len(r)) for r in rows]
+                data = [[Paragraph(_md_inline(c), st["head" if r == 0 else "cell"]) for c in row] for r, row in enumerate(rows)]
+                t = Table(data, colWidths=_column_widths(rows[0], rows[1:] or rows, width, 4.9, 12), repeatRows=1)
+                t.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + ACCENT_SOFT)),
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.8, colors.HexColor("#" + ACCENT)),
+                    ("LINEBELOW", (0, -1), (-1, -1), 0.8, colors.HexColor("#" + ACCENT)),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                ]))
+                out += [t, Paragraph("", st["p"])]
+            continue
+        if not stripped:
+            flush()
+        elif re.fullmatch(r"-{3,}|\*{3,}", stripped):
+            flush()
+            out.append(HRFlowable(width="100%", thickness=0.4, color=colors.HexColor("#" + ACCENT_SOFT), spaceBefore=4, spaceAfter=4))
+        elif re.match(r"#{1,6}\s", stripped):
+            flush()
+            out.append(Paragraph(_md_inline(re.sub(r"^#{1,6}\s+", "", stripped)), st["md_h"]))
+        elif re.match(r"([-*•]|\d+[.)])\s+", stripped):
+            flush()
+            m = re.match(r"([-*•]|\d+[.)])\s+(.*)", stripped)
+            level = (len(line) - len(line.lstrip(" "))) // 2
+            bullet = "•" if m.group(1) in "-*•" else m.group(1)
+            out.append(Paragraph(_md_inline(m.group(2)), st["li" if level == 0 else "li2"], bulletText=bullet))
+        else:
+            buf.append(stripped)
+        i += 1
+    flush()
+    return out
+
+
 def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str = "") -> bytes:
     from xml.sax.saxutils import escape
 
@@ -1270,7 +1433,7 @@ def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
-    from reportlab.platypus import (KeepTogether, ListFlowable, PageBreak, Paragraph, SimpleDocTemplate,
+    from reportlab.platypus import (HRFlowable, KeepTogether, ListFlowable, PageBreak, Paragraph, SimpleDocTemplate,
                                     Spacer, Table, TableStyle)
 
     font = _pdf_font()
@@ -1293,6 +1456,12 @@ def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str
         "box_title": ParagraphStyle("bt", parent=base, fontSize=11, leading=16, textColor=accent, spaceAfter=4),
         "info_k": ParagraphStyle("ik", parent=base, textColor=accent),
         "q": ParagraphStyle("q", parent=base, fontSize=10, leading=15, leftIndent=26, firstLineIndent=-26, spaceAfter=3),
+        "md_h": ParagraphStyle("mdh", parent=base, fontSize=10.5, leading=15, textColor=accent, spaceBefore=4, spaceAfter=3),
+        "li": ParagraphStyle("li", parent=base, leftIndent=14, bulletIndent=2, spaceAfter=2),
+        "li2": ParagraphStyle("li2", parent=base, leftIndent=28, bulletIndent=16, spaceAfter=2),
+        "who": ParagraphStyle("who", parent=base, fontSize=8.5, leading=12, textColor=accent, spaceBefore=8, spaceAfter=3),
+        "ask": ParagraphStyle("ask", parent=base, backColor=soft, borderPadding=(5, 7, 5, 7), leftIndent=7, rightIndent=7,
+                              spaceAfter=6),
     }
     pagesize = landscape(A4) if landscape_page else A4
     margin = 18 * mm
@@ -1339,6 +1508,21 @@ def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str
         elif kind == "bullets":
             story.append(ListFlowable([para(line, "p") for line in payload], bulletType="bullet", start="•",
                                       leftIndent=12, bulletColor=accent))
+        elif kind == "turn":
+            if payload["role"] == "user":
+                story += [para("你", "who"), Paragraph(_md_inline(payload["text"]).replace("\n", "<br/>"), st["ask"])]
+            else:
+                story.append(para("AI 助手", "who"))
+                if payload.get("tools"):
+                    story.append(para("執行的分析：" + "、".join(payload["tools"]), "note"))
+                if payload.get("failed"):
+                    story.append(Paragraph(f'<font color="#{WARN}">執行失敗：{escape("、".join(payload["failed"]))}</font>', st["note"]))
+                story += _md_flowables(payload["text"], st, width)
+                if payload.get("sources"):
+                    sources = [Paragraph(f'<font color="#{ACCENT}">[{n}]</font> {escape(label)}　「…{escape(_EMOJI.sub("", excerpt))}…」', st["note"])
+                               for n, label, excerpt in payload["sources"]]
+                    story += [KeepTogether([para("引用來源", "note"), sources[0]])] + sources[1:]
+                story.append(HRFlowable(width="100%", thickness=0.4, color=soft, spaceBefore=6, spaceAfter=2))
         elif kind == "qlist":
             for code, text in payload:
                 story.append(Paragraph(f'<font color="#{ACCENT}"><b>{escape(code)}</b></font>&nbsp;&nbsp;{escape(text)}', st["q"]))
@@ -1729,11 +1913,16 @@ def build_audit_pdf(bundle: Dict[str, Any]) -> bytes:
     return render_pdf(audit_blocks(bundle), landscape_page=True, doc_title="稽核紀錄附錄")
 
 
+def build_transcript_pdf(bundle: Dict[str, Any]) -> bytes:
+    return render_pdf(transcript_blocks(bundle), doc_title="對話紀錄")
+
+
 PACKAGE_FILES = [
     ("分析報告.docx", build_report_docx),
     ("分析報告.pdf", build_report_pdf),
     ("題項定稿清單.docx", build_item_list_docx),
     ("稽核紀錄附錄.pdf", build_audit_pdf),
+    ("對話紀錄.pdf", build_transcript_pdf),
 ]
 
 
