@@ -2768,6 +2768,13 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
     return result
 
 
+async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
+    """Run a chat tool off the event loop. Tools run R (subprocess, up to
+    ~40 s) or Python bootstraps; called inline they froze the whole server,
+    so every other user's page hung until one person's analysis finished."""
+    return await asyncio.to_thread(_execute_chat_tool, name, args, session, request)
+
+
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
@@ -3024,7 +3031,7 @@ async def _call_llm_chat(
                     result = REPEAT_TOOL_CALL_RESULT
                 else:
                     seen_calls.add(key)
-                    result = _execute_chat_tool(tc.function.name, args, session, request)
+                    result = await _run_tool(tc.function.name, args, session, request)
                 tool_results.append({"name": tc.function.name, "args": args, "result": result})
                 llm_facing = _trim_tool_result_for_llm(tc.function.name, result)
                 convo.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(llm_facing, ensure_ascii=False, default=str)})
@@ -3059,7 +3066,7 @@ async def _call_llm_chat(
                     result = REPEAT_TOOL_CALL_RESULT
                 else:
                     seen_calls.add(key)
-                    result = _execute_chat_tool(block.name, block.input or {}, session, request)
+                    result = await _run_tool(block.name, block.input or {}, session, request)
                 tool_results.append({"name": block.name, "args": block.input, "result": result})
                 llm_facing = _trim_tool_result_for_llm(block.name, result)
                 result_blocks.append({
@@ -3684,11 +3691,11 @@ def _cited_passages(audit: List[Dict]) -> List[Dict]:
 async def export_report(request: Request):
     """Word report of the current analysis (runs R once for the final numbers)."""
     session = _get_user_session(request)
-    bundle = build_export_bundle(session, request, with_r=True)
+    bundle = await asyncio.to_thread(build_export_bundle, session, request, True)  # R + file building: keep the server responsive
     audit_db.log_action(_resolve_user_id(request), "export_report", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=report_export.build_report_docx(bundle),
+        content=await asyncio.to_thread(lambda: report_export.build_report_docx(bundle)),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": 'attachment; filename="analysis_report.docx"'},
     )
@@ -3699,11 +3706,11 @@ async def export_package(request: Request):
     """Every deliverable in one zip -- report (.docx/.pdf), results workbook,
     item list, audit appendix -- built from one bundle (R runs once)."""
     session = _get_user_session(request)
-    bundle = build_export_bundle(session, request, with_r=True)
+    bundle = await asyncio.to_thread(build_export_bundle, session, request, True)  # R + file building: keep the server responsive
     audit_db.log_action(_resolve_user_id(request), "export_package", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=report_export.build_package_zip(bundle, session["df"]),
+        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"])),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="analysis_package.zip"'},
     )
@@ -3714,11 +3721,11 @@ async def export_results(request: Request):
     """Excel workbook: original data (flagged, unmodified), optimized data,
     item list, sample quality, exclusion log, structural_model sheet."""
     session = _get_user_session(request)
-    bundle = build_export_bundle(session, request, with_r=False)
+    bundle = await asyncio.to_thread(build_export_bundle, session, request, False)  # R + file building: keep the server responsive
     audit_db.log_action(_resolve_user_id(request), "export_results", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=report_export.build_results_xlsx(bundle, session["df"]),
+        content=await asyncio.to_thread(lambda: report_export.build_results_xlsx(bundle, session["df"])),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="analysis_results.xlsx"'},
     )
