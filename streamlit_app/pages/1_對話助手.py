@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import zipfile
+from urllib.parse import quote
 from datetime import datetime
 
 import streamlit as st
@@ -167,6 +168,20 @@ with st.sidebar:
                 st.rerun()
 
     st.divider()
+    if st.button("🔄 重置對話"):
+        post_json("/chat/reset", {})
+        st.session_state[turns_key] = []
+        st.rerun()
+
+    st.divider()
+    st.subheader("構面／結構路徑圖")
+    current_constructs = st.session_state.get("construct_dict")
+    if current_constructs:
+        show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat")
+    else:
+        st.caption("上傳資料後會顯示在這裡。")
+
+    st.divider()
     st.subheader("📚 上傳參考文獻")
     st.caption("上傳設計問卷時依據的理論文獻或量表來源（PDF 或純文字），AI 建議刪改/新增題項前會先在這裡查證引用依據。需要先上傳問卷資料並完成宣告。")
     ref_file = st.file_uploader("PDF 或文字檔", type=["pdf", "txt"], key="ref_doc_uploader")
@@ -222,14 +237,6 @@ with st.sidebar:
                     st.rerun()
 
     st.divider()
-    st.subheader("構面／結構路徑圖")
-    current_constructs = st.session_state.get("construct_dict")
-    if current_constructs:
-        show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat")
-    else:
-        st.caption("上傳資料後會顯示在這裡。")
-
-    st.divider()
     st.subheader("📦 成果下載")
     with st.container(border=True):
         if not current_constructs:
@@ -237,13 +244,16 @@ with st.sidebar:
         else:
             package = st.session_state.get("export_package")
             if not package:
-                st.caption("依目前的資料、宣告與分析紀錄，一次產生以下檔案（約 20–40 秒）：")
-                st.markdown("\n".join(f"- **{title}**：{desc}" for name, title, desc in EXPORT_FILES if not name.endswith(("_EN.docx", "_EN.pdf"))))
-                english = st.checkbox("同時產生英文版分析報告", key="export_english",
-                                      help="多產生一份英文的分析報告（Word 與 PDF），投英文期刊時用。構面名稱、題目文字等你輸入的內容維持原文。")
-                if st.button("產生全部成果檔案", key="export_generate", type="primary", width="stretch"):
-                    with st.spinner("產生中，會用 R 完整版重算一次…"):
-                        data = get_bytes("/export/package" + ("?english=true" if english else ""))
+                st.caption("勾選要產生的檔案（依目前的資料、宣告與分析紀錄產生）：")
+                chosen = [name for name, title, desc in EXPORT_FILES
+                          if st.checkbox(title, value=not name.endswith(("_EN.docx", "_EN.pdf")), key=f"export_pick_{name}", help=desc)]
+                needs_r = any(n not in ("稽核紀錄附錄.pdf", "對話紀錄.pdf") for n in chosen)
+                if needs_r:
+                    st.caption("含報告或資料檔時會用 R 完整版重算一次，約 20–40 秒。")
+                if st.button(f"產生所選檔案（{len(chosen)} 個）", key="export_generate", type="primary", width="stretch",
+                             disabled=not chosen):
+                    with st.spinner("產生中，會用 R 完整版重算一次…" if needs_r else "產生中…"):
+                        data = get_bytes("/export/package?files=" + quote(",".join(chosen)))
                     if is_error(data):
                         show_error(data)
                     else:
@@ -258,7 +268,7 @@ with st.sidebar:
                 st.success(f"✅ 已產生（{package['generated_at']}）")
                 if len(st.session_state[turns_key]) != package["turns"]:
                     st.warning("產生之後又做了新的分析，檔案可能不是最新的，建議重新產生。")
-                st.download_button("⬇️ 下載全部（ZIP）", data=package["zip"], file_name="分析成果.zip",
+                st.download_button(f"⬇️ 下載全部（ZIP，{len(package['files'])} 個檔案）", data=package["zip"], file_name="分析成果.zip",
                                    mime="application/zip", key="export_dl_zip", type="primary", width="stretch")
                 st.caption("或個別下載：")
                 for name, title, desc in EXPORT_FILES:
@@ -268,13 +278,6 @@ with st.sidebar:
                 if st.button("重新產生", key="export_regenerate", type="tertiary"):
                     st.session_state.pop("export_package", None)
                     st.rerun()
-
-    st.divider()
-    if st.button("🔄 重置對話"):
-        post_json("/chat/reset", {})
-        st.session_state[turns_key] = []
-        st.rerun()
-
 
 # ─── Chat history ──────────────────────────────────────────────────────
 def _render_upload_summary(summary: dict) -> None:

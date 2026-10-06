@@ -3871,15 +3871,21 @@ async def export_report(request: Request):
 
 
 @app.get("/export/package")
-async def export_package(request: Request, english: bool = False):
+async def export_package(request: Request, english: bool = False, files: Optional[str] = None):
     """Every deliverable in one zip -- report (.docx/.pdf), results workbook,
     item list, audit appendix -- built from one bundle (R runs once)."""
     session = _get_user_session(request)
-    bundle = await asyncio.to_thread(build_export_bundle, session, request, True)  # R + file building: keep the server responsive
+    # files: comma-separated names to include (the chat page's checkboxes);
+    # R only runs when one of them uses it.
+    chosen = [f for f in (files or "").split(",") if f in report_export.ALL_PACKAGE_NAMES] or None
+    if files and not chosen:
+        raise HTTPException(status_code=400, detail="沒有選擇任何可以產生的檔案。")
+    with_r = chosen is None or bool(set(chosen) & report_export.NEEDS_R)
+    bundle = await asyncio.to_thread(build_export_bundle, session, request, with_r)  # R + file building: keep the server responsive
     audit_db.log_action(_resolve_user_id(request), "export_package", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"], english)),
+        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"], english, chosen)),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="analysis_package.zip"'},
     )

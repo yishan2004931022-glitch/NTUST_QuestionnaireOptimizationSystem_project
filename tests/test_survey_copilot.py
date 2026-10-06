@@ -2957,3 +2957,18 @@ class TestDeclarationChangeFlags:
         assert same["construct_dict_changed"] is False and same["structural_model_changed"] is False
         more = main_module._tool_exec_set_declaration(session, Req(), {"structural_model": {"EE": ["PE", "TR"], "PE": ["EE"]}})
         assert more["structural_model_changed"] is True and "construct_dict_changed" not in more
+
+
+class TestExportFileSelection:
+    def test_only_chosen_files_and_no_r_when_not_needed(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        import io, zipfile
+        from urllib.parse import quote
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        calls = []
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: calls.append(1) or {"error": "should not run"})
+        r = client.get("/export/package?files=" + quote("稽核紀錄附錄.pdf,對話紀錄.pdf"))
+        assert r.status_code == 200 and not calls
+        assert set(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == {"稽核紀錄附錄.pdf", "對話紀錄.pdf"}
+        r = client.get("/export/package?files=" + quote("分析成果資料.xlsx,Analysis_Report_EN.pdf"))
+        assert set(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == {"分析成果資料.xlsx", "Analysis_Report_EN.pdf"} and calls
+        assert client.get("/export/package?files=nope.exe").status_code == 400

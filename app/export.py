@@ -2272,12 +2272,24 @@ ENGLISH_REPORT_FILES = [
 ]
 
 
-def build_package_zip(bundle: Dict[str, Any], df: pd.DataFrame, english: bool = False) -> bytes:
-    """All deliverables in one zip (one R run for all of them). english=True
-    adds the analysis report in English next to the Chinese one."""
+RESULTS_XLSX = "分析成果資料.xlsx"
+ALL_PACKAGE_NAMES = [n for n, _ in PACKAGE_FILES] + [RESULTS_XLSX] + [n for n, _ in ENGLISH_REPORT_FILES]
+# Files whose content uses the R run (reports, item verdicts on R loadings,
+# workbook result sheets); the audit appendix and transcript don't.
+NEEDS_R = {"分析報告.docx", "分析報告.pdf", "題項定稿清單.docx", RESULTS_XLSX, "Analysis_Report_EN.docx", "Analysis_Report_EN.pdf"}
+
+
+def build_package_zip(bundle: Dict[str, Any], df: pd.DataFrame, english: bool = False,
+                      files: Optional[List[str]] = None) -> bytes:
+    """Deliverables in one zip, from one bundle (one R run for all of them).
+    files: only these (names from ALL_PACKAGE_NAMES); default is every
+    Chinese deliverable, plus the English report when english=True."""
+    wanted = set(files) if files else {n for n in ALL_PACKAGE_NAMES if english or not n.endswith(("_EN.docx", "_EN.pdf"))}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, build in PACKAGE_FILES + (ENGLISH_REPORT_FILES if english else []):
-            z.writestr(name, build(bundle))
-        z.writestr("分析成果資料.xlsx", build_results_xlsx(bundle, df))
+        for name, build in PACKAGE_FILES + ENGLISH_REPORT_FILES:
+            if name in wanted:
+                z.writestr(name, build(bundle))
+        if RESULTS_XLSX in wanted:
+            z.writestr(RESULTS_XLSX, build_results_xlsx(bundle, df))
     return buf.getvalue()
