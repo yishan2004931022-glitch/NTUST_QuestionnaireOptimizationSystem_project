@@ -11,6 +11,8 @@ COPY streamlit_app/ .
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8501
 
-# chat_only.py (default): the chat assistant only. app.py: every page.
-ENV STREAMLIT_ENTRY=chat_only.py
+# Default: the 對話助手 page alone (its folder has no pages/, so nothing else
+# is listed or reachable). STREAMLIT_ENTRY=app.py: every page.
+ENV STREAMLIT_ENTRY=pages/1_對話助手.py
+ENV PYTHONPATH=/app/streamlit_app
 CMD streamlit run "$STREAMLIT_ENTRY" --server.address=0.0.0.0 --server.port=8501 --server.headless=true
