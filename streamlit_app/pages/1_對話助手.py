@@ -138,31 +138,30 @@ with st.sidebar:
                 if result.get("declaration_id"):
                     st.session_state["declaration_id"] = result["declaration_id"]
 
+                constructs = result["constructs"]
+                n_items = sum(len(items) for items in constructs.values())
+                demographics = result.get("demographic_columns") or []
+                structural = result.get("structural_model") or {}
                 lines = [
                     f"✅ 已上傳「{uploaded.name}」：{result.get('rows')} 筆資料、{result.get('columns')} 個欄位。",
-                    "自動偵測到的構面分組（可以直接沿用，也可以跟我說要怎麼調整）：",
+                    f"自動偵測到 **{len(constructs)} 個構面、{n_items} 題**"
+                    + (f"，以及 {len(demographics)} 個人口統計欄位" if demographics else "")
+                    + "。分組與題目在下方表格，可以直接沿用，也可以跟我說要怎麼調整。",
                 ]
-                for c, items in result["constructs"].items():
-                    # Worded headers are「構面 - 題目」: listing them as-is
-                    # repeated the construct name in front of every item.
-                    worded = [it.split(" - ", 1)[1].strip().rstrip("。") if it.startswith(f"{c} - ") else it for it in items]
-                    sep = "；" if any(" - " in it for it in items) else ", "
-                    lines.append(f"- **{c}**（{len(items)} 題）：{sep.join(worded)}")
-                if result.get("structural_model"):
-                    lines.append("檔案裡也附了 structural_model 工作表，讀到的結構路徑：")
-                    lines += [f"- {dep} ← {', '.join(indeps)}" for dep, indeps in result["structural_model"].items()]
-                    lines.append("這組路徑已經直接生效，可以跟我說「開始分析」，或先討論要不要調整。")
-                    if result.get("auto_declared"):
-                        lines.append(f"（系統已自動建立宣告 #{result.get('declaration_id')}，作為驗證性分析的時間基準點，不用再另外宣告一次。）")
+                if structural:
+                    lines.append("檔案附的結構路徑已經生效"
+                                 + (f"（已自動建立宣告 #{result.get('declaration_id')}，作為驗證性分析的時間基準點）" if result.get("auto_declared") else "")
+                                 + "，可以直接說「開始分析」，或先討論要不要調整。")
                 else:
-                    lines.append("接下來可以跟我說結構路徑要怎麼設定（例如：「信任會影響有用性和易用性」），或直接說「用這個分組開始分析」。")
-                # Consecutive bullets stay one list; everything else gets a blank line --
-                # with a single "\n", Markdown folds a sentence that follows a list into
-                # the last bullet and runs the opening sentences together.
-                content = "".join(
-                    ("\n" if l.startswith("- ") and lines[i - 1].startswith("- ") else "\n\n") + l if i else l
-                    for i, l in enumerate(lines)
-                )
+                    lines.append("接下來告訴我結構路徑（例如：「信任會影響態度，態度會影響使用意向」），或直接說「用這個分組開始分析」。")
+                content = "\n\n".join(lines)
+                st.session_state[turns_key].append({"role": "assistant", "content": content, "upload_summary": {
+                    "rows": result.get("rows"),
+                    "constructs": {c: [it.split(" - ", 1)[1].strip() if it.startswith(f"{c} - ") else it for it in items]
+                                   for c, items in constructs.items()},
+                    "structural_model": structural,
+                    "demographics": demographics,
+                }})
                 st.session_state[turns_key].append({"role": "assistant", "content": content})
                 st.rerun()
 
@@ -277,6 +276,29 @@ with st.sidebar:
 
 
 # ─── Chat history ──────────────────────────────────────────────────────
+def _render_upload_summary(summary: dict) -> None:
+    """Upload result as figures plus collapsible tables, instead of every
+    item's wording written out in the chat."""
+    constructs = summary.get("constructs") or {}
+    structural = summary.get("structural_model") or {}
+    cols = st.columns(4)
+    cols[0].metric("資料筆數", summary.get("rows") or "—")
+    cols[1].metric("構面", len(constructs))
+    cols[2].metric("題目", sum(len(v) for v in constructs.values()))
+    cols[3].metric("結構路徑", sum(len(v) for v in structural.values()) if structural else "尚未設定")
+    with st.expander(f"📋 構面與題目（{len(constructs)} 個構面）"):
+        st.dataframe(
+            [{"構面": c, "題號": f"{c}{i}", "題目": item} for c, items in constructs.items() for i, item in enumerate(items, 1)],
+            hide_index=True, width="stretch",
+        )
+        if summary.get("demographics"):
+            st.caption("人口統計欄位：" + "、".join(summary["demographics"]))
+    if structural:
+        with st.expander(f"🔗 結構路徑（{sum(len(v) for v in structural.values())} 條）"):
+            st.dataframe([{"自變數": iv, "→": "→", "依變數": dv} for dv, ivs in structural.items() for iv in ivs],
+                         hide_index=True, width="stretch")
+
+
 def _render_tool_call(name: str, result: dict) -> None:
     if not isinstance(result, dict):
         return
@@ -363,6 +385,8 @@ for turn in st.session_state[turns_key]:
             render_reply_with_citations(turn.get("content", ""), turn.get("tool_calls"), all_refs)
         elif turn.get("content"):
             st.write(fix_cjk_bold(turn["content"]))
+        if turn.get("upload_summary"):
+            _render_upload_summary(turn["upload_summary"])
         shown_search_notes = set()
         for tc in turn.get("tool_calls") or []:
             result = tc.get("result", {})
