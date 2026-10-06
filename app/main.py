@@ -1631,8 +1631,9 @@ CHAT_SYSTEM_PROMPT = (
     "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標，"
     "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
     "規則：\n"
-    "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷，除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
-    "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。\n"
+    "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷（例如不能說「19 筆可疑樣本屬於正常範圍」，工具結果沒有這種判準），除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
+    "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。"
+    "引用快速診斷（run_full_pipeline）的路徑係數、負荷量時，要說明這是快速版的近似結果，論文數字以 R 完整版驗證為準。\n"
     "3. 如果測量模型沒過 L2 關卡導致結構分析被擋下，要照實告訴使用者，不能假裝有跑出結構路徑結果。\n"
     "4. 如果使用者還沒上傳資料，先請他們上傳。\n"
     "5. set_declaration 的 construct_dict 參數只能放「題項欄位名稱」（資料檔裡實際存在的欄位），不能放構面名稱；"
@@ -1644,9 +1645,14 @@ CHAT_SYSTEM_PROMPT = (
     "如果修正後還是不確定要怎麼做，就停下來，直接跟使用者說卡在哪裡、需要什麼資訊，不要一直重試。"
     "工具回傳 error 就代表那一步沒有生效：回覆時必須照實說那一步失敗了、原因是什麼，絕對不能說成「已完成」「已設定」；如果後續步驟其實是沿用先前已經生效的設定（不是這次失敗的那一份），也要講清楚用的是哪一份設定。\n"
     "7. 講低負荷題項（low_loading_flags）時，如果工具結果裡的 item_stems 有這個題項的文字，"
-    "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。\n"
+    "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。"
+    "快速診斷的負荷量是單因子因素分析（EFA）的估計，通常比 PLS 的外部負荷量低：提到低負荷題項時要說明這一點，"
+    "建議刪除或改寫之前先用 R 完整版確認外部負荷量，不要只憑快速版的數字就下結論。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
-    "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。\n"
+    "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。"
+    "解釋時先講統計上的可能原因：這個前因跟同一個依變數的其他前因高度相關時（VIF 偏高、HTMT 偏高），係數可能因抑制效果而變號；"
+    "內容上的解釋（例如「資源負擔」）只能當成「可能的假設」提出，不能講得像已經證實的原因。"
+    "VIF 介於 3.3 到 5 時要說「有共線性疑慮，個別路徑係數需要保守解讀」，並列出所有超過 3.3 的構面，不能說成「不會造成偏誤」。\n"
     "9. 建議刪除/改寫題項、或建議新增題項之前，一定要先呼叫 search_reference_documents 確認有沒有相關文獻依據。"
     "搜尋時用幾個短關鍵字，文獻多半是英文，中文關鍵字找不到時一定要改用英文術語（例如 facilitating conditions）再搜一次，才能說沒找到。"
     "引用文獻時，在用到那段內容的句子後面標上它的 ref_id，格式是 [R3]（多段就寫 [R3][R5]），系統會把它變成註腳並在回覆下方附上原文；"
@@ -2141,12 +2147,18 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
             return {"error": f"形成性構面必須是已宣告的構面，沒有套用這次宣告：{not_constructs}"}
 
     updated = {}
+    # The model often re-sends the whole declaration with a small change (or
+    # none); *_changed tells the chat page whether there's anything to show.
     if new_cd:
+        before = copy.deepcopy(session.get("construct_dict") or {})
         session["construct_dict"] = _merge_dict_of_lists(session.get("construct_dict"), new_cd)
         updated["construct_dict"] = session["construct_dict"]
+        updated["construct_dict_changed"] = session["construct_dict"] != before
     if new_sm:
+        before = copy.deepcopy(session.get("chat_structural_model") or {})
         session["chat_structural_model"] = _merge_dict_of_lists(session.get("chat_structural_model"), new_sm)
         updated["structural_model"] = session["chat_structural_model"]
+        updated["structural_model_changed"] = session["chat_structural_model"] != before
     if new_expected and isinstance(new_expected, str) and new_expected.strip():
         # Narrative-only, by design -- see create_declaration's docstring.
         # Never read this key anywhere that decides what to compute.

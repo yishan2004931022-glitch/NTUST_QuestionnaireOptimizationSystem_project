@@ -2944,3 +2944,16 @@ class TestDescriptivesAndCMV:
         assert any(h.endswith("樣本與題項描述") for h in headings)
         captions = " ".join(p.text for p in d.paragraphs if p.text.startswith("表 "))
         assert "Fornell-Larcker" in captions and "共同方法變異檢定" in captions and "題項描述統計" in captions
+
+
+class TestDeclarationChangeFlags:
+    def test_resending_the_same_declaration_reports_no_change(self, synthetic_df, construct_dict, structural_model):
+        session = {"df": synthetic_df, "construct_dict": copy.deepcopy(construct_dict), "chat_structural_model": copy.deepcopy(structural_model)}
+
+        class Req:
+            headers = {"x-session-id": "flags"}
+            state = type("S", (), {})()
+        same = main_module._tool_exec_set_declaration(session, Req(), {"construct_dict": construct_dict, "structural_model": structural_model})
+        assert same["construct_dict_changed"] is False and same["structural_model_changed"] is False
+        more = main_module._tool_exec_set_declaration(session, Req(), {"structural_model": {"EE": ["PE", "TR"], "PE": ["EE"]}})
+        assert more["structural_model_changed"] is True and "construct_dict_changed" not in more

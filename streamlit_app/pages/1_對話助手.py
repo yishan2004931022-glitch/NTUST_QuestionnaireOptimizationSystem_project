@@ -325,17 +325,23 @@ def _render_tool_call(name: str, result: dict) -> None:
         for ho_name, info in (result.get("higher_order_constructs") or {}).items():
             kind = "形成性" if info.get("formative") else "反映性"
             lines.append(f"二階構面 {ho_name}（{kind}）＝ {'、'.join(info.get('dimensions', []))}")
-        if not (lines or result.get("construct_dict") or result.get("structural_model") or result.get("declaration_id")):
+        # Older turns have no *_changed flags: treat them as changed.
+        cd = result.get("construct_dict") if result.get("construct_dict_changed", True) else None
+        sm = result.get("structural_model") if result.get("structural_model_changed", True) else None
+        if not (lines or cd or sm or result.get("declaration_id")):
             return
         with st.container(border=True):
             for line in lines:
                 st.caption(f"✅ {line}")
-            if result.get("construct_dict"):
-                st.caption("已更新構面宣告")
-                st.json(result["construct_dict"])
-            if result.get("structural_model"):
-                st.caption("已更新結構路徑宣告")
-                st.json(result["structural_model"])
+            if cd:
+                n_items = sum(len(v) for v in cd.values())
+                with st.expander(f"✅ 已更新構面宣告：{len(cd)} 個構面、{n_items} 題"):
+                    st.dataframe([{"構面": c, "題號": f"{c}{i}", "題目": it.split(" - ", 1)[1] if it.startswith(f"{c} - ") else it}
+                                  for c, items in cd.items() for i, it in enumerate(items, 1)], hide_index=True, width="stretch")
+            if sm:
+                with st.expander(f"✅ 已更新結構路徑：{sum(len(v) for v in sm.values())} 條"):
+                    st.dataframe([{"自變數": iv, "→": "→", "依變數": dv} for dv, ivs in sm.items() for iv in ivs],
+                                 hide_index=True, width="stretch")
             if result.get("declaration_id"):
                 st.info(f"已建立宣告 #{result['declaration_id']}（{result.get('declaration_created_at', '')}），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告。")
         return
