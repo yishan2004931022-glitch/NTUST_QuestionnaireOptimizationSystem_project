@@ -182,37 +182,48 @@ def item_assessment(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
         for item in items:
             loading = r_load.get(item, py.get(item))
             vif = vifs.get(item)
-            notes = []
+            notes, notes_en = [], []
             if item in removed:
                 verdict = "已刪除（探索性優化）"
                 notes.append(removed[item].get("detail") or "Stage A 為提高 AVE 而刪除")
+                notes_en.append("Removed in Stage A of the optimization search to raise the construct's AVE")
             elif construct in formative:
                 verdict = "保留"
                 notes.append("形成性構面：依權重與理論定義判斷，不看負荷量")
+                notes_en.append("Formative construct: judged by its weight and theoretical definition, not its loading")
             elif loading is None:
                 verdict = "保留"
             elif loading < 0.40:
                 verdict = "建議刪除"
                 notes.append(f"負荷量 {loading:.3f} < 0.40，與構面的關聯很弱")
+                notes_en.append(f"Loading {loading:.3f} < 0.40: weakly related to its construct")
             elif loading < 0.70:
                 if construct_ok:
                     verdict = "保留・建議檢視措辭"
                     notes.append(f"負荷量 {loading:.3f} 偏低（< 0.70），但構面整體信效度達標；可檢查題意是否與其他題一致")
+                    notes_en.append(f"Loading {loading:.3f} is below 0.70, but the construct meets reliability and validity; check that its meaning matches the other items")
                 else:
                     verdict = "建議修改或刪除"
                     notes.append(f"負荷量 {loading:.3f} 偏低，且構面 AVE／CR 未達標；修改措辭或刪除可改善構面")
+                    notes_en.append(f"Loading {loading:.3f} is low and the construct misses the AVE / CR criteria; rewording or dropping it would improve the construct")
             else:
                 verdict = "保留"
             if vif is not None and vif > 5:
                 notes.append(f"VIF {vif:.2f} > 5，與同構面的題目高度重疊，可考慮精簡")
+                notes_en.append(f"VIF {vif:.2f} > 5: largely overlaps with other items of the construct; consider trimming")
                 if verdict == "保留":
                     verdict = "保留・可考慮精簡"
             rows.append({"構面": construct, "代碼": codes[item], "題目": _item_label(item), "欄位名稱": item,
-                         "負荷量": loading, "VIF": vif, "判定": verdict, "建議": "；".join(notes)})
+                         "負荷量": loading, "VIF": vif, "判定": verdict, "建議": "；".join(notes),
+                         "判定_en": VERDICT_EN.get(verdict, verdict), "建議_en": "; ".join(notes_en)})
     return rows
 
 
 VERDICT_ATTENTION = ("建議", "已刪除")
+VERDICT_EN = {
+    "保留": "Keep", "保留・建議檢視措辭": "Keep, review wording", "保留・可考慮精簡": "Keep, consider trimming",
+    "建議修改或刪除": "Revise or drop", "建議刪除": "Drop", "已刪除（探索性優化）": "Removed (exploratory optimization)",
+}
 
 
 def _verdict(v: Dict[str, Any]) -> str:
@@ -1016,7 +1027,9 @@ def _results_sentences(bundle: Dict[str, Any], lang: str = "zh") -> List[Tuple[s
 
 # ─── content: item list (題項定稿清單) ─────────────────────────────────
 
-def item_list_blocks(bundle: Dict[str, Any]) -> List[Block]:
+def item_list_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
+    t = _tr(lang)
+    en = lang == "en"
     T = _Tables()
     meta = bundle["meta"]
     rows = item_assessment(bundle)
@@ -1025,33 +1038,48 @@ def item_list_blocks(bundle: Dict[str, Any]) -> List[Block]:
     n_removed = sum(1 for r in rows if r["判定"].startswith("已刪除"))
     n_change = sum(1 for r in rows if r["判定"].startswith("建議"))
     n_review = sum(1 for r in rows if r["判定"].startswith("保留・"))
+    n_keep = len(rows) - n_removed - n_change - n_review
+    n_c = len(bundle["model"]["constructs"])
     b: List[Block] = [
-        ("header", {"title": "題項定稿清單", "info": [("資料檔", meta.get("filename") or "—"), ("產生時間", meta.get("generated_at"))]}),
-        ("summary", {"title": "總覽", "lines": [
-            f"共 {len(bundle['model']['constructs'])} 個構面、{len(rows)} 題：直接保留 {len(rows) - n_removed - n_change - n_review} 題、"
-            f"保留但建議檢視 {n_review} 題、建議修改或刪除 {n_change} 題、已在探索性優化中刪除 {n_removed} 題。",
-            "第一部分逐題列出判定與理由；第二部分是只留下保留題目的問卷草稿，可作為下一版問卷的起點。",
-            "刪除建議來自統計結果，改版前請對照理論定義與原量表；任何新增或改寫的題目都需要重新施測才能驗證。",
+        ("header", {"title": t("題項定稿清單", "Final Item List"), "info": [
+            (t("資料檔", "Data file"), meta.get("filename") or "—"), (t("產生時間", "Generated"), meta.get("generated_at"))]}),
+        ("summary", {"title": t("總覽", "Overview"), "lines": [
+            t(f"共 {n_c} 個構面、{len(rows)} 題：直接保留 {n_keep} 題、保留但建議檢視 {n_review} 題、建議修改或刪除 {n_change} 題、已在探索性優化中刪除 {n_removed} 題。",
+              f"{n_c} constructs, {len(rows)} items: {n_keep} kept as they are, {n_review} kept but worth reviewing, "
+              f"{n_change} to revise or drop, {n_removed} removed in the exploratory optimization."),
+            t("第一部分逐題列出判定與理由；第二部分是只留下保留題目的問卷草稿，可作為下一版問卷的起點。",
+              "Part 1 gives a verdict and its reason for every item; Part 2 is a draft questionnaire with only the retained items, a starting point for the next version."),
+            t("刪除建議來自統計結果，改版前請對照理論定義與原量表；任何新增或改寫的題目都需要重新施測才能驗證。",
+              "Drop suggestions come from the statistics; check them against the construct definitions and the original scales first. New or reworded items have to be tested on new data."),
         ]}),
-        ("h1", "1. 逐題判定"),
+        ("h1", t("1. 逐題判定", "1. Item verdicts")),
     ]
+
     def table_row(r: Dict[str, Any]) -> List[Any]:
-        return [r["代碼"], r["題目"], _num(r["負荷量"]), r["判定"] + (f"\n{r['建議']}" if r["建議"] else "")]
+        verdict, note = (r["判定_en"], r["建議_en"]) if en else (r["判定"], r["建議"])
+        return [r["代碼"], r["題目"], _num(r["負荷量"]), verdict + (f"\n{note}" if note else "")]
     all_rows = [table_row(r) for r in rows]
     for construct in bundle["model"]["constructs"]:
         sub = [r for r in rows if r["構面"] == construct]
         v = rel.get(construct)
-        stats = (f"α {_num(v.get('cronbach_alpha'))}・CR {_num(v.get('composite_reliability'))}・AVE {_num(v.get('ave'))}" if v
-                 else f"α {_num((before.get(construct) or {}).get('alpha'))}・AVE {_num((before.get(construct) or {}).get('AVE'))}")
+        dot = " · " if en else "・"
+        stats = (f"α {_num(v.get('cronbach_alpha'))}{dot}CR {_num(v.get('composite_reliability'))}{dot}AVE {_num(v.get('ave'))}" if v
+                 else f"α {_num((before.get(construct) or {}).get('alpha'))}{dot}AVE {_num((before.get(construct) or {}).get('AVE'))}")
         flags = {(i, 3) for i, r in enumerate(sub) if r["判定"].startswith(VERDICT_ATTENTION)}
         flags |= {(i, 2) for i, r in enumerate(sub) if r["負荷量"] is not None and r["負荷量"] < 0.70}
-        b.append(T(f"{construct}（{stats}）", ["代碼", "題目", "負荷量", "判定與理由"],
+        b.append(T(f"{construct} ({stats})" if en else f"{construct}（{stats}）",
+                   [t("代碼", "Code"), t("題目", "Item"), t("負荷量", "Loading"), t("判定與理由", "Verdict and reason")],
                    [table_row(r) for r in sub], flags=flags, width_rows=all_rows))
-    b.append(("note", "判定依據：負荷量 ≥ 0.70 保留；0.40–0.70 時，構面 CR ≥ 0.70 且 AVE ≥ 0.50 就保留並建議檢視措辭，否則建議修改或刪除；< 0.40 建議刪除。"
-                      "題項 VIF > 5 表示與同構面題目高度重疊。紅字為需要注意的項目。"))
+    b.append(("note", t("判定依據：負荷量 ≥ 0.70 保留；0.40–0.70 時，構面 CR ≥ 0.70 且 AVE ≥ 0.50 就保留並建議檢視措辭，否則建議修改或刪除；< 0.40 建議刪除。"
+                        "題項 VIF > 5 表示與同構面題目高度重疊。紅字為需要注意的項目。",
+                        "Rules: loading ≥ 0.70 keep; 0.40–0.70 keep and review the wording if the construct has CR ≥ 0.70 and AVE ≥ 0.50, otherwise revise or drop; "
+                        "< 0.40 drop. Item VIF > 5 means heavy overlap with other items of the construct. Items needing attention are in red.")))
 
-    b.append(("h1", "2. 下一版問卷草稿"))
-    b.append(("note", "只列出保留的題目（含建議檢視者，以 ※ 標示），題號重新連續編排。請沿用原量表的作答尺度（例如 Likert 五點或七點）。"))
+    b.append(("h1", t("2. 下一版問卷草稿", "2. Draft of the next questionnaire")))
+    b.append(("note", t("只列出保留的題目（含建議檢視者，以 ※ 標示），題號重新連續編排。請沿用原量表的作答尺度（例如 Likert 五點或七點）。",
+                        "Only retained items are listed (those worth reviewing are marked ※), renumbered consecutively. Keep the original response scale (e.g., a 5- or 7-point Likert scale).")))
+    if en:
+        b.append(("note", "Construct names and item wording are shown as entered."))
     q = 0
     for construct in bundle["model"]["constructs"]:
         kept = [r for r in rows if r["構面"] == construct and not r["判定"].startswith(("已刪除", "建議刪除"))]
@@ -1078,91 +1106,133 @@ ACTION_LABELS = {
     "export_report": "匯出分析報告", "export_results": "匯出成果資料", "export_package": "匯出全部成果",
     "analyze_data_quality": "資料品質（L1）", "analyze_measurement": "測量模型（L2）",
     "chat_describe_sample": "樣本與題項描述", "chat_check_common_method_bias": "共同方法變異檢定",
+    "chat_set_declaration": "更新研究設計宣告", "chat_search_reference_documents": "查詢參考文獻",
+    "chat_rerun_optimization": "優化搜尋（L4）",
+}
+ACTION_LABELS_EN = {
+    "upload": "Data upload", "declare": "Pre-registered design", "chat_message": "Chat",
+    "chat_run_full_pipeline": "Quick diagnosis (L1–L3)", "chat_analyze_data_quality": "Data quality (L1)",
+    "chat_analyze_measurement_structural": "Measurement and structural model (L2–L3)", "chat_run_seminr_validation": "R validation",
+    "chat_run_ipma": "IPMA", "optimize_full_search": "Optimization search (L4)", "upload_reference_document": "Reference upload",
+    "delete_reference_document": "Reference removal", "export_report_seminr": "R run for export",
+    "export_report_seminr_optimized": "R run for export (item-pruned model)",
+    "export_report": "Report export", "export_results": "Results workbook export", "export_package": "Deliverables export",
+    "analyze_data_quality": "Data quality (L1)", "analyze_measurement": "Measurement model (L2)",
+    "chat_describe_sample": "Sample and item descriptives", "chat_check_common_method_bias": "Common method variance check",
+    "chat_set_declaration": "Declaration update", "chat_search_reference_documents": "Reference search",
+    "chat_rerun_optimization": "Optimization search (L4)",
 }
 PARAM_LABELS = {
     "filename": "檔名", "max_drop_ratio": "樣本排除上限", "boot_iterations": "bootstrap 次數",
     "require_data_quality_flag": "只排除 L1 標記的樣本", "target_construct": "目標構面", "min_signals": "最少訊號數",
     "time_column": "作答時間欄位", "user_note": "備註", "triggered_by": "觸發來源", "reason": "理由",
 }
+PARAM_LABELS_EN = {
+    "filename": "file", "max_drop_ratio": "removal cap", "boot_iterations": "bootstrap samples",
+    "require_data_quality_flag": "only L1-flagged respondents", "target_construct": "target construct", "min_signals": "minimum signals",
+    "time_column": "time column", "user_note": "note", "triggered_by": "triggered by", "reason": "reason",
+}
 
 
-def _action_label(action: str) -> str:
-    label = ACTION_LABELS.get(action)
+def _action_label(action: str, lang: str = "zh") -> str:
+    label = (ACTION_LABELS_EN if lang == "en" else ACTION_LABELS).get(action)
     if label:
         return label
     if action.endswith("_l2_override"):
-        return "略過 L2 關卡（已登記理由）"
+        return "L2 gate overridden (reason recorded)" if lang == "en" else "略過 L2 關卡（已登記理由）"
     return action
 
 
-def _brief_params(params: Any, limit: int = 180) -> str:
+def _brief_params(params: Any, limit: int = 180, lang: str = "zh") -> str:
     """Audit parameters as a short readable line instead of raw JSON."""
     if not params:
         return "—"
     if not isinstance(params, dict):
         text = str(params)
         return text if len(text) <= limit else text[:limit] + "…"
+    en = lang == "en"
+    labels = PARAM_LABELS_EN if en else PARAM_LABELS
     parts = []
     if "message" in params:
-        parts.append(f"使用者：「{str(params['message'])[:80]}」")
+        msg = str(params["message"])[:80]
+        parts.append(f'User: "{msg}"' if en else f"使用者：「{msg}」")
         tools = params.get("tool_calls") or []
         if tools:
-            parts.append("執行：" + "、".join(ACTION_LABELS.get("chat_" + t, t) for t in tools))
+            names = [(ACTION_LABELS_EN if en else ACTION_LABELS).get("chat_" + x, x) for x in tools]
+            parts.append(("Ran: " + ", ".join(names)) if en else ("執行：" + "、".join(names)))
     for key, value in params.items():
         if key in ("message", "tool_calls") or value in (None, "", [], {}):
             continue
         if key == "structural_model" and isinstance(value, dict):
-            parts.append(f"結構模型 {sum(len(v) for v in value.values())} 條路徑")
+            n = sum(len(v) for v in value.values())
+            parts.append(f"structural model, {n} paths" if en else f"結構模型 {n} 條路徑")
         elif key in ("construct_dict", "measurement") and isinstance(value, dict):
-            parts.append(f"{len(value)} 個構面")
+            parts.append(f"{len(value)} constructs" if en else f"{len(value)} 個構面")
         elif key in ("mediation", "moderation") and isinstance(value, list):
-            parts.append(f"{'中介' if key == 'mediation' else '調節'} {len(value)} 組")
+            parts.append(f"{key} ×{len(value)}" if en else f"{'中介' if key == 'mediation' else '調節'} {len(value)} 組")
         elif key == "max_drop_ratio":
-            parts.append(f"{PARAM_LABELS[key]} {_pct(value)}")
+            parts.append(f"{labels[key]} {_pct(value)}")
         elif isinstance(value, bool):
-            parts.append(f"{PARAM_LABELS.get(key, key)}：{'是' if value else '否'}")
+            parts.append(f"{labels.get(key, key)}: {'yes' if value else 'no'}" if en else f"{labels.get(key, key)}：{'是' if value else '否'}")
         elif isinstance(value, (dict, list)):
-            parts.append(f"{PARAM_LABELS.get(key, key)}：{json.dumps(value, ensure_ascii=False, default=str)[:60]}")
+            sep = ": " if en else "："
+            parts.append(f"{labels.get(key, key)}{sep}{json.dumps(value, ensure_ascii=False, default=str)[:60]}")
         else:
-            parts.append(f"{PARAM_LABELS.get(key, key)}：{value}")
-    text = "；".join(parts) or "—"
+            parts.append(f"{labels.get(key, key)}: {value}" if en else f"{labels.get(key, key)}：{value}")
+    text = ("; " if en else "；").join(parts) or "—"
     return text if len(text) <= limit else text[:limit] + "…"
 
 
 EXPLORATORY_TINT = "FFF4D6"
 
 
-def audit_blocks(bundle: Dict[str, Any]) -> List[Block]:
+def audit_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
+    t = _tr(lang)
+    en = lang == "en"
     T = _Tables()
     meta = bundle["meta"]
     entries = bundle.get("audit") or []
     n_exp = sum(1 for e in entries if e["is_exploratory"])
     first_exp = next((e for e in entries if e["is_exploratory"]), None)
     upload = next((e for e in entries if e["action"] == "upload"), None)
-    timeline = [f"上傳資料：{_short_time((upload or {}).get('created_at'))}"]
+    up_time = _short_time((upload or {}).get("created_at"))
+    timeline = [t(f"上傳資料：{up_time}", f"Data uploaded: {up_time}")]
     if meta.get("declaration_id"):
-        timeline.append(f"研究設計宣告 #{meta['declaration_id']}：{_short_time(meta.get('declaration_created_at'))}（驗證性分析的基準點）")
-    timeline.append(f"第一個探索性步驟：{_short_time(first_exp['created_at'])}（{_action_label(first_exp['action'])}）" if first_exp
-                    else "沒有任何探索性步驟。")
+        d_id, d_time = meta["declaration_id"], _short_time(meta.get("declaration_created_at"))
+        timeline.append(t(f"研究設計宣告 #{d_id}：{d_time}（驗證性分析的基準點）",
+                          f"Pre-registered design #{d_id}: {d_time} (the point separating confirmatory from exploratory analysis)"))
+    if first_exp:
+        e_time, e_label = _short_time(first_exp["created_at"]), _action_label(first_exp["action"], lang)
+        timeline.append(t(f"第一個探索性步驟：{e_time}（{e_label}）", f"First exploratory step: {e_time} ({e_label})"))
+    else:
+        timeline.append(t("沒有任何探索性步驟。", "No exploratory steps."))
+    declaration = (f"#{meta.get('declaration_id') or '—'} ({_short_time(meta.get('declaration_created_at'))})" if en
+                   else f"#{meta.get('declaration_id') or '—'}（{_short_time(meta.get('declaration_created_at'))}）")
     return [
-        ("header", {"title": "稽核紀錄附錄", "info": [
-            ("資料檔", meta.get("filename") or "—"),
-            ("研究設計宣告", f"#{meta.get('declaration_id') or '—'}（{_short_time(meta.get('declaration_created_at'))}）"),
-            ("產生時間", meta.get("generated_at")),
-            ("資料雜湊值", meta.get("dataset_hash")),
+        ("header", {"title": t("稽核紀錄附錄", "Audit Trail Appendix"), "info": [
+            (t("資料檔", "Data file"), meta.get("filename") or "—"),
+            (t("研究設計宣告", "Pre-registered design"), declaration),
+            (t("產生時間", "Generated"), meta.get("generated_at")),
+            (t("資料雜湊值", "Data hash (SHA-256)"), meta.get("dataset_hash")),
         ]}),
-        ("summary", {"title": "說明", "lines": [
-            f"共 {len(entries)} 筆紀錄：驗證性 {len(entries) - n_exp} 筆、探索性 {n_exp} 筆（表中以淡黃底標示）。",
-            "系統把每一個分析動作寫入只能新增、不能修改的稽核紀錄，本附錄可交給指導教授或審查者確認分析過程。",
-            "宣告時間之後，凡是為了搜尋顯著性而調整資料或題項的動作都標記為「探索性」，與驗證性分析分開。",
+        ("summary", {"title": t("說明", "About this appendix"), "lines": [
+            t(f"共 {len(entries)} 筆紀錄：驗證性 {len(entries) - n_exp} 筆、探索性 {n_exp} 筆（表中以淡黃底標示）。",
+              f"{len(entries)} entries: {len(entries) - n_exp} confirmatory, {n_exp} exploratory (shaded yellow in the table)."),
+            t("系統把每一個分析動作寫入只能新增、不能修改的稽核紀錄，本附錄可交給指導教授或審查者確認分析過程。",
+              "Every analysis step is written to an append-only audit log that cannot be edited; this appendix lets advisors and reviewers verify the analysis process."),
+            t("宣告時間之後，凡是為了搜尋顯著性而調整資料或題項的動作都標記為「探索性」，與驗證性分析分開。",
+              "After the declaration, any step that changes data or items in search of significance is labelled exploratory and kept apart from the confirmatory analysis."),
         ]}),
-        ("h2", "時間軸"),
+        ("h2", t("時間軸", "Timeline")),
         ("bullets", timeline),
-        T("分析步驟紀錄", ["#", "時間（UTC）", "動作", "性質", "內容摘要"],
-          [[i + 1, e["created_at"][:19].replace("T", " "), _action_label(e["action"]), "探索性" if e["is_exploratory"] else "驗證性",
-            _brief_params(e.get("request_params"))] for i, e in enumerate(entries)],
+        T(t("分析步驟紀錄", "Analysis steps"),
+          ["#", t("時間（UTC）", "Time (UTC)"), t("動作", "Step"), t("性質", "Type"), t("內容摘要", "Details")],
+          [[i + 1, e["created_at"][:19].replace("T", " "), _action_label(e["action"], lang),
+            t("探索性", "Exploratory") if e["is_exploratory"] else t("驗證性", "Confirmatory"),
+            _brief_params(e.get("request_params"), lang=lang)] for i, e in enumerate(entries)],
           tints={i: EXPLORATORY_TINT for i, e in enumerate(entries) if e["is_exploratory"]},
-          note="內容摘要過長時已截斷；完整參數保存在系統稽核紀錄中。"),
+          note=t("內容摘要過長時已截斷；完整參數保存在系統稽核紀錄中。",
+                 "Long details are truncated; the full parameters are kept in the system's audit log.")),
     ]
 
 
@@ -2245,12 +2315,13 @@ def build_report_pdf(bundle: Dict[str, Any], lang: str = "zh") -> bytes:
     return render_pdf(report_blocks(bundle, lang), doc_title=REPORT_TITLE[lang], lang=lang)
 
 
-def build_item_list_docx(bundle: Dict[str, Any]) -> bytes:
-    return render_docx(item_list_blocks(bundle), doc_title="題項定稿清單")
+def build_item_list_docx(bundle: Dict[str, Any], lang: str = "zh") -> bytes:
+    return render_docx(item_list_blocks(bundle, lang), doc_title="Final Item List" if lang == "en" else "題項定稿清單", lang=lang)
 
 
-def build_audit_pdf(bundle: Dict[str, Any]) -> bytes:
-    return render_pdf(audit_blocks(bundle), landscape_page=True, doc_title="稽核紀錄附錄")
+def build_audit_pdf(bundle: Dict[str, Any], lang: str = "zh") -> bytes:
+    return render_pdf(audit_blocks(bundle, lang), landscape_page=True,
+                      doc_title="Audit Trail Appendix" if lang == "en" else "稽核紀錄附錄", lang=lang)
 
 
 def build_transcript_pdf(bundle: Dict[str, Any]) -> bytes:
@@ -2269,6 +2340,8 @@ PACKAGE_FILES = [
 ENGLISH_REPORT_FILES = [
     ("Analysis_Report_EN.docx", lambda bundle: build_report_docx(bundle, "en")),
     ("Analysis_Report_EN.pdf", lambda bundle: build_report_pdf(bundle, "en")),
+    ("Item_List_EN.docx", lambda bundle: build_item_list_docx(bundle, "en")),
+    ("Audit_Appendix_EN.pdf", lambda bundle: build_audit_pdf(bundle, "en")),
 ]
 
 
@@ -2276,7 +2349,8 @@ RESULTS_XLSX = "分析成果資料.xlsx"
 ALL_PACKAGE_NAMES = [n for n, _ in PACKAGE_FILES] + [RESULTS_XLSX] + [n for n, _ in ENGLISH_REPORT_FILES]
 # Files whose content uses the R run (reports, item verdicts on R loadings,
 # workbook result sheets); the audit appendix and transcript don't.
-NEEDS_R = {"分析報告.docx", "分析報告.pdf", "題項定稿清單.docx", RESULTS_XLSX, "Analysis_Report_EN.docx", "Analysis_Report_EN.pdf"}
+NEEDS_R = {"分析報告.docx", "分析報告.pdf", "題項定稿清單.docx", RESULTS_XLSX, "Analysis_Report_EN.docx", "Analysis_Report_EN.pdf",
+           "Item_List_EN.docx"}
 
 
 def build_package_zip(bundle: Dict[str, Any], df: pd.DataFrame, english: bool = False,

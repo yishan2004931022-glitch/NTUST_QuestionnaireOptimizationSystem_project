@@ -2972,3 +2972,23 @@ class TestExportFileSelection:
         r = client.get("/export/package?files=" + quote("分析成果資料.xlsx,Analysis_Report_EN.pdf"))
         assert set(zipfile.ZipFile(io.BytesIO(r.content)).namelist()) == {"分析成果資料.xlsx", "Analysis_Report_EN.pdf"} and calls
         assert client.get("/export/package?files=nope.exe").status_code == 400
+
+
+class TestEnglishItemListAndAudit:
+    def test_english_item_list_and_audit_appendix(self, synthetic_df, construct_dict, structural_model):
+        import io, re, zipfile
+        import docx
+        from urllib.parse import quote
+        from pypdf import PdfReader
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        z = zipfile.ZipFile(io.BytesIO(client.get("/export/package?files=" + quote("Item_List_EN.docx,Audit_Appendix_EN.pdf")).content))
+        assert set(z.namelist()) == {"Item_List_EN.docx", "Audit_Appendix_EN.pdf"}
+        d = docx.Document(io.BytesIO(z.read("Item_List_EN.docx")))
+        headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
+        assert "1. Item verdicts" in headings and "2. Draft of the next questionnaire" in headings
+        verdicts = {c.text.split("\n")[0] for t in d.tables for row in t.rows for c in row.cells[3:4]}
+        assert verdicts <= {"Verdict and reason", "Keep", "Keep, review wording", "Keep, consider trimming",
+                            "Revise or drop", "Drop", "Removed (exploratory optimization)"}
+        text = "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(z.read("Audit_Appendix_EN.pdf"))).pages)
+        assert "Audit Trail Appendix" in text and "Timeline" in text and "Confirmatory" in text
+        assert not re.search(r"驗證性|探索性|時間軸", text)

@@ -47,7 +47,11 @@ EXPORT_FILES = [
         # The English report: chosen through the report's 語言 option.
     ("Analysis_Report_EN.docx", "📄 英文版分析報告（Word）", "投英文期刊用；構面名稱與題目維持原文"),
     ("Analysis_Report_EN.pdf", "📄 英文版分析報告（PDF）", "投英文期刊用；構面名稱與題目維持原文"),
+    ("Item_List_EN.docx", "📝 英文版題項定稿清單（Word）", "構面名稱與題目維持原文"),
+    ("Audit_Appendix_EN.pdf", "🧾 英文版稽核紀錄附錄（PDF）", "投英文期刊、需要附上分析過程時用"),
 ]
+# Deliverables that also come in English (chosen with the 語言 option).
+ENGLISH_VARIANT = {"題項定稿清單.docx": "Item_List_EN.docx", "稽核紀錄附錄.pdf": "Audit_Appendix_EN.pdf"}
 
 
 def _unzip(data: bytes) -> dict:
@@ -260,11 +264,19 @@ with st.sidebar:
                     if not (formats and languages):
                         st.caption("⚠️ 請至少選一種格式和一種語言。")
                 for name, title, desc in EXPORT_FILES:
-                    if name.startswith(("分析報告", "Analysis_Report")):
+                    if name.startswith(("分析報告", "Analysis_Report")) or name in ENGLISH_VARIANT.values():
                         continue
-                    if st.checkbox(title, value=True, key=f"export_doc_{name}", help=desc):
+                    if not st.checkbox(title, value=True, key=f"export_doc_{name}", help=desc):
+                        continue
+                    if name not in ENGLISH_VARIANT:
                         chosen.append(name)
-                needs_r = any(n not in ("稽核紀錄附錄.pdf", "對話紀錄.pdf") for n in chosen)
+                        continue
+                    langs = st.pills("語言", ["中文", "English"], selection_mode="multi", default=["中文"],
+                                     key=f"export_langs_{name}") or []
+                    chosen += [name] * ("中文" in langs) + [ENGLISH_VARIANT[name]] * ("English" in langs)
+                    if not langs:
+                        st.caption("⚠️ 請至少選一種語言。")
+                needs_r = any(n not in ("稽核紀錄附錄.pdf", "Audit_Appendix_EN.pdf", "對話紀錄.pdf") for n in chosen)
                 if needs_r:
                     st.caption("含報告或資料檔時會用 R 完整版重算一次，約 20–40 秒。")
                 if st.button(f"產生所選檔案（{len(chosen)} 個）", key="export_generate", type="primary", width="stretch",
