@@ -440,15 +440,13 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
         sig = [r for r in paths if r.get("significant")]
         neg = [r for r in sig if (r.get("beta") or 0) < 0]
         high_vif = [r for r in structural.get("vif", []) if (r.get("VIF") or 0) > 3.3]
-        cols = st.columns(3)
+        cols = st.columns(4)
         cols[0].metric("顯著路徑", f"{len(sig)}/{len(paths)}")
         cols[1].metric("顯著但為負向", len(neg))
         cols[2].metric("VIF > 3.3", len(high_vif))
-        # One line rather than a metric: the number of dependents varies, and
-        # "0.61、0.54" in a narrow metric was cut off to "0.61、…".
-        r2 = [r for r in structural.get("r_squared", []) if r.get("R2") is not None]
-        if r2:
-            st.caption("R²（解釋力）：" + "、".join(f"{r.get('dependent')} {r['R2']:.2f}" for r in r2))
+        r2 = structural.get("r_squared", [])
+        cols[3].metric("R²", "、".join(f"{r.get('R2'):.2f}" for r in r2 if r.get("R2") is not None) or "—",
+                       help="、".join(f"{r.get('dependent')}：{r.get('R2')}" for r in r2))
         with st.expander("路徑係數（快速版，論文數字以 R 完整版為準）"):
             show_table(rows)
     else:
