@@ -23,7 +23,7 @@ import streamlit as st
 from api_client import (
     collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error, list_reference_documents,
     post_file, post_json, put_json,
-    render_common_method_bias, render_data_quality_caption, render_ipma, render_measurement, render_optimize_result,
+    render_common_method_bias, render_data_quality, render_exclusion, render_ipma, render_measurement, render_optimize_result,
     render_reply_with_citations, render_sample_description,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
@@ -384,7 +384,8 @@ def _render_tool_call(name: str, result: dict) -> None:
         if name == "run_full_pipeline":
             if result.get("repeat_note"):
                 st.caption("ℹ️ 資料與宣告和上一次快速診斷相同，結果也相同。")
-            render_data_quality_caption(result.get("data_quality"))
+            st.markdown("**資料品質（L1）**")
+            render_data_quality(result.get("data_quality"))
             if result.get("measurement"):
                 st.markdown("**測量模型（L2）**")
                 render_measurement(result["measurement"], compact=True)
@@ -403,6 +404,10 @@ def _render_tool_call(name: str, result: dict) -> None:
             render_sample_description(result)
         elif name == "check_common_method_bias":
             render_common_method_bias(result)
+        elif name == "check_data_quality":
+            render_data_quality(result.get("data_quality"))
+        elif name == "exclude_respondents":
+            render_exclusion(result)
 
 
 if not st.session_state[turns_key]:

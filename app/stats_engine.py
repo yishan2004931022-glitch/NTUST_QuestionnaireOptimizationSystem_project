@@ -609,6 +609,7 @@ def detect_careless_responses(
     irv_percentile: float = 5.0,
     long_string_ratio: float = 0.5,
     fast_response_percentile: float = 5.0,
+    merge_straightlining: bool = False,
 ) -> dict:
     """
     Multi-signal careless-responding detection:
@@ -622,6 +623,14 @@ def detect_careless_responses(
     A respondent is only "recommended for review" when at least
     `min_signals` independent signals agree -- a single triggered signal is
     not enough (Curran, 2016).
+
+    merge_straightlining (the chat assistant): low IRV and long-string both
+    measure straight-lining -- a respondent who picks one option throughout
+    trips both, so counting them separately made one behaviour look like two
+    independent signals. They become a single "straight_lining" signal, and
+    giving the identical answer to every item ("all_identical") is enough on
+    its own. Every respondent also gets the underlying values (Mahalanobis
+    D², longest run, row SD) so the size of a flag can be judged.
     """
     all_items = [item for items in construct_dict.values() for item in items if item in df.columns]
     sub = df[all_items].apply(pd.to_numeric, errors="coerce")
@@ -629,20 +638,26 @@ def detect_careless_responses(
 
     signals: Dict[str, pd.Series] = {}
 
+    d2 = pd.Series(np.nan, index=sub.index)
+    threshold = None
     try:
         filled = sub.fillna(sub.mean(numeric_only=True))
-        d2 = _mahalanobis_distances(filled)
-        threshold = stats.chi2.ppf(1 - mahalanobis_alpha, df=len(all_items))
-        signals["mahalanobis"] = pd.Series(d2 > threshold, index=sub.index)
+        d2 = pd.Series(_mahalanobis_distances(filled), index=sub.index)
+        threshold = float(stats.chi2.ppf(1 - mahalanobis_alpha, df=len(all_items)))
+        signals["mahalanobis"] = d2 > threshold
     except Exception:
         signals["mahalanobis"] = pd.Series(False, index=sub.index)
 
     irv = sub.std(axis=1, ddof=0)
     irv_cutoff = np.nanpercentile(irv.dropna(), irv_percentile) if irv.notna().any() else 0.0
-    signals["low_irv"] = (irv <= irv_cutoff).fillna(False)
-
     long_string_threshold = max(2, int(len(all_items) * long_string_ratio))
-    signals["long_string"] = sub.apply(lambda row: _longest_run(row.values), axis=1) >= long_string_threshold
+    runs = sub.apply(lambda row: _longest_run(row.values), axis=1)
+    all_identical = (irv == 0).fillna(False)
+    if merge_straightlining:
+        signals["straight_lining"] = ((runs >= long_string_threshold) | all_identical).fillna(False)
+    else:
+        signals["low_irv"] = (irv <= irv_cutoff).fillna(False)
+        signals["long_string"] = runs >= long_string_threshold
 
     if time_column and time_column in df.columns:
         times = pd.to_numeric(df[time_column], errors="coerce")
@@ -653,6 +668,8 @@ def detect_careless_responses(
     flag_df = pd.DataFrame(signals)
     signal_count = flag_df.sum(axis=1)
     recommend_review = signal_count >= min_signals
+    if merge_straightlining:
+        recommend_review = recommend_review | all_identical
 
     respondents = []
     for idx in df.index:
@@ -662,6 +679,12 @@ def detect_careless_responses(
             "signals_triggered": triggered,
             "signal_count": int(signal_count.loc[idx]),
             "recommend_review": bool(recommend_review.loc[idx]),
+            "all_identical": bool(all_identical.loc[idx]),
+            "values": {
+                "mahalanobis_d2": None if pd.isna(d2.loc[idx]) else round(float(d2.loc[idx]), 2),
+                "longest_run": int(runs.loc[idx]),
+                "irv": None if pd.isna(irv.loc[idx]) else round(float(irv.loc[idx]), 3),
+            },
         })
 
     flagged_indices = [r["index"] for r in respondents if r["recommend_review"]]
@@ -673,6 +696,17 @@ def detect_careless_responses(
         "flagged_count": len(flagged_indices),
         "flagged_indices": flagged_indices,
         "respondents": respondents,
+        "signal_counts": {s: int(flag_df[s].sum()) for s in flag_df.columns},
+        "all_identical_count": int(all_identical.sum()),
+        "criteria": {
+            "method": "merged" if merge_straightlining else "separate",
+            "n_items": len(all_items),
+            "mahalanobis_alpha": mahalanobis_alpha,
+            "mahalanobis_threshold": None if threshold is None else round(threshold, 2),
+            "long_string_threshold": long_string_threshold,
+            "irv_cutoff": round(float(irv_cutoff), 3),
+            "time_column": time_column if "fast_response" in flag_df.columns else None,
+        },
     }
 
 
@@ -800,6 +834,7 @@ def optimize_unified(
     require_data_quality_flag: bool = True,
     time_column: Optional[str] = None,
     min_signals: int = 2,
+    merge_straightlining: bool = False,
 ) -> dict:
     """
     Stage A: run optimize_measurement() as a hard gate. If any construct
@@ -853,7 +888,8 @@ def optimize_unified(
     allowed_drop_indices = None
     if require_data_quality_flag:
         data_quality = detect_careless_responses(
-            df, optimized_construct_dict, time_column=time_column, min_signals=min_signals
+            df, optimized_construct_dict, time_column=time_column, min_signals=min_signals,
+            merge_straightlining=merge_straightlining,
         )
         allowed_drop_indices = data_quality["flagged_indices"]
     result["data_quality"] = data_quality

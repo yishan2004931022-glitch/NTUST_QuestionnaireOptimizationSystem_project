@@ -15,7 +15,10 @@ import logging
 import os
 import re
 import tempfile
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
+
+import pandas as pd
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1715,6 +1718,12 @@ CHAT_SYSTEM_PROMPT = (
     "偏態、峰度只是描述，PLS-SEM 不要求常態分配，不要因為非常態就說資料有問題。"
     "(e) 共同方法變異呼叫 check_common_method_bias：Harman 第一因子 < 50% 只是最基本的檢查、通過也不代表沒有 CMV；"
     "完全共線性 VIF ≥ 3.3 的構面要照實說可能受共同方法變異或構面之間高度相關影響，並說明可以在論文中如何處理（例如事前程序控制、討論限制），不要說成資料無效。"
+    "(i) 講作答品質時只能用工具結果裡的 flagged_details：每筆樣本一律稱為「原始檔案第 N 列」（file_row），"
+    "被標記的原因只能照 signals、all_identical 與 values 說，沒有逐筆資料時不能自己推論某一筆為什麼被標記；"
+    "直線作答（straight_lining）已經把「連續相同答案」和「作答變異過低」合併成一個訊號，整份答案完全相同（all_identical）單獨就建議複查。"
+    "說明時用中文名稱（直線作答、多變量離群、整份答案完全相同、離群距離 D²、作答標準差、最長連續相同題數），不要寫 straight_lining、irv、all_identical 這類欄位名稱；"
+    "離群距離要跟門檻（criteria.mahalanobis_threshold）比較，沒有超過門檻就不能說「偏高」「較高」。"
+    "使用者明確說要排除哪幾列、並給了理由時，才呼叫 exclude_respondents；看完品質檢查後不要主動提議用優化搜尋看排除後的影響。"
     "(h) 品質可疑的樣本要不要複查，只能依作答品質本身決定；不能說「如果路徑不顯著，可以檢查／排除這些樣本」，"
     "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料。"
     "(g) 使用者只是說明預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
@@ -1899,6 +1908,40 @@ CHAT_TOOLS_OPENAI += [
                         "description": "選填。欄位名稱 -> { 代碼: 類別名稱 }，例如 {\"性別\": {\"1\": \"男\", \"2\": \"女\"}}。欄位名稱必須是資料裡的人口統計欄位；只帶使用者實際說過的對照，不要自己猜代碼意義。",
                         "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}},
                     },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_data_quality",
+            "description": "檢查作答品質（L1），回傳建議複查的樣本、每筆在原始檔案的列號、觸發的訊號與實際數值，以及判斷標準。"
+                           "使用者問哪些樣本可疑、為什麼被標記、想調整「幾個訊號同時成立才建議複查」或指定作答時間欄位時呼叫。"
+                           "訊號：mahalanobis（整體作答型態與多數人差異極大）、straight_lining（直線作答：連續多題相同或整份答案相同）、"
+                           "fast_response（作答過快，需要作答時間欄位）；整份問卷答案完全相同（all_identical）單獨就建議複查。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "min_signals": {"type": "integer", "description": "選填，1–3，幾個獨立訊號同時成立才建議複查，預設 2。只在使用者要求調整時帶。"},
+                    "time_column": {"type": "string", "description": "選填，作答時間（秒數）的欄位名稱，必須是資料裡的欄位；只在使用者指定時帶。"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exclude_respondents",
+            "description": "依作答品質排除樣本：使用者看過建議複查的樣本後，明確說要排除哪幾列時才呼叫。"
+                           "之後所有分析都用排除後的資料；原始資料不會被修改，排除紀錄（列號、理由、時間）會寫進稽核紀錄與成果報告。"
+                           "絕對不能自己決定要排除哪些樣本，也不能因為結果不顯著而建議排除；restore=true 可以把排除的樣本加回來。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rows": {"type": "array", "items": {"type": "integer"}, "description": "要排除的原始檔案列號（check_data_quality 回傳的 file_row）。restore=true 時可省略，代表全部加回。"},
+                    "reason": {"type": "string", "description": "排除理由，用使用者自己的說法（例如「整份問卷答案完全相同，判定為隨意作答」）。"},
+                    "restore": {"type": "boolean", "description": "true 表示把 rows（或全部已排除的樣本）加回來。"},
                 },
             },
         },
@@ -2206,16 +2249,58 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     return {"success": True, **updated}
 
 
-def _compute_data_quality(session: Dict) -> dict:
+def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     """L1 only. Split out of the old run_full_pipeline body so it can be
     called either as part of that combined tool (unchanged behavior) or on
-    its own by the /chat/staged analyze_data_quality tool."""
+    its own by the /chat/staged analyze_data_quality tool.
+
+    chat=True (the 對話助手 and its exports): straight-lining counted once
+    (see detect_careless_responses), the researcher's signal threshold and
+    time column, and flagged_details -- every flagged respondent with its
+    row in the uploaded file, the signals it triggered and their values, so
+    the reply can say why a row was flagged instead of guessing."""
     df = session["df"]
     construct_dict = session.get("construct_dict") or {}
     try:
-        return detect_careless_responses(df, construct_dict)
+        if not chat:
+            return detect_careless_responses(df, construct_dict)
+        result = detect_careless_responses(
+            df, construct_dict, merge_straightlining=True,
+            min_signals=int(session.get("dq_min_signals") or 2), time_column=session.get("dq_time_column"),
+        )
     except Exception as e:
         return {"error": str(e)}
+    result["flagged_details"] = [{
+        "file_row": _file_row_number(r["index"]),
+        "signals": r["signals_triggered"],
+        "all_identical": r["all_identical"],
+        "values": r["values"],
+    } for r in result["respondents"] if r["recommend_review"]]
+    if session.get("excluded_respondents"):
+        result["already_excluded"] = session["excluded_respondents"]
+    return result
+
+
+def _original_df(session: Dict):
+    """The data as uploaded (before any quality-based exclusion)."""
+    original = session.get("df_original")
+    return original if original is not None else session["df"]
+
+
+def _file_row_number(idx) -> Optional[int]:
+    """Row in the uploaded file (header = row 1); rows dropped for missing
+    values keep their original index, so index + 2 is still the right row."""
+    try:
+        return int(idx) + 2
+    except (TypeError, ValueError):
+        return None
+
+
+def _chat_assistant_request(request: Request) -> bool:
+    """Tools shared with the staged page behave the 對話助手 way only when
+    the call comes from /chat."""
+    url = getattr(request, "url", None)
+    return bool(url) and getattr(url, "path", "") == "/chat"
 
 
 def _fast_structural_model(session: Dict) -> tuple:
@@ -2341,12 +2426,10 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
     if not construct_dict:
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
 
-    result = {"data_quality": _compute_data_quality(session), **_compute_measurement_structural(session)}
+    result = {"data_quality": _compute_data_quality(session, chat=True), **_compute_measurement_structural(session)}
     # Same data and declarations as the previous quick diagnosis: the numbers
     # are identical (seeded bootstrap), so tell the model not to retell them.
-    key = json.dumps([session.get("dataset_id"), construct_dict, session.get("chat_structural_model") or {},
-                      sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {}],
-                     ensure_ascii=False, sort_keys=True, default=str)
+    key = _analysis_state_key(session)
     if session.get("last_full_pipeline_key") == key:
         result["repeat_note"] = ("資料與宣告和上一次快速診斷完全相同，結果也完全相同。不要重複整段報告：用一兩句說明結果跟上次一樣，"
                                  "再問使用者想深入哪一部分（例如 R 完整版驗證、負向路徑、共線性）。")
@@ -2420,10 +2503,13 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
     require_dq = _coerce_bool(args.get("require_data_quality_flag"), True)
 
     try:
+        chat_mode = _chat_assistant_request(request)
         result = optimize_unified(
             df=df, construct_dict=construct_dict, structural_model=structural_model,
             max_drop_ratio=max_drop_ratio, boot_iterations=boot_iterations,
             require_data_quality_flag=require_dq,
+            **({"merge_straightlining": True, "min_signals": int(session.get("dq_min_signals") or 2),
+                "time_column": session.get("dq_time_column")} if chat_mode else {}),
         )
     except Exception as e:
         return {"error": f"優化搜尋失敗：{e}"}
@@ -2843,6 +2929,101 @@ def _tool_exec_describe_sample(session: Dict, request: Request, args: dict) -> d
     return result
 
 
+def _tool_exec_check_data_quality(session: Dict, request: Request, args: dict) -> dict:
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案，請先請使用者上傳。"}
+    if not session.get("construct_dict"):
+        return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
+    if args.get("min_signals") is not None:
+        session["dq_min_signals"] = min(max(int(args["min_signals"]), 1), 3)
+    if args.get("time_column"):
+        col = str(args["time_column"]).strip()
+        if col not in df.columns:
+            return {"error": f"資料裡沒有「{col}」這個欄位，作答時間欄位沒有設定。"}
+        if pd.to_numeric(df[col], errors="coerce").notna().sum() == 0:
+            return {"error": f"「{col}」不是數字欄位，不能當作答時間。"}
+        session["dq_time_column"] = col
+    result = {"data_quality": _compute_data_quality(session, chat=True)}
+    session["last_pipeline_result"] = {**session.get("last_pipeline_result", {}), "data_quality": result["data_quality"]}
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_check_data_quality",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"min_signals": session.get("dq_min_signals") or 2, "time_column": session.get("dq_time_column")},
+        result_summary={k: v for k, v in result["data_quality"].items() if k != "respondents"},
+        is_exploratory=False,
+    )
+    return result
+
+
+def _tool_exec_exclude_respondents(session: Dict, request: Request, args: dict) -> dict:
+    """Quality-based exclusion. The uploaded data is kept (df_original) and
+    never modified; session["df"] becomes the data every later analysis
+    uses. Rows the quality check didn't flag can still be excluded, but that
+    step is logged as exploratory -- dropping unflagged respondents is how
+    significance gets manufactured."""
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案。"}
+    original = session.get("df_original")
+    if original is None:
+        original = df
+    excluded = list(session.get("excluded_respondents") or [])
+    rows = [int(r) for r in (args.get("rows") or [])]
+    if _coerce_bool(args.get("restore"), False):
+        keep_out = [e for e in excluded if rows and e["file_row"] not in rows]
+        restored = [e["file_row"] for e in excluded if e not in keep_out]
+        if not restored:
+            return {"error": "沒有可以加回的樣本（這些列目前沒有被排除）。"}
+        excluded = keep_out
+        action, is_exp = "restore", False
+    else:
+        if not rows:
+            return {"error": "沒有帶要排除的列號（rows）。"}
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            return {"error": "排除樣本一定要有理由（reason），請先問使用者排除的原因。"}
+        index_by_row = {_file_row_number(i): i for i in original.index}
+        unknown = [r for r in rows if r not in index_by_row]
+        if unknown:
+            return {"error": f"原始檔案裡沒有這些列：{unknown}（列號從 2 開始，第 1 列是欄位名稱）。"}
+        dq = _compute_data_quality({**session, "df": original}, chat=True)
+        flagged_rows = {d["file_row"] for d in dq.get("flagged_details") or []}
+        already = {e["file_row"] for e in excluded}
+        new_rows = [r for r in rows if r not in already]
+        if not new_rows:
+            return {"error": "這些列已經排除過了。"}
+        unflagged = [r for r in new_rows if r not in flagged_rows]
+        now = datetime.now(timezone.utc).isoformat()
+        after_decl = session.get("declaration_id") is not None
+        excluded += [{"file_row": r, "reason": reason, "excluded_at": now, "flagged_by_quality_check": r in flagged_rows,
+                      "after_declaration": after_decl} for r in new_rows]
+        action, is_exp = "exclude", bool(unflagged)
+    session["df_original"] = original
+    drop_idx = [i for i in original.index if _file_row_number(i) in {e["file_row"] for e in excluded}]
+    session["df"] = original.drop(index=drop_idx)
+    session["excluded_respondents"] = excluded
+    session.pop("last_r_composite_scores", None)  # computed on the old sample
+    result = {
+        "action": action,
+        "excluded_respondents": excluded,
+        "rows_now": int(len(session["df"])),
+        "rows_original": int(len(original)),
+    }
+    if action == "restore":
+        result["restored_rows"] = restored
+    elif unflagged:
+        result["warning"] = (f"第 {', '.join(map(str, unflagged))} 列沒有被作答品質檢查標記，排除它們沒有品質上的依據，"
+                             "這一步已標記為探索性；論文中必須說明。")
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_exclude_respondents",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"action": action, "rows": rows, "reason": args.get("reason")},
+        result_summary=result, is_exploratory=is_exp,
+    )
+    return result
+
+
 def _tool_exec_check_common_method_bias(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     if df is None:
@@ -2922,6 +3103,10 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
         return _tool_exec_run_ipma(session, request, args or {})
     if name == "describe_sample":
         return _tool_exec_describe_sample(session, request, args or {})
+    if name == "check_data_quality":
+        return _tool_exec_check_data_quality(session, request, args or {})
+    if name == "exclude_respondents":
+        return _tool_exec_exclude_respondents(session, request, args or {})
     if name == "check_common_method_bias":
         return _tool_exec_check_common_method_bias(session, request, args or {})
     return {"error": f"未知工具：{name}"}
@@ -3006,6 +3191,16 @@ def _summarize_pipeline_state(session: Dict) -> str:
     )
 
 
+def _analysis_state_key(session: Dict) -> str:
+    """Identifies the data + declarations an analysis ran on (excluded
+    respondents and data-quality settings included)."""
+    return json.dumps([session.get("dataset_id"), session.get("construct_dict") or {}, session.get("chat_structural_model") or {},
+                       sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {},
+                       [e["file_row"] for e in session.get("excluded_respondents") or []],
+                       session.get("dq_min_signals"), session.get("dq_time_column")],
+                      ensure_ascii=False, sort_keys=True, default=str)
+
+
 def _turn_state_note(session: Dict) -> str:
     """Facts the model can't see but keeps guessing about: whether any
     literature exists (it searched an empty library twice in one turn) and
@@ -3016,9 +3211,7 @@ def _turn_state_note(session: Dict) -> str:
         n_docs = len(audit_db.list_reference_documents(session["declaration_id"]))
         parts.append(f"已上傳參考文獻 {n_docs} 份" + ("（不要呼叫 search_reference_documents）" if n_docs == 0 else ""))
     if session.get("df") is not None:
-        key = json.dumps([session.get("dataset_id"), session.get("construct_dict") or {}, session.get("chat_structural_model") or {},
-                          sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {}],
-                         ensure_ascii=False, sort_keys=True, default=str)
+        key = _analysis_state_key(session)
         parts.append("目前的資料與宣告已經做過快速診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
                      else "目前的資料與宣告還沒做過快速診斷")
     return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
@@ -3744,7 +3937,10 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         "meta": {
             "filename": ((upload or {}).get("request_params") or {}).get("filename"),
             "rows": int(len(df)), "columns": int(len(df.columns)),
-            "dataset_hash": hashlib.sha256(df.to_csv(index=False).encode("utf-8")).hexdigest(),
+            # The hash identifies the uploaded data; exclusions are listed separately.
+            "dataset_hash": hashlib.sha256(_original_df(session).to_csv(index=False).encode("utf-8")).hexdigest(),
+            "rows_original": int(len(_original_df(session))),
+            "excluded": session.get("excluded_respondents") or [],
             "declaration_id": session.get("declaration_id"),
             "declaration_created_at": (declaration or {}).get("created_at"),
             "generated_at": report_export.utc_now_text(),
@@ -3757,7 +3953,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             "demographics": session.get("demographic_columns") or [],
             "expected_outcome": session.get("expected_outcome"),
         },
-        "data_quality": _compute_data_quality(session),
+        "data_quality": _compute_data_quality(session, chat=True),
         "measurement_before": measurement_before,
         "audit": [{"created_at": e["created_at"], "action": e["action"], "is_exploratory": e["is_exploratory"],
                    "request_params": e.get("request_params")} for e in audit],
@@ -3885,7 +4081,7 @@ async def export_package(request: Request, english: bool = False, files: Optiona
     audit_db.log_action(_resolve_user_id(request), "export_package", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, session["df"], english, chosen)),
+        content=await asyncio.to_thread(lambda: report_export.build_package_zip(bundle, _original_df(session), english, chosen)),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="analysis_package.zip"'},
     )
@@ -3900,7 +4096,7 @@ async def export_results(request: Request):
     audit_db.log_action(_resolve_user_id(request), "export_results", dataset_id=session.get("dataset_id"),
                         declaration_id=session.get("declaration_id"), is_exploratory=False)
     return Response(
-        content=await asyncio.to_thread(lambda: report_export.build_results_xlsx(bundle, session["df"])),
+        content=await asyncio.to_thread(lambda: report_export.build_results_xlsx(bundle, _original_df(session))),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="analysis_results.xlsx"'},
     )

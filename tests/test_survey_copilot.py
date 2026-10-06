@@ -2685,8 +2685,8 @@ class TestExports:
         wb = openpyxl.load_workbook(io.BytesIO(client.get("/export/results").content))
         assert wb.sheetnames[0] == "說明" and wb.active.title == "說明"
         header = [c.value for c in wb["原始資料"][1]]
-        assert header[:3] == ["原始檔案列號", "L1建議複查", "優化搜尋中被排除（路徑）"]
-        assert wb["原始資料"].freeze_panes == "D2"
+        assert header[:4] == ["原始檔案列號", "L1建議複查", "優化搜尋中被排除（路徑）", "依作答品質排除（理由）"]
+        assert wb["原始資料"].freeze_panes == "E2"
         assert [c.value for c in wb["題項清單"][1]][:3] == ["構面", "代碼", "題目"]
     def test_summary_counts_p_of_zero_as_significant(self):
         # Live: a path with p = 0 (no bootstrap draw on the other side of 0)
@@ -2992,3 +2992,60 @@ class TestEnglishItemListAndAudit:
         text = "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(z.read("Audit_Appendix_EN.pdf"))).pages)
         assert "Audit Trail Appendix" in text and "Timeline" in text and "Confirmatory" in text
         assert not re.search(r"驗證性|探索性|時間軸", text)
+
+
+
+class TestChatDataQualityAndExclusion:
+    def _session(self, df):
+        return {"df": df, "construct_dict": {"A": ["A1", "A2", "A3", "A4"], "B": ["B1", "B2", "B3", "B4"]}, "dataset_id": 7, "declaration_id": 3}
+
+    def _df(self):
+        rng = np.random.default_rng(5)
+        f = rng.normal(size=120)
+        df = pd.DataFrame({f"{c}{i}": np.clip(np.round(3 + f + rng.normal(scale=0.7, size=120)), 1, 5)
+                           for c in "AB" for i in range(1, 5)})
+        df.iloc[3] = 5  # straight-liner: every answer identical
+        return df
+
+    class Req:
+        headers = {"x-session-id": "dq"}
+        state = type("S", (), {})()
+
+    def test_merged_signals_and_flagged_details(self):
+        from app.stats_engine import detect_careless_responses
+        df = self._df()
+        merged = detect_careless_responses(df, self._session(df)["construct_dict"], merge_straightlining=True)
+        assert "straight_lining" in merged["signals_used"] and "low_irv" not in merged["signals_used"]
+        row = next(r for r in merged["respondents"] if r["index"] == 3)
+        assert row["all_identical"] and row["recommend_review"] and row["values"]["irv"] == 0
+        dq = main_module._compute_data_quality(self._session(df), chat=True)
+        assert {"file_row": 5, "signals": row["signals_triggered"], "all_identical": True, "values": row["values"]} in dq["flagged_details"]
+        llm = main_module._trim_tool_result_for_llm("run_full_pipeline", {"data_quality": dq})
+        assert llm["data_quality"]["flagged_details"] and isinstance(llm["data_quality"]["respondents"], str)
+
+    def test_exclusion_needs_a_reason_logs_unflagged_as_exploratory_and_restores(self):
+        df = self._df()
+        session = self._session(df)
+        ex = main_module._tool_exec_exclude_respondents
+        assert "error" in ex(session, self.Req(), {"rows": [5]})                     # no reason
+        assert "error" in ex(session, self.Req(), {"rows": [999], "reason": "x"})    # no such row
+        ok = ex(session, self.Req(), {"rows": [5], "reason": "整份答案相同"})
+        assert ok["rows_now"] == 119 and "warning" not in ok and len(session["df_original"]) == 120
+        unflagged = ex(session, self.Req(), {"rows": [20], "reason": "看起來怪"})
+        assert "warning" in unflagged and len(session["df"]) == 118
+        entries = audit_db.get_audit_history("dq", limit=10)
+        assert any(e["action"] == "chat_exclude_respondents" and e["is_exploratory"] for e in entries)
+        back = ex(session, self.Req(), {"restore": True})
+        assert back["rows_now"] == 120 and session["excluded_respondents"] == []
+
+    def test_exports_list_exclusions_and_keep_the_original_data(self, synthetic_df, construct_dict, structural_model):
+        import io, openpyxl, docx
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        key = next(k for k, v in main_module._inprocess_sessions.items() if v.get("df") is not None)
+        session = main_module._inprocess_sessions[key]
+        main_module._tool_exec_exclude_respondents(session, self.Req(), {"rows": [2, 3], "reason": "測試排除"})
+        wb = openpyxl.load_workbook(io.BytesIO(client.get("/export/results").content))
+        ws = wb["原始資料"]
+        assert ws.max_row - 1 == len(synthetic_df)  # the original data keeps every row
+        assert [ws.cell(r, 4).value for r in (2, 3, 4)] == ["測試排除", "測試排除", None]
+        assert wb["優化後資料"].max_row - 1 == len(synthetic_df) - 2

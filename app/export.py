@@ -128,8 +128,10 @@ SIGNAL_LABELS = {
     "low_irv": "各題答案幾乎沒有變化（個人作答變異 IRV 過低）",
     "long_string": "連續多題選同一個選項（long string）",
     "fast_response": "作答時間明顯短於其他人",
+    "straight_lining": "連續多題選同一個選項，或整份答案完全相同（作答變異過低與連續相同答案合併為一個訊號）",
 }
-SIGNAL_SHORT = {"mahalanobis": "多變量離群", "low_irv": "作答變異過低", "long_string": "連續相同答案", "fast_response": "作答過快"}
+SIGNAL_SHORT = {"mahalanobis": "多變量離群", "low_irv": "作答變異過低", "long_string": "連續相同答案", "fast_response": "作答過快",
+                "straight_lining": "直線作答"}
 
 
 def _hypotheses(bundle: Dict[str, Any]) -> List[Tuple[str, str]]:
@@ -333,9 +335,10 @@ WORDS_EN = {
 F2_EN = {"大": "large", "中": "medium", "小": "small", "無": "none"}
 STATUS_TEXT_EN = {"already_significant": "Already significant (not searched)", "success": "Significant after removal",
                   "failed": "Still not significant within the cap"}
-SIGNAL_SHORT_EN = {"mahalanobis": "Multivariate outlier", "low_irv": "Low response variability",
+SIGNAL_SHORT_EN = {"straight_lining": "Straight-lining", "mahalanobis": "Multivariate outlier", "low_irv": "Low response variability",
                    "long_string": "Long string", "fast_response": "Speeding"}
 SIGNAL_LABELS_EN = {
+    "straight_lining": "The same option for many consecutive items, or the same answer to every item (low variability and long string merged into one signal)",
     "mahalanobis": "Overall response pattern far from the rest (Mahalanobis distance)",
     "low_irv": "Almost no variation across items (low intra-individual response variability)",
     "long_string": "The same option chosen for many consecutive items",
@@ -367,6 +370,22 @@ def _sample_rows(bundle: Dict[str, Any], lang: str = "zh") -> Tuple[List[List[An
     return rows, unlabeled
 
 
+def _flagged_rows(dq: Dict[str, Any], lang: str = "zh") -> List[List[Any]]:
+    """[列號, 觸發的訊號, 離群距離, 最長連續相同, 作答標準差] for each flagged respondent."""
+    short = SIGNAL_SHORT_EN if lang == "en" else SIGNAL_SHORT
+    rows = []
+    for r in dq.get("respondents") or []:
+        if not r.get("recommend_review"):
+            continue
+        v = r.get("values") or {}
+        sig = [short.get(x, x) for x in r.get("signals_triggered") or []]
+        if r.get("all_identical"):
+            sig.insert(0, "All answers identical" if lang == "en" else "整份答案完全相同")
+        rows.append([_file_row(r["index"]), (", " if lang == "en" else "、").join(dict.fromkeys(sig)),
+                     _num(v.get("mahalanobis_d2"), 1), v.get("longest_run", "—"), _num(v.get("irv"), 2)])
+    return rows
+
+
 def _cmv_failures(cmv: Dict[str, Any]) -> List[Tuple[str, float]]:
     return [(c, v) for c, v in (cmv.get("full_collinearity_vif") or {}).items() if v >= 3.3]
 
@@ -378,8 +397,12 @@ def _summary_lines(bundle: Dict[str, Any], lang: str = "zh") -> List[str]:
     lines = [t(f"有效樣本 {meta.get('rows')} 筆，{n_c} 個構面。", f"{meta.get('rows')} valid responses, {n_c} constructs.")]
     if dq.get("total_respondents"):
         n = dq.get("flagged_count", 0)
-        lines.append(t(f"資料品質：{n} 筆樣本同時觸發多個品質訊號，列為建議複查（未刪除）。",
-                       f"Data quality: {n} respondents triggered several quality signals and are flagged for review (not removed)."))
+        lines.append(t(f"資料品質：{n} 筆樣本被列為建議複查。",
+                       f"Data quality: {n} respondents are flagged for review."))
+    excluded = meta.get("excluded") or []
+    if excluded:
+        lines.append(t(f"依作答品質排除 {len(excluded)} 筆樣本（原始 {meta.get('rows_original')} 筆，分析使用 {meta.get('rows')} 筆）；排除清單與理由見「資料品質」一節。",
+                       f"{len(excluded)} respondents were excluded on response quality ({meta.get('rows_original')} uploaded, {meta.get('rows')} analysed); see the data quality section for the list and reasons."))
     rel = (bundle.get("r_full") or {}).get("reliability") or {}
     if rel:
         ok = [c for c, v in rel.items() if _rel_ok(v)]
@@ -629,10 +652,21 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
         n_sig, need = len(dq.get("signals_used") or []), dq.get("min_signals_required")
         flagged, total = dq.get("flagged_count", 0), dq.get("total_respondents", 0)
         share = flagged / max(total or 1, 1)
-        b.append(("p", t(f"以 {n_sig} 種訊號檢查作答品質；同時符合 {need} 個以上訊號的樣本列為建議複查，"
-                         f"共 {flagged} / {total} 筆（{share:.1%}）。系統只標記、不刪除；名單見成果資料的「樣本品質」工作表。",
-                         f"Response quality was screened with {n_sig} signals; respondents meeting {need} or more were flagged for review: "
-                         f"{flagged} of {total} ({share:.1%}). They are flagged, not removed; the list is in the results workbook (「樣本品質」 sheet).")))
+        crit = dq.get("criteria") or {}
+        merged = crit.get("method") == "merged"
+        b.append(("p", t(f"以 {n_sig} 種獨立訊號檢查作答品質；同時符合 {need} 個以上訊號"
+                         + ("，或整份問卷答案完全相同" if merged else "") + f"的樣本列為建議複查，共 {flagged} / {total} 筆（{share:.1%}）。"
+                         "系統只標記；是否排除由研究者依作答品質決定。",
+                         f"Response quality was screened with {n_sig} independent signals; respondents meeting {need} or more"
+                         + (", or giving the same answer to every item," if merged else "") + f" were flagged for review: {flagged} of {total} ({share:.1%}). "
+                         "Flagging does not remove anyone; exclusion is the researcher's decision based on response quality.")))
+        if merged:
+            b.append(("note", t(f"判斷標準：多變量離群為 Mahalanobis D² > {crit.get('mahalanobis_threshold')}（χ² 臨界值，α = {crit.get('mahalanobis_alpha')}，{crit.get('n_items')} 題）；"
+                                f"直線作答為連續 {crit.get('long_string_threshold')} 題以上相同或整份答案相同"
+                                + (f"；作答過快依「{crit.get('time_column')}」欄位最快的 5%" if crit.get("time_column") else "") + "。",
+                                f"Criteria: multivariate outlier = Mahalanobis D² > {crit.get('mahalanobis_threshold')} (χ² critical value, α = {crit.get('mahalanobis_alpha')}, {crit.get('n_items')} items); "
+                                f"straight-lining = {crit.get('long_string_threshold')}+ identical consecutive answers or the same answer to every item"
+                                + (f"; speeding = fastest 5% on 「{crit.get('time_column')}」" if crit.get("time_column") else "") + ".")))
         counts = {s: sum(1 for r in dq.get("respondents") or [] if s in (r.get("signals_triggered") or [])) for s in dq.get("signals_used") or []}
         if counts:
             short, label = (SIGNAL_SHORT_EN, SIGNAL_LABELS_EN) if lang == "en" else (SIGNAL_SHORT, SIGNAL_LABELS)
@@ -640,6 +674,23 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                        [[short.get(s, s), label.get(s, s), n] for s, n in counts.items()],
                        note=t("單一訊號很常見（例如真心認同而連續選同一個選項），所以要同時觸發多個訊號才建議複查。",
                               "A single signal is common (e.g., genuinely choosing the same option throughout), so only respondents with several signals are flagged.")))
+        flagged_rows = _flagged_rows(dq, lang)
+        if flagged_rows:
+            shown = flagged_rows[:40]
+            b.append(T(t("建議複查的樣本", "Respondents flagged for review"),
+                       [t("原始檔案列號", "Row in file"), t("原因", "Reason"), t("離群距離 D²", "Mahalanobis D²"),
+                        t("最長連續相同題數", "Longest identical run"), t("作答標準差", "Response SD")], shown,
+                       note=(t(f"只列出前 40 筆，完整名單見成果資料的「樣本品質」工作表。", "First 40 shown; the full list is in the results workbook.")
+                             if len(flagged_rows) > 40 else None)))
+    excluded = meta.get("excluded") or []
+    if excluded:
+        b.append(T(t("依作答品質排除的樣本", "Respondents excluded on response quality"),
+                   [t("原始檔案列號", "Row in file"), t("理由", "Reason"), t("品質檢查是否標記", "Flagged by the check"), t("排除時間", "Excluded at"), t("相對宣告", "Relative to declaration")],
+                   [[e["file_row"], e.get("reason", ""), t("是", "Yes") if e.get("flagged_by_quality_check") else t("否", "No"),
+                     _short_time(e.get("excluded_at")), t("宣告後", "After") if e.get("after_declaration") else t("宣告前", "Before")] for e in excluded],
+                   flags={(i, 2) for i, e in enumerate(excluded) if not e.get("flagged_by_quality_check")},
+                   note=t(f"原始 {meta.get('rows_original')} 筆，排除後分析使用 {meta.get('rows')} 筆；原始資料沒有被修改。未被品質檢查標記的樣本若被排除（紅字），該步驟已在稽核紀錄中標記為探索性，論文中須說明。",
+                          f"{meta.get('rows_original')} uploaded, {meta.get('rows')} analysed after exclusion; the uploaded data was not modified. Excluding a respondent the check did not flag (red) is logged as exploratory and must be reported.")))
 
     # 3. measurement model
     b.append(("h1", t("測量模型（L2）", "Measurement model (L2)")))
@@ -1108,6 +1159,7 @@ ACTION_LABELS = {
     "chat_describe_sample": "樣本與題項描述", "chat_check_common_method_bias": "共同方法變異檢定",
     "chat_set_declaration": "更新研究設計宣告", "chat_search_reference_documents": "查詢參考文獻",
     "chat_rerun_optimization": "優化搜尋（L4）",
+    "chat_check_data_quality": "資料品質檢查（L1）", "chat_exclude_respondents": "依作答品質排除／加回樣本",
 }
 ACTION_LABELS_EN = {
     "upload": "Data upload", "declare": "Pre-registered design", "chat_message": "Chat",
@@ -1121,16 +1173,19 @@ ACTION_LABELS_EN = {
     "chat_describe_sample": "Sample and item descriptives", "chat_check_common_method_bias": "Common method variance check",
     "chat_set_declaration": "Declaration update", "chat_search_reference_documents": "Reference search",
     "chat_rerun_optimization": "Optimization search (L4)",
+    "chat_check_data_quality": "Data quality check (L1)", "chat_exclude_respondents": "Quality-based exclusion / restore",
 }
 PARAM_LABELS = {
     "filename": "檔名", "max_drop_ratio": "樣本排除上限", "boot_iterations": "bootstrap 次數",
     "require_data_quality_flag": "只排除 L1 標記的樣本", "target_construct": "目標構面", "min_signals": "最少訊號數",
     "time_column": "作答時間欄位", "user_note": "備註", "triggered_by": "觸發來源", "reason": "理由",
+    "rows": "列號", "action": "動作",
 }
 PARAM_LABELS_EN = {
     "filename": "file", "max_drop_ratio": "removal cap", "boot_iterations": "bootstrap samples",
     "require_data_quality_flag": "only L1-flagged respondents", "target_construct": "target construct", "min_signals": "minimum signals",
     "time_column": "time column", "user_note": "note", "triggered_by": "triggered by", "reason": "reason",
+    "rows": "rows", "action": "action",
 }
 
 
@@ -2013,8 +2068,8 @@ GUIDE = [
     ("題項清單", "每一題的代碼、負荷量、VIF、判定與建議", "決定下一版問卷要保留、修改或刪除哪些題目"),
     ("樣本品質", "觸發品質訊號的樣本（✓ 表示觸發）；黃底為建議複查", "回頭檢查可疑問卷"),
     ("樣本排除紀錄", "優化搜尋中每條路徑排除的樣本、Cook's D 與 L1 訊號", "說明探索性分析排除了誰"),
-    ("原始資料", "上傳時的資料（已排除有缺值的列），前三欄為標記；資料本身沒有修改", "追溯每一筆樣本"),
-    ("優化後資料", "刪除 Stage A 移除的題項欄位（只有刪過題時才會出現）", "以刪題後的題目重跑模型"),
+    ("原始資料", "上傳時的資料（已排除有缺值的列），前四欄為標記（含依作答品質排除）；資料本身沒有修改", "追溯每一筆樣本"),
+    ("優化後資料", "分析實際使用的資料：去掉依作答品質排除的樣本與 Stage A 移除的題項（有排除或刪題時才會出現）", "以相同資料重跑模型"),
     ("構面對照", "構面、題項欄位、反映性／形成性、所屬二階構面", "核對模型設定"),
     ("structural_model", "結構路徑（dependent → independent）", "與資料一起另存成 .xlsx，可重新上傳本系統或匯入 SmartPLS"),
 ]
@@ -2037,7 +2092,9 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
             excluded.setdefault(idx, []).append(e.get("path"))
 
     # Markers first, so they stay in view next to the row number (frozen).
+    quality_excluded = {e["file_row"]: e.get("reason", "") for e in bundle["meta"].get("excluded") or []}
     original = df.copy()
+    original.insert(0, "依作答品質排除（理由）", [quality_excluded.get(_file_row(idx), "") for idx in df.index])
     original.insert(0, "優化搜尋中被排除（路徑）", ["；".join(excluded.get(idx, [])) for idx in df.index])
     original.insert(0, "L1建議複查", ["是" if idx in flagged else "" for idx in df.index])
     original.insert(0, "原始檔案列號", [_file_row(idx) for idx in df.index])
@@ -2100,8 +2157,12 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
                      key=lambda r: (-r.get("signal_count", 0), _file_row(r["index"]) or 0))
     sheets.append(("樣本品質", pd.DataFrame([{
         "原始檔案列號": _file_row(r["index"]), "建議複查": "是" if r.get("recommend_review") else "",
+        "整份答案相同": "✓" if r.get("all_identical") else "",
         "訊號數": r.get("signal_count"),
         **{SIGNAL_SHORT.get(s, s): ("✓" if s in (r.get("signals_triggered") or []) else "") for s in signals},
+        "離群距離D²": (r.get("values") or {}).get("mahalanobis_d2"),
+        "最長連續相同題數": (r.get("values") or {}).get("longest_run"),
+        "作答標準差": (r.get("values") or {}).get("irv"),
     } for r in quality]) if quality else pd.DataFrame({"說明": ["沒有任何樣本觸發品質訊號"]})))
 
     exclusion_rows = []
@@ -2119,8 +2180,9 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
                    pd.DataFrame({"說明": ["沒有執行優化搜尋，或沒有任何路徑透過排除樣本達到顯著"]})))
     sheets.append(("原始資料", original))
     removed_items = {i for r in opt.get("removed_items") or [] for i in r["items"]}
-    if removed_items:
-        sheets.append(("優化後資料", df.drop(columns=sorted(removed_items))))
+    if removed_items or quality_excluded:
+        analysed = df[[(_file_row(i) not in quality_excluded) for i in df.index]]
+        sheets.append(("優化後資料", analysed.drop(columns=sorted(removed_items))))
     higher_order = model.get("higher_order") or {}
     construct_rows = [{
         "構面": c, "題數": len(items), "測量方式": "形成性" if c in (model.get("formative") or []) else "反映性",
@@ -2230,14 +2292,14 @@ def _style_workbook(wb, data_sheets: set) -> None:
         # Data sheets: the item wording is the column name -- keep columns
         # narrow and let the header wrap instead of 60-character-wide columns.
         ws.row_dimensions[1].height = 90 if is_data else 30
-        ws.freeze_panes = "D2" if ws.title == "原始資料" else ("B2" if ws.title in ("區別效度HTMT", "優化後資料") else "A2")
+        ws.freeze_panes = "E2" if ws.title == "原始資料" else ("B2" if ws.title in ("區別效度HTMT", "優化後資料") else "A2")
         if ws.max_row > 1:
             ws.auto_filter.ref = ws.dimensions
         for idx, col in enumerate(ws.iter_cols(min_row=1, max_row=min(ws.max_row, 400)), start=1):
             name = col[0].value
             longest = max(units(c.value) for c in col[1:]) if len(col) > 1 else 0
             if is_data:
-                width = 14 if idx > 3 or ws.title != "原始資料" else max(units(name) + 2, 10)
+                width = 14 if idx > 4 or ws.title != "原始資料" else max(units(name) + 2, 10)
             else:
                 width = min(max(longest, units(name), 6) + 3, 56)
             ws.column_dimensions[get_column_letter(idx)].width = width
@@ -2271,6 +2333,7 @@ def _style_workbook(wb, data_sheets: set) -> None:
         if ws.title == "原始資料":
             tint_rows("L1建議複查", lambda v: v == "是", fills["review"])
             tint_rows("優化搜尋中被排除（路徑）", lambda v: bool(v), fills["excluded"])
+            tint_rows("依作答品質排除（理由）", lambda v: bool(v), fills["excluded"])
         elif ws.title == "題項清單":
             tint_rows("判定", lambda v: isinstance(v, str) and v.startswith("保留・"), fills["review"])
             tint_rows("判定", lambda v: isinstance(v, str) and v.startswith(VERDICT_ATTENTION), fills["excluded"])

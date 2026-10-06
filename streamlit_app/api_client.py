@@ -743,3 +743,58 @@ def render_common_method_bias(result: Dict) -> None:
         with st.expander("各構面的完全共線性 VIF"):
             show_table([{"構面": c, "VIF": v, "結果": "通過" if v < 3.3 else "⚠️ ≥ 3.3"} for c, v in vifs.items()])
     st.caption(result.get("scores_note", ""))
+
+
+_DQ_SIGNAL_NAMES = {"mahalanobis": "多變量離群", "straight_lining": "直線作答", "fast_response": "作答過快",
+                    "low_irv": "作答變異過低", "long_string": "連續相同答案"}
+
+
+def render_data_quality(dq: Optional[Dict]) -> None:
+    """The 對話助手's data-quality block: figures, the criteria in one line,
+    and the flagged respondents (row in the file, reason, values) collapsed."""
+    if not dq:
+        return
+    if dq.get("error"):
+        st.warning(f"資料品質檢測失敗：{dq['error']}")
+        return
+    counts = dq.get("signal_counts") or {}
+    cols = st.columns(2 + len(counts))
+    cols[0].metric("總樣本", dq.get("total_respondents"))
+    cols[1].metric("建議複查", dq.get("flagged_count"))
+    for col, (sig, n) in zip(cols[2:], counts.items()):
+        col.metric(_DQ_SIGNAL_NAMES.get(sig, sig), n, help="觸發這個訊號的樣本數（單一訊號不代表要複查）")
+    crit = dq.get("criteria") or {}
+    if crit:
+        st.caption(
+            f"建議複查＝同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份答案完全相同（{dq.get('all_identical_count', 0)} 筆）。"
+            f"多變量離群：D² > {crit.get('mahalanobis_threshold')}；直線作答：連續 {crit.get('long_string_threshold')} 題以上相同"
+            + (f"；作答過快：「{crit.get('time_column')}」最快 5%" if crit.get("time_column") else "；未指定作答時間欄位")
+        )
+    details = dq.get("flagged_details") or []
+    if details:
+        with st.expander(f"建議複查的樣本（{len(details)} 筆）"):
+            show_table([{
+                "原始檔案列號": d["file_row"],
+                "原因": "、".join((["整份答案完全相同"] if d.get("all_identical") else [])
+                                  + [_DQ_SIGNAL_NAMES.get(x, x) for x in d.get("signals") or []]),
+                "離群距離 D²": (d.get("values") or {}).get("mahalanobis_d2"),
+                "最長連續相同題數": (d.get("values") or {}).get("longest_run"),
+                "作答標準差": (d.get("values") or {}).get("irv"),
+            } for d in details])
+            st.caption("要排除某些樣本，直接跟我說列號和理由（例如「排除第 34、46 列，整份答案相同」）；原始資料不會被修改。")
+    if dq.get("already_excluded"):
+        st.caption(f"目前已依作答品質排除 {len(dq['already_excluded'])} 筆，以上結果是排除後的資料。")
+
+
+def render_exclusion(result: Dict) -> None:
+    excluded = result.get("excluded_respondents") or []
+    if result.get("action") == "restore":
+        st.success(f"已加回第 {', '.join(map(str, result.get('restored_rows') or []))} 列；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。")
+    else:
+        st.success(f"已排除 {len(excluded)} 筆；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。原始資料沒有被修改。")
+    if result.get("warning"):
+        st.warning(result["warning"])
+    if excluded:
+        with st.expander(f"已排除的樣本（{len(excluded)} 筆）"):
+            show_table([{"原始檔案列號": e["file_row"], "理由": e.get("reason"),
+                         "品質檢查是否標記": "是" if e.get("flagged_by_quality_check") else "⚠️ 否"} for e in excluded])
