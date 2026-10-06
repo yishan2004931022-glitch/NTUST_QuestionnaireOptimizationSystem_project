@@ -1,0 +1,19 @@
+# Public HTTPS URL through a Cloudflare quick tunnel, for a server that sits
+# behind NAT (e.g. the lab VM). The tunnel connects outward, so nothing has
+# to be opened on the host or the lab gateway.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml logs tunnel | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | tail -1
+#
+# A quick tunnel gets a new random URL every time this container starts.
+# To update the app without changing the URL, rebuild only the app:
+#   docker compose up -d --build api frontend-streamlit
+
+services:
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: survey-copilot-tunnel
+    restart: unless-stopped
+    depends_on:
+      - frontend-streamlit
+    command: tunnel --no-autoupdate --url http://frontend-streamlit:8501
