@@ -1715,6 +1715,10 @@ CHAT_SYSTEM_PROMPT = (
     "偏態、峰度只是描述，PLS-SEM 不要求常態分配，不要因為非常態就說資料有問題。"
     "(e) 共同方法變異呼叫 check_common_method_bias：Harman 第一因子 < 50% 只是最基本的檢查、通過也不代表沒有 CMV；"
     "完全共線性 VIF ≥ 3.3 的構面要照實說可能受共同方法變異或構面之間高度相關影響，並說明可以在論文中如何處理（例如事前程序控制、討論限制），不要說成資料無效。"
+    "(h) 品質可疑的樣本要不要複查，只能依作答品質本身決定；不能說「如果路徑不顯著，可以檢查／排除這些樣本」，"
+    "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料。"
+    "(g) 使用者只是說明預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
+    "要分析時（例如使用者說「開始分析」）才執行。工具結果有 repeat_note 時照它的說明簡短回覆，不要重寫一次完整報告。"
     "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
     "說明區別效度時以 HTMT 為主，Fornell-Larcker 是較舊、較寬鬆的補充判準。"
 )
@@ -1769,7 +1773,9 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "run_full_pipeline",
-            "description": "對目前已上傳的資料與已宣告的構面/結構模型，依序執行 L1 資料品質檢測、L2 測量模型信效度診斷、L3 結構路徑顯著性分析並回傳結果。",
+            "description": "對目前已上傳的資料與已宣告的構面/結構模型，依序執行 L1 資料品質檢測、L2 測量模型信效度診斷、L3 結構路徑顯著性分析並回傳結果。"
+                           "只在使用者要求分析（例如「開始分析」「幫我診斷」），或宣告剛改變、需要重新分析時呼叫；"
+                           "使用者只是說明預期結果、構面意義或研究背景時不要呼叫（用 set_declaration 記下即可）。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -2336,6 +2342,15 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
 
     result = {"data_quality": _compute_data_quality(session), **_compute_measurement_structural(session)}
+    # Same data and declarations as the previous quick diagnosis: the numbers
+    # are identical (seeded bootstrap), so tell the model not to retell them.
+    key = json.dumps([session.get("dataset_id"), construct_dict, session.get("chat_structural_model") or {},
+                      sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {}],
+                     ensure_ascii=False, sort_keys=True, default=str)
+    if session.get("last_full_pipeline_key") == key:
+        result["repeat_note"] = ("資料與宣告和上一次快速診斷完全相同，結果也完全相同。不要重複整段報告：用一兩句說明結果跟上次一樣，"
+                                 "再問使用者想深入哪一部分（例如 R 完整版驗證、負向路徑、共線性）。")
+    session["last_full_pipeline_key"] = key
     session["last_pipeline_result"] = result
 
     audit_db.log_action(
@@ -2991,15 +3006,39 @@ def _summarize_pipeline_state(session: Dict) -> str:
     )
 
 
-def _build_llm_messages(history: List[Dict], session: Dict) -> List[Dict]:
+def _turn_state_note(session: Dict) -> str:
+    """Facts the model can't see but keeps guessing about: whether any
+    literature exists (it searched an empty library twice in one turn) and
+    whether the current data + declarations were already diagnosed (it reran
+    the same analysis when the user only stated an expectation)."""
+    parts = []
+    if session.get("declaration_id") is not None:
+        n_docs = len(audit_db.list_reference_documents(session["declaration_id"]))
+        parts.append(f"已上傳參考文獻 {n_docs} 份" + ("（不要呼叫 search_reference_documents）" if n_docs == 0 else ""))
+    if session.get("df") is not None:
+        key = json.dumps([session.get("dataset_id"), session.get("construct_dict") or {}, session.get("chat_structural_model") or {},
+                          sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {}],
+                         ensure_ascii=False, sort_keys=True, default=str)
+        parts.append("目前的資料與宣告已經做過快速診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
+                     else "目前的資料與宣告還沒做過快速診斷")
+    return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
+
+
+def _build_llm_messages(history: List[Dict], session: Dict, state_note: bool = False) -> List[Dict]:
     """What actually gets sent to the LLM for this turn -- the stored
     session history itself is never truncated (it's still the full record
-    for /chat/history and audit purposes), only this outgoing view is."""
+    for /chat/history and audit purposes), only this outgoing view is. The
+    latest user message gets a one-line state note in front (outgoing view
+    only, never stored)."""
     if len(history) <= MAX_RAW_CHAT_TURNS:
-        return history
-    kept = history[-MAX_RAW_CHAT_TURNS:]
-    summary = _summarize_pipeline_state(session)
-    return ([{"role": "user", "content": summary}] if summary else []) + kept
+        out = list(history)
+    else:
+        summary = _summarize_pipeline_state(session)
+        out = ([{"role": "user", "content": summary}] if summary else []) + history[-MAX_RAW_CHAT_TURNS:]
+    note = _turn_state_note(session) if state_note else ""
+    if note and out and out[-1].get("role") == "user" and isinstance(out[-1].get("content"), str):
+        out[-1] = {**out[-1], "content": note + out[-1]["content"]}
+    return out
 
 
 def _friendly_llm_error(exc: Exception) -> str:
@@ -3215,7 +3254,7 @@ async def chat(request: Request, body: ChatInput):
 
     try:
         reply, tool_results = await _call_llm_chat(
-            provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session),
+            provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session, state_note=True),
             temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
             base_url=base_url, session=session, request=request,
         )

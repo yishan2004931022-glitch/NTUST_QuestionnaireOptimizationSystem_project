@@ -350,13 +350,15 @@ def _render_tool_call(name: str, result: dict) -> None:
         if result.get("fast_engine_note"):
             st.info(f"ℹ️ {result['fast_engine_note']}")
         if name == "run_full_pipeline":
+            if result.get("repeat_note"):
+                st.caption("ℹ️ 資料與宣告和上一次快速診斷相同，結果也相同。")
             render_data_quality_caption(result.get("data_quality"))
             if result.get("measurement"):
                 st.markdown("**測量模型（L2）**")
-                render_measurement(result["measurement"])
+                render_measurement(result["measurement"], compact=True)
             if result.get("structural"):
                 st.markdown("**結構模型（L3）**")
-                render_structural(result["structural"])
+                render_structural(result["structural"], compact=True)
         elif name == "rerun_optimization":
             if result.get("audit_entry_id"):
                 st.caption(f"審計紀錄 #{result['audit_entry_id']}")

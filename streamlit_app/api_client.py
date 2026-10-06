@@ -381,8 +381,9 @@ def render_optimize_result(result: Dict, show_raw: bool = True) -> None:
             st.json(result)
 
 
-def render_measurement(measurement: Dict) -> None:
-    """Render a run_full_pipeline()/analyze-measurement-shaped L2 result."""
+def render_measurement(measurement: Dict, compact: bool = False) -> None:
+    """Render a run_full_pipeline()/analyze-measurement-shaped L2 result.
+    compact (the chat page): figures stay visible, the table is collapsed."""
     summary = measurement.get("summary", {})
     cols = st.columns(3)
     cols[0].metric("構面數", summary.get("latent_constructs"))
@@ -397,14 +398,24 @@ def render_measurement(measurement: Dict) -> None:
             "AVE": conv.get("AVE"), "AVE 狀態": conv.get("AVE_status", "—"),
             "CR": conv.get("CR"), "CR 狀態": conv.get("CR_status", "—"),
         })
-    show_table(rows)
+    if not compact:
+        show_table(rows)
+        if measurement.get("low_loading_flags"):
+            st.warning("低 loading 題項（<0.7）：" + "；".join(f"{f['construct']}: {', '.join(f['items'])}" for f in measurement["low_loading_flags"]))
+        return
+    with st.expander("各構面信效度（α／AVE／CR）"):
+        show_table([{"構面": r["構面"], "α": r["α"], "AVE": r["AVE"], "CR": r["CR"],
+                     "判定": "✅ 全部達標" if all("通過" in str(r[k]) for k in ("α 狀態", "AVE 狀態", "CR 狀態")) else "⚠️ 有未達標"}
+                    for r in rows])
+    flags = measurement.get("low_loading_flags") or []
+    if flags:
+        items = [it.split(" - ", 1)[-1] for f in flags for it in f["items"]]
+        st.caption(f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：" + "；".join(items))
 
-    if measurement.get("low_loading_flags"):
-        st.warning("低 loading 題項（<0.7）：" + "；".join(f"{f['construct']}: {', '.join(f['items'])}" for f in measurement["low_loading_flags"]))
 
-
-def render_structural(structural: Optional[Dict]) -> None:
-    """Render a run_full_pipeline()-shaped L3 result (or its skip/block/error states)."""
+def render_structural(structural: Optional[Dict], compact: bool = False) -> None:
+    """Render a run_full_pipeline()-shaped L3 result (or its skip/block/error states).
+    compact (the chat page): summary figures, tables collapsed."""
     if not structural:
         return
     if structural.get("skipped"):
@@ -424,7 +435,22 @@ def render_structural(structural: Optional[Dict]) -> None:
         }
         for r in structural.get("bootstrapping", [])
     ]
-    show_table(rows)
+    if compact:
+        paths = structural.get("bootstrapping", [])
+        sig = [r for r in paths if r.get("significant")]
+        neg = [r for r in sig if (r.get("beta") or 0) < 0]
+        high_vif = [r for r in structural.get("vif", []) if (r.get("VIF") or 0) > 3.3]
+        cols = st.columns(4)
+        cols[0].metric("顯著路徑", f"{len(sig)}/{len(paths)}")
+        cols[1].metric("顯著但為負向", len(neg))
+        cols[2].metric("VIF > 3.3", len(high_vif))
+        r2 = structural.get("r_squared", [])
+        cols[3].metric("R²", "、".join(f"{r.get('R2'):.2f}" for r in r2 if r.get("R2") is not None) or "—",
+                       help="、".join(f"{r.get('dependent')}：{r.get('R2')}" for r in r2))
+        with st.expander("路徑係數（快速版，論文數字以 R 完整版為準）"):
+            show_table(rows)
+    else:
+        show_table(rows)
 
     if structural.get("vif"):
         with st.expander("VIF（共線性）／R²（解釋力）"):

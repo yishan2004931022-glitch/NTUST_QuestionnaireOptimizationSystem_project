@@ -318,9 +318,14 @@ def calc_bootstrapping(
     structural_model: Dict[str, List[str]],
     iterations: int = 500,
     df_override: Optional[pd.DataFrame] = None,
+    seed: int = 123,
 ) -> List[dict]:
-    """PLS-SEM style bootstrapping for path significance."""
+    """PLS-SEM style bootstrapping for path significance. Resampling uses a
+    fixed seed (the R engine uses seed = 123 too), so the same data and model
+    always give the same p values -- unseeded, asking for the same quick
+    diagnosis twice gave p = 0.012 and then 0.030 for one path."""
     base_df = df_override if df_override is not None else df
+    rng = np.random.default_rng(seed)
 
     # Build latent scores
     latent = pd.DataFrame({c: base_df[items].mean(axis=1) for c, items in construct_dict.items() if all(i in base_df.columns for i in items)})
@@ -345,7 +350,7 @@ def calc_bootstrapping(
 
         boot_betas = {i: [] for i in valid_indeps}
         for _ in range(iterations):
-            idx = np.random.choice(latent_std.index, size=len(latent_std), replace=True)
+            idx = rng.choice(latent_std.index, size=len(latent_std), replace=True)
             try:
                 m = sm.OLS(latent_std.loc[idx, dep], latent_std.loc[idx, valid_indeps]).fit()
                 for i in valid_indeps:
