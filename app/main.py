@@ -42,6 +42,10 @@ from app.stats_engine import (
     calc_deleted_alpha,
     calc_composite_score,
     calc_reverse_item_flags,
+    describe_sample,
+    describe_items,
+    common_method_bias,
+    fornell_larcker,
     calc_item_stems,
     calc_total_effects,
     calc_ipma,
@@ -1700,6 +1704,13 @@ CHAT_SYSTEM_PROMPT = (
     "另外：(a) p 值落在 0.04–0.06 之間（或 p 值與 95% 信賴區間的判斷不一致）時，要提醒這是邊界結果、換一次抽樣就可能改變，不要說得很肯定；"
     "(b) 工具結果裡有 model_notes 時，要把這次實際估計的模型設定（例如包含了哪個二階構面、哪些構面以形成性估計、結構路徑怎麼改）告訴使用者；"
     "(c) rerun_optimization 的結果要照 summary 裡的分類講，原本就顯著的路徑沒有被重新估計。"
+    "(d) 樣本基本資料與題項描述統計呼叫 describe_sample；人口統計類別在沒有 value_labels 時只是數字代碼，"
+    "不能自己猜「1 是男性」這類意義，要請使用者說明代碼，說明後帶上 value_labels 再呼叫一次。"
+    "偏態、峰度只是描述，PLS-SEM 不要求常態分配，不要因為非常態就說資料有問題。"
+    "(e) 共同方法變異呼叫 check_common_method_bias：Harman 第一因子 < 50% 只是最基本的檢查、通過也不代表沒有 CMV；"
+    "完全共線性 VIF ≥ 3.3 的構面要照實說可能受共同方法變異或構面之間高度相關影響，並說明可以在論文中如何處理（例如事前程序控制、討論限制），不要說成資料無效。"
+    "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
+    "說明區別效度時以 HTMT 為主，Fornell-Larcker 是較舊、較寬鬆的補充判準。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1855,6 +1866,38 @@ CHAT_TOOLS_OPENAI = [
                 },
                 "required": ["target_construct"],
             },
+        },
+    },
+]
+
+CHAT_TOOLS_OPENAI += [
+    {
+        "type": "function",
+        "function": {
+            "name": "describe_sample",
+            "description": "產生樣本基本資料表（每個人口統計欄位各類別的人數與百分比）與題項描述統計（平均數、標準差、最小最大值、偏態、峰度）。"
+                           "使用者問樣本組成、樣本特性、受訪者背景、題項平均數或常態性時呼叫。"
+                           "人口統計欄位通常以數字代碼儲存（例如性別 1、2）：使用者說明代碼意義時（例如「性別 1=男 2=女」），"
+                           "把對照放進 value_labels，系統會記住並用在之後的表格與成果報告。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "value_labels": {
+                        "type": "object",
+                        "description": "選填。欄位名稱 -> { 代碼: 類別名稱 }，例如 {\"性別\": {\"1\": \"男\", \"2\": \"女\"}}。欄位名稱必須是資料裡的人口統計欄位；只帶使用者實際說過的對照，不要自己猜代碼意義。",
+                        "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}},
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_common_method_bias",
+            "description": "檢定共同方法變異（CMV）：Harman 單因子檢定（第一個未轉軸因子解釋的變異 < 50% 為通過）與 Kock 完全共線性 VIF（每個構面 < 3.3 為通過，PLS-SEM 的標準做法）。"
+                           "使用者問共同方法變異、共同方法偏誤、CMB、單一來源偏誤時呼叫。最近一次 R 完整版驗證的構面分數存在時會用它，否則用題項平均分數。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
 ]
@@ -2684,6 +2727,11 @@ def _tool_exec_run_seminr_validation(
         is_exploratory=False,
     )
     trimmed = _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
+    scores = result.get("composite_scores") or {}
+    ave = {c: v.get("ave") for c, v in (result.get("reliability") or {}).items() if c not in (formative_constructs or set())}
+    if scores and ave:
+        trimmed["fornell_larcker"] = fornell_larcker(scores, ave)
+        session["last_r_composite_scores"] = scores
     # Declarations persist across turns, so an analysis asked about one thing
     # (e.g. a formative construct) can silently include a second-order
     # construct declared earlier. Spell out the model actually estimated.
@@ -2734,6 +2782,59 @@ def _substitute_higher_order(
             sm[dv] = kept + [name]
             changes.append(f"{'、'.join(replaced)} → {dv} 改為 {name} → {dv}")
     return sm, changes
+
+
+def _tool_exec_describe_sample(session: Dict, request: Request, args: dict) -> dict:
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案，請先請使用者上傳。"}
+    demographics = session.get("demographic_columns") or []
+    new_labels = args.get("value_labels") or {}
+    unknown = [c for c in new_labels if c not in demographics]
+    if unknown:
+        return {"error": f"{'、'.join(unknown)} 不是這份資料的人口統計欄位（目前的人口統計欄位：{'、'.join(demographics) or '無'}），代碼對照沒有儲存。"}
+    labels = {**(session.get("value_labels") or {})}
+    for col, mapping in new_labels.items():
+        labels[col] = {**labels.get(col, {}), **{str(k): str(v) for k, v in (mapping or {}).items()}}
+    session["value_labels"] = labels
+    result = {
+        "sample_profile": describe_sample(df, demographics, labels),
+        "item_descriptives": describe_items(df, session.get("construct_dict") or {}),
+        "n": int(len(df)),
+    }
+    unlabeled = [c for c, rows in result["sample_profile"].items() if any(r.get("label") is None and r["value"] != "mean_sd" for r in rows)]
+    if unlabeled:
+        result["unlabeled_note"] = f"{'、'.join(unlabeled)} 只有數字代碼、沒有類別名稱；請使用者說明代碼意義（例如「性別 1=男 2=女」）後再帶 value_labels 呼叫。"
+    if not demographics:
+        result["note"] = "這份資料沒有偵測到人口統計欄位，只能提供題項描述統計。"
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_describe_sample",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"value_labels": new_labels or None}, result_summary={"sample_profile": result["sample_profile"]},
+        is_exploratory=False,
+    )
+    return result
+
+
+def _tool_exec_check_common_method_bias(session: Dict, request: Request, args: dict) -> dict:
+    df = session.get("df")
+    if df is None:
+        return {"error": "使用者還沒有上傳資料檔案，請先請使用者上傳。"}
+    construct_dict = {c: items for c, items in (session.get("construct_dict") or {}).items() if len(items) >= 2}
+    if len(construct_dict) < 2:
+        return {"error": "至少需要兩個構面才能做共同方法變異檢定，請先完成構面宣告。"}
+    try:
+        result = common_method_bias(df, construct_dict, session.get("last_r_composite_scores"))
+    except Exception as e:
+        return {"error": f"共同方法變異檢定失敗：{e}"}
+    result["scores_note"] = ("構面分數來自最近一次 R 完整版驗證（PLS 權重）。" if result["scores_source"] == "pls"
+                             else "構面分數用題項平均（還沒跑過 R 完整版驗證）；跑過之後再檢定會改用 PLS 構面分數。")
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_check_common_method_bias",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={}, result_summary=result, is_exploratory=False,
+    )
+    return result
 
 
 def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
@@ -2792,6 +2893,10 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
         return _tool_exec_run_seminr_validation(session, request, args or {})
     if name == "run_ipma":
         return _tool_exec_run_ipma(session, request, args or {})
+    if name == "describe_sample":
+        return _tool_exec_describe_sample(session, request, args or {})
+    if name == "check_common_method_bias":
+        return _tool_exec_check_common_method_bias(session, request, args or {})
     return {"error": f"未知工具：{name}"}
 
 
@@ -3608,6 +3713,9 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         "citations": _cited_passages(audit),
         # What the chat page showed (saved through /ui-state), for 對話紀錄.pdf.
         "transcript": (session.get("ui_state") or {}).get("turns") or [],
+        "value_labels": session.get("value_labels") or {},
+        "sample_profile": describe_sample(df, session.get("demographic_columns") or [], session.get("value_labels")),
+        "item_descriptives": describe_items(df, latent),
         "reference_documents": audit_db.list_reference_documents(session["declaration_id"]) if session.get("declaration_id") else [],
         "advanced": {
             "mediation": ((latest("chat_run_seminr_validation", "mediation") or {}).get("result_summary") or {}).get("mediation"),
@@ -3647,6 +3755,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
                 "r_paths": r.get("paths") or {},
                 "r_model_notes": r.get("model_notes") or [],
                 "r_bootstrap": SEMINR_BOOTSTRAP_DEFAULT,
+                "fornell_larcker": r.get("fornell_larcker"),
                 "htmt_rows": (
                     [(a, b, v) for a, cols in htmt.items() for b, v in cols.items()] if htmt
                     else [(f["pair"][0], f["pair"][1], f["htmt"]) for f in r.get("htmt_flagged") or []]
@@ -3665,6 +3774,13 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
                 if not after.get("error"):
                     bundle["r_after_paths"] = after.get("paths") or {}
                     bundle["r_after_reliability"] = (after["_full"].get("reliability") or {})
+    # Common method variance on the PLS scores of this R run when there is one.
+    scores = (bundle.get("r_full") or {}).get("composite_scores") or session.get("last_r_composite_scores")
+    if len(latent) >= 2:
+        try:
+            bundle["cmv"] = common_method_bias(df, latent, scores)
+        except Exception as e:
+            bundle["cmv"] = {"error": str(e)}
     return bundle
 
 

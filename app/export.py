@@ -341,6 +341,25 @@ def _w(word: str, lang: str) -> str:
     return WORDS_EN.get(word, word) if lang == "en" else word
 
 
+def _sample_rows(bundle: Dict[str, Any], lang: str = "zh") -> Tuple[List[List[Any]], bool]:
+    """[變項, 類別, 人數, 百分比] rows, and whether any category is only a code."""
+    rows, unlabeled = [], False
+    for col, cats in (bundle.get("sample_profile") or {}).items():
+        for i, c in enumerate(cats):
+            if c["value"] == "mean_sd":
+                rows.append([col, "M ± SD" if lang == "en" else "平均數 ± 標準差", c["n"], c["label"]])
+                continue
+            if c.get("label") is None:
+                unlabeled = True
+            label = c.get("label") or (f"code {c['value']}" if lang == "en" else f"代碼 {c['value']}")
+            rows.append([col if i == 0 else "", label, c["n"], f"{c['pct']:.1f}%"])
+    return rows, unlabeled
+
+
+def _cmv_failures(cmv: Dict[str, Any]) -> List[Tuple[str, float]]:
+    return [(c, v) for c, v in (cmv.get("full_collinearity_vif") or {}).items() if v >= 3.3]
+
+
 def _summary_lines(bundle: Dict[str, Any], lang: str = "zh") -> List[str]:
     t = _tr(lang)
     meta, dq = bundle["meta"], bundle.get("data_quality") or {}
@@ -355,6 +374,15 @@ def _summary_lines(bundle: Dict[str, Any], lang: str = "zh") -> List[str]:
         ok = [c for c, v in rel.items() if _rel_ok(v)]
         lines.append(t(f"測量模型：{len(ok)} / {len(rel)} 個構面的 CR ≥ 0.70 且 AVE ≥ 0.50。",
                        f"Measurement model: {len(ok)} of {len(rel)} constructs meet CR ≥ 0.70 and AVE ≥ 0.50."))
+    cmv = bundle.get("cmv") or {}
+    if cmv.get("harman_first_factor_pct") is not None:
+        fails = _cmv_failures(cmv)
+        pct = cmv["harman_first_factor_pct"]
+        lines.append(t(f"共同方法變異：Harman 第一因子 {pct:.1f}%（{'< 50%' if cmv.get('harman_ok') else '≥ 50%'}）；"
+                       + ("完全共線性 VIF 皆 < 3.3。" if not fails else f"{len(fails)} 個構面的完全共線性 VIF ≥ 3.3（{'、'.join(c for c, _ in fails)}）。"),
+                       f"Common method variance: Harman's first factor {pct:.1f}% ({'< 50%' if cmv.get('harman_ok') else '≥ 50%'}); "
+                       + ("all full collinearity VIFs < 3.3." if not fails else
+                          f"full collinearity VIF ≥ 3.3 for {len(fails)} construct{'s' if len(fails) > 1 else ''} ({', '.join(c for c, _ in fails)}).")))
     over = [(a, b, v) for a, b, v in _all_htmt(bundle) if v >= 0.90]
     if over:
         lines.append(t("區別效度：" + "、".join(f"{a} 與 {b}（HTMT {v:.3f}）" for a, b, v in over) + " 超過 0.90，兩個構面可能測到相近的概念。",
@@ -419,6 +447,16 @@ def _action_lines(bundle: Dict[str, Any], lang: str = "zh") -> List[str]:
                      + " 超過 3.3。這些前因彼此相關，個別路徑係數（特別是方向相反或不顯著的）需要保守解讀。",
                      "Collinearity: among the predictors of " + ", ".join(dvs) + ", " + ", ".join(f"{iv} (VIF {v:.2f})" for _, iv, v in vifs)
                      + " exceed 3.3. These predictors are correlated, so interpret individual path coefficients (especially reversed or non-significant ones) cautiously."))
+    cmv = bundle.get("cmv") or {}
+    fails = _cmv_failures(cmv)
+    if fails or (cmv and cmv.get("harman_ok") is False):
+        lst = _join([f"{c}（{v:.2f}）" if lang != "en" else f"{c} ({v:.2f})" for c, v in fails], lang)
+        out.append(t("共同方法變異：" + (f"完全共線性 VIF ≥ 3.3 的構面有 {lst}；" if fails else "")
+                     + ("Harman 第一因子 ≥ 50%；" if cmv.get("harman_ok") is False else "")
+                     + "可能受共同方法變異或構面之間高度相關影響。在論文的限制中說明，並描述收集資料時採取的程序控制（例如匿名作答、題目順序隨機）。",
+                     "Common method variance: " + (f"full collinearity VIF ≥ 3.3 for {lst}; " if fails else "")
+                     + ("Harman's first factor ≥ 50%; " if cmv.get("harman_ok") is False else "")
+                     + "results may be affected by common method variance or highly correlated constructs. Discuss it as a limitation and describe procedural remedies used during data collection (e.g., anonymity, randomized item order)."))
     paths = bundle.get("r_paths") or {}
     neg = [p for p, v in paths.items() if v.get("p_value") is not None and v["p_value"] < 0.05 and (v.get("beta") or 0) < 0]
     if neg:
@@ -542,6 +580,35 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
     if extras:
         b.append(T(t("其他模型設定", "Other model settings"), [t("設定", "Setting"), t("內容", "Value")], extras))
 
+    # sample and item descriptives
+    sample_rows, unlabeled = _sample_rows(bundle, lang)
+    descriptives = bundle.get("item_descriptives") or []
+    if sample_rows or descriptives:
+        b.append(("h1", t("樣本與題項描述", "Sample and item descriptives")))
+    if sample_rows:
+        b.append(T(t(f"樣本基本資料（N = {meta.get('rows')}）", f"Sample profile (N = {meta.get('rows')})"),
+                   [t("變項", "Variable"), t("類別", "Category"), t("人數", "n"), t("百分比", "%")], sample_rows,
+                   note=(t("類別只有數字代碼時，在對話中告訴助手代碼意義（例如「性別 1=男 2=女」），重新產生報告即會顯示類別名稱。",
+                           "Categories shown as codes have no labels yet; tell the chat assistant what the codes mean (e.g., 1 = male, 2 = female) and regenerate the report.")
+                         if unlabeled else None)))
+    if descriptives:
+        codes = _item_codes(model["constructs"])
+        rows, flags, last = [], set(), None
+        for r in descriptives:
+            i = len(rows)
+            rows.append([r["construct"] if r["construct"] != last else "", codes.get(r["item"], r["item"]),
+                         _num(r["mean"], 2), _num(r["sd"], 2), _num(r["skewness"], 2), _num(r["kurtosis"], 2)])
+            last = r["construct"]
+            if abs(r["skewness"]) > 2:
+                flags.add((i, 4))
+            if abs(r["kurtosis"]) > 7:
+                flags.add((i, 5))
+        b.append(T(t("題項描述統計", "Item descriptive statistics"),
+                   [t("構面", "Construct"), t("代碼", "Code"), t("平均數", "M"), t("標準差", "SD"), t("偏態", "Skewness"), t("峰度", "Kurtosis")],
+                   rows, flags=flags,
+                   note=t("題目文字見測量模型的負荷量表。偏態絕對值 > 2 或峰度絕對值 > 7 為明顯非常態（紅字）；PLS-SEM 不要求常態分配，僅供描述。",
+                          "Item wording is in the loading table of the measurement model. |Skewness| > 2 or |kurtosis| > 7 indicates marked non-normality (red); PLS-SEM does not assume normality, so this is descriptive only.")))
+
     # 2. data quality
     b.append(("h1", t("資料品質（L1）", "Data quality (L1)")))
     dq = bundle.get("data_quality") or {}
@@ -625,6 +692,39 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                      _w(_sig(v.get("p_value")), lang)] for k, v in weights.items()],
                    note=t("形成性構面以權重顯著性與題項 VIF（< 3.3）判斷；權重不顯著的題項應優先依理論定義決定是否保留。",
                           "Formative constructs are judged by weight significance and item VIF (< 3.3); keep or drop non-significant indicators based on the construct's theoretical definition.")))
+
+    fl = bundle.get("fornell_larcker") or {}
+    if fl.get("matrix") and len(fl["constructs"]) <= 12:
+        cons = fl["constructs"]
+        bad = {(a, b2) for a, b2, _ in fl.get("violations") or []}
+        rows, flags = [], set()
+        for i, a in enumerate(cons):
+            row = [a]
+            for j, c in enumerate(cons):
+                v = fl["matrix"][a].get(c) if j <= i else None
+                row.append("" if v is None else _num(v))
+                if (a, c) in bad or (c, a) in bad:
+                    flags.add((i, j + 1))
+            rows.append(row)
+        b.append(T(t("區別效度（Fornell-Larcker 準則）", "Discriminant validity (Fornell-Larcker criterion)"), [t("構面", "Construct")] + cons, rows, flags=flags,
+                   note=t("對角線為 √AVE，須大於同列與同欄的構面相關係數；紅字為未通過。HTMT 為目前建議的判準，此表為補充。",
+                          "Diagonal: √AVE, which should exceed the construct's correlations in its row and column; violations in red. HTMT is the currently recommended criterion; this table is supplementary.")))
+    cmv = bundle.get("cmv") or {}
+    if cmv.get("harman_first_factor_pct") is not None:
+        pct = cmv["harman_first_factor_pct"]
+        rows = [[t("Harman 單因子：第一因子解釋變異", "Harman's single factor: variance explained by the first factor"),
+                 f"{pct:.2f}%", "< 50%", _w("達標" if cmv.get("harman_ok") else "未達", lang)]]
+        flags = set() if cmv.get("harman_ok") else {(0, 1)}
+        for c, v in (cmv.get("full_collinearity_vif") or {}).items():
+            rows.append([t(f"完全共線性 VIF：{c}", f"Full collinearity VIF: {c}"), _num(v, 2), "< 3.3", _w("達標" if v < 3.3 else "未達", lang)])
+            if v >= 3.3:
+                flags.add((len(rows) - 1, 1))
+        source = (t("構面分數為 R/seminr 的 PLS 分數", "construct scores are R/seminr PLS scores") if cmv.get("scores_source") == "pls"
+                  else t("構面分數為題項平均", "construct scores are item means"))
+        b.append(T(t("共同方法變異檢定", "Common method variance"), [t("檢定", "Test"), t("數值", "Value"), t("判準", "Criterion"), t("結果", "Result")],
+                   rows, flags=flags,
+                   note=t(f"Harman 單因子以未轉軸主成分估計；完全共線性 VIF 依 Kock（2015），{source}。兩者都只是統計上的事後檢查，不能完全排除共同方法變異。",
+                          f"Harman's test uses unrotated principal components; full collinearity VIF follows Kock (2015), {source}. Both are post-hoc statistical checks and cannot rule out common method variance entirely.")))
 
     # 4. structural model
     b.append(("h1", t("結構模型（L3）", "Structural model (L3)")))
@@ -819,6 +919,19 @@ def _range(vals: List[float], lang: str = "zh") -> str:
 def _results_sentences(bundle: Dict[str, Any], lang: str = "zh") -> List[Tuple[str, List[str]]]:
     t = _tr(lang)
     out = []
+    profile = bundle.get("sample_profile") or {}
+    labeled = {col: cats for col, cats in profile.items() if cats and all(c.get("label") for c in cats if c["value"] != "mean_sd")
+               and cats[0]["value"] != "mean_sd"}
+    n = bundle["meta"].get("rows")
+    if profile:
+        parts = []
+        for col, cats in labeled.items():
+            top = max(cats, key=lambda c: c["n"])
+            parts.append(t(f"{col}以{top['label']}居多（{top['pct']:.1f}%）", f"most respondents were {top['label']} in {col} ({top['pct']:.1f}%)"))
+        out.append((t("樣本描述", "Sample"), [
+            t(f"本研究有效樣本 {n} 份" + ("；" + "，".join(parts) + "。" if parts else "。"),
+              f"The study had {n} valid responses" + ("; " + "; ".join(parts) + "." if parts else "."))
+        ]))
     r_full = bundle.get("r_full") or {}
     formative = set(bundle["model"].get("formative") or [])
     rel = {c: v for c, v in (r_full.get("reliability") or {}).items() if c not in formative}
@@ -859,6 +972,23 @@ def _results_sentences(bundle: Dict[str, Any], lang: str = "zh") -> List[Tuple[s
                               "; " + ", ".join(f"{a} and {c} ({v:.3f})" for a, c, v in over)
                               + (" exceeded 0.85 but stayed below the lenient 0.90 threshold, so discriminant validity is acceptable." if lenient
                                  else " exceeded the 0.85 threshold, so discriminant validity is questionable."))))
+        fl = bundle.get("fornell_larcker") or {}
+        if fl.get("matrix"):
+            lines.append(t("Fornell-Larcker 準則：" + ("各構面的 √AVE 皆大於其與其他構面的相關係數，亦支持區別效度。" if not fl.get("violations")
+                                                    else "部分構面的 √AVE 未大於其與其他構面的相關係數（" + "、".join(f"{a}與{c}" for a, c, _ in fl["violations"]) + "）。"),
+                           "Fornell-Larcker criterion: " + ("each construct's √AVE exceeded its correlations with the other constructs, also supporting discriminant validity." if not fl.get("violations")
+                                                            else "√AVE did not exceed the inter-construct correlation for " + ", ".join(f"{a} and {c}" for a, c, _ in fl["violations"]) + ".")))
+        cmv = bundle.get("cmv") or {}
+        if cmv.get("harman_first_factor_pct") is not None:
+            pct, fails = cmv["harman_first_factor_pct"], _cmv_failures(cmv)
+            vifs = list((cmv.get("full_collinearity_vif") or {}).values())
+            rng = _range(vifs, lang) if vifs else "—"
+            lines.append(t(f"共同方法變異方面，Harman 單因子檢定的第一個因子解釋 {pct:.2f}% 的變異（{'低於' if cmv.get('harman_ok') else '高於'} 50%）；"
+                           f"完全共線性 VIF 介於 {rng}" + ("，皆低於 3.3，顯示共同方法變異不嚴重。" if not fails else
+                                                       "，其中" + "、".join(c for c, _ in fails) + " 高於 3.3，可能存在共同方法變異的疑慮。"),
+                           f"For common method variance, the first factor in Harman's single-factor test explained {pct:.2f}% of the variance ({'below' if cmv.get('harman_ok') else 'above'} 50%); "
+                           f"full collinearity VIFs ranged from {rng}" + (", all below 3.3, suggesting common method variance is not a serious concern." if not fails else
+                                                                           "; " + ", ".join(c for c, _ in fails) + " exceeded 3.3, so common method variance may be a concern.")))
         out.append((t("測量模型", "Measurement model"), lines))
     paths = bundle.get("r_paths") or {}
     if paths:
@@ -947,6 +1077,7 @@ ACTION_LABELS = {
     "export_report_seminr_optimized": "匯出時的 R 重算（刪題後模型）",
     "export_report": "匯出分析報告", "export_results": "匯出成果資料", "export_package": "匯出全部成果",
     "analyze_data_quality": "資料品質（L1）", "analyze_measurement": "測量模型（L2）",
+    "chat_describe_sample": "樣本與題項描述", "chat_check_common_method_bias": "共同方法變異檢定",
 }
 PARAM_LABELS = {
     "filename": "檔名", "max_drop_ratio": "樣本排除上限", "boot_iterations": "bootstrap 次數",
@@ -1042,6 +1173,7 @@ TOOL_LABELS = {
     "rerun_optimization": "優化搜尋（L4，探索性）", "search_reference_documents": "查詢參考文獻",
     "run_seminr_validation": "R 完整版驗證", "run_ipma": "IPMA",
     "analyze_data_quality": "資料品質（L1）", "analyze_measurement_structural": "測量與結構模型（L2–L3）",
+    "describe_sample": "樣本與題項描述", "check_common_method_bias": "共同方法變異檢定",
 }
 _CITE = re.compile(r"\[(R\d+(?:\s*[,，、]\s*R\d+)*)\]")
 
@@ -1122,7 +1254,7 @@ def _is_numeric_cell(v: Any) -> bool:
     if text.startswith("< ") or text.startswith("["):
         return True
     try:
-        float(text.replace(",", ""))
+        float(text.replace(",", "").rstrip("%"))
         return True
     except ValueError:
         return False
@@ -1800,9 +1932,13 @@ XL_EXCLUDED = "FBE3E1"   # excluded in the search / removed or to delete
 XL_FLAG = "FBE3E1"       # a value that misses its threshold
 
 GUIDE = [
+    ("樣本基本資料", "每個人口統計變項各類別的人數與百分比", "論文第四章的樣本描述表"),
+    ("題項描述統計", "每題的平均數、標準差、最小最大值、偏態、峰度", "題項描述與常態性說明"),
     ("假設檢定", "每條路徑的 β、t、p、95% CI、f² 與是否支持（R/seminr）", "撰寫結果章節、自行排版論文表格"),
     ("信效度", "各構面的 α、ρA、CR、AVE 與判定", "測量模型表格"),
     ("區別效度HTMT", "構面兩兩之間的 HTMT（下三角矩陣），≥ 0.85 以紅底標示", "區別效度表格"),
+    ("Fornell-Larcker", "√AVE（對角線）與構面相關係數，未通過以紅底標示", "部分老師要求的區別效度補充判準"),
+    ("共同方法變異", "Harman 單因子與 Kock 完全共線性 VIF", "回應審查者對單一來源問卷的質疑"),
     ("解釋力與預測力", "R²、調整後 R²、Q²predict", "結構模型表格"),
     ("題項清單", "每一題的代碼、負荷量、VIF、判定與建議", "決定下一版問卷要保留、修改或刪除哪些題目"),
     ("樣本品質", "觸發品質訊號的樣本（✓ 表示觸發）；黃底為建議複查", "回頭檢查可疑問卷"),
@@ -1837,6 +1973,15 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
     original.insert(0, "原始檔案列號", [_file_row(idx) for idx in df.index])
 
     sheets: List[Tuple[str, pd.DataFrame]] = []
+    sample_rows, _ = _sample_rows(bundle)
+    if sample_rows:
+        sheets.append(("樣本基本資料", pd.DataFrame(sample_rows, columns=["變項", "類別", "人數", "百分比"])))
+    if bundle.get("item_descriptives"):
+        codes = _item_codes(model["constructs"])
+        sheets.append(("題項描述統計", pd.DataFrame([{
+            "構面": r["construct"], "代碼": codes.get(r["item"], r["item"]), "題目": _item_label(r["item"]), "N": r["n"],
+            "平均數": r["mean"], "標準差": r["sd"], "最小值": r["min"], "最大值": r["max"], "偏態": r["skewness"], "峰度": r["kurtosis"],
+        } for r in bundle["item_descriptives"]])))
     if r_paths:
         rows = []
         for h, p in _hypotheses(bundle):
@@ -1858,6 +2003,18 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
         sheets.append(("區別效度HTMT", pd.DataFrame(
             [{"構面": a, **{c: (_htmt_value(pairs, a, c) if j < i else None) for j, c in enumerate(order[:-1])}}
              for i, a in enumerate(order) if i > 0])))
+    fl = bundle.get("fornell_larcker") or {}
+    if fl.get("matrix"):
+        cons = fl["constructs"]
+        sheets.append(("Fornell-Larcker", pd.DataFrame(
+            [{"構面": a, **{c: (fl["matrix"][a].get(c) if j <= i else None) for j, c in enumerate(cons)}} for i, a in enumerate(cons)])))
+    cmv = bundle.get("cmv") or {}
+    if cmv.get("harman_first_factor_pct") is not None:
+        rows = [{"檢定": "Harman 單因子：第一因子解釋變異（%）", "數值": cmv["harman_first_factor_pct"], "判準": "< 50",
+                 "結果": "通過" if cmv.get("harman_ok") else "未通過"}]
+        rows += [{"檢定": f"完全共線性 VIF：{c}", "數值": v, "判準": "< 3.3", "結果": "通過" if v < 3.3 else "未通過"}
+                 for c, v in (cmv.get("full_collinearity_vif") or {}).items()]
+        sheets.append(("共同方法變異", pd.DataFrame(rows)))
     r2 = r_full.get("r_squared") or {}
     if r2:
         q2 = _q2_by_construct(bundle)
@@ -2060,6 +2217,19 @@ def _style_workbook(wb, data_sheets: set) -> None:
         elif ws.title == "區別效度HTMT":
             for col in header[1:]:
                 flag_cells(col, lambda v: isinstance(v, (int, float)) and v >= 0.85)
+        elif ws.title == "題項描述統計":
+            flag_cells("偏態", lambda v: isinstance(v, (int, float)) and abs(v) > 2)
+            flag_cells("峰度", lambda v: isinstance(v, (int, float)) and abs(v) > 7)
+        elif ws.title == "共同方法變異":
+            flag_cells("結果", lambda v: v == "未通過")
+        elif ws.title == "Fornell-Larcker":
+            # an off-diagonal correlation at or above either construct's √AVE
+            diag = {ws.cell(r, 1).value: ws.cell(r, r).value for r in range(2, ws.max_row + 1)}
+            for r in range(2, ws.max_row + 1):
+                for j in range(2, r):
+                    v, a, b = ws.cell(r, j).value, ws.cell(r, 1).value, header[j - 1]
+                    if isinstance(v, (int, float)) and abs(v) >= min(diag.get(a) or 9, diag.get(b) or 9):
+                        ws.cell(r, j).fill, ws.cell(r, j).font = fills["flag"], flag_font
 
 
 # ─── public builders ──────────────────────────────────────────────────

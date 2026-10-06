@@ -170,6 +170,7 @@
 | **稽核紀錄附錄（.pdf，橫式）** | 時間軸（上傳、宣告、第一個探索性步驟）；每一步的時間、動作、驗證性／探索性（探索性以淡黃底標示）、可讀的內容摘要（例如「樣本排除上限 5%；bootstrap 次數：300」） |
 | **對話紀錄（.pdf）** | 對話助手的完整討論（依前端畫面存下的內容，`/ui-state`）：提問以淡色底標示；回覆保留粗體、列表與表格，LaTeX 數學符號轉成一般文字（→、β、R²），emoji 移除；每則回覆下方列出執行的分析、失敗的工具，以及引用的文獻段落與頁碼（依首次出現編號） |
 | **英文版分析報告（Analysis_Report_EN.docx／.pdf）** | 勾選「同時產生英文版分析報告」才產生（`GET /export/package?english=true`）。與中文版同一份程式、同樣的表格與判斷，只有文字是英文（含 Table／Figure／Note／Page）；構面名稱、題目文字、模型說明等使用者輸入的內容維持原文 |
+| **樣本與題項描述、CMV、Fornell-Larcker** | 對話工具 `describe_sample`（樣本基本資料表：各人口統計類別人數與百分比；題項描述統計：平均數、標準差、偏態、峰度。使用者說明代碼意義時帶 `value_labels`，存在 session 供報告使用）與 `check_common_method_bias`（Harman 單因子 < 50%、Kock 完全共線性 VIF < 3.3；有 R 構面分數時用 PLS 分數）；Fornell-Larcker 附在 `run_seminr_validation` 結果。報告新增「樣本與題項描述」一節，FL 與 CMV 表放在測量模型；Excel 新增 樣本基本資料／題項描述統計／Fornell-Larcker／共同方法變異 四張工作表 |
 
 - 報告的 R 數字以目前的宣告與資料重算（稽核 `export_report_seminr`；有刪題時另跑一次刪題後模型 `export_report_seminr_optimized`）；每次匯出也記一筆 `export_package` 等紀錄。
 - 原始資料永遠不覆蓋；探索性結果一律另外標示。PDF 中文字型：Docker 用 `fonts-wqy-zenhei`，macOS 用 Arial Unicode，可用 `PDF_FONT_PATH` 指定。

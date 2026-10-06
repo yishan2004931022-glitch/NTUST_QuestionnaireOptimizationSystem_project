@@ -1179,3 +1179,119 @@ def render_diagram_png(dot_source: str) -> bytes:
     """Render DOT source to PNG bytes. Requires the `dot` binary (graphviz apt package)."""
     import graphviz
     return graphviz.Source(dot_source).pipe(format="png")
+
+
+# ─────────────────────────────────────────────
+# Descriptives, common method bias, Fornell-Larcker
+# (the tables a thesis results chapter usually opens with)
+# ─────────────────────────────────────────────
+
+def describe_sample(df: pd.DataFrame, demographic_columns: List[str],
+                    value_labels: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, List[dict]]:
+    """Counts and percentages per category of each demographic column.
+    Survey data usually stores categories as codes (性別 1 / 2); value_labels
+    ({"性別": {"1": "男", "2": "女"}}) adds the names the researcher gave."""
+    out: Dict[str, List[dict]] = {}
+    labels = value_labels or {}
+    for col in demographic_columns:
+        if col not in df.columns:
+            continue
+        series = df[col].dropna()
+        total = len(series)
+        if total == 0:
+            continue
+        counts = series.value_counts()
+        if series.nunique() > 20 and pd.api.types.is_numeric_dtype(series):
+            # A continuous variable (e.g. age in years): summarize instead of listing every value.
+            out[col] = [{"value": "mean_sd", "label": f"{series.mean():.2f} ± {series.std():.2f}", "n": total, "pct": None}]
+            continue
+        try:
+            ordered = sorted(counts.index, key=lambda v: float(v))
+        except (TypeError, ValueError):
+            ordered = sorted(counts.index, key=str)
+        col_labels = {str(k): v for k, v in (labels.get(col) or {}).items()}
+        rows = []
+        for v in ordered:
+            key = str(int(v)) if isinstance(v, (float, np.floating)) and float(v).is_integer() else str(v)
+            rows.append({"value": key, "label": col_labels.get(key), "n": int(counts[v]),
+                         "pct": round(float(counts[v]) / total * 100, 1)})
+        out[col] = rows
+    return out
+
+
+def describe_items(df: pd.DataFrame, construct_dict: Dict[str, List[str]]) -> List[dict]:
+    """Mean, SD, range, skewness and (excess) kurtosis per item -- the same
+    bias-corrected statistics SPSS reports. |skew| > 2 or |kurtosis| > 7
+    marks a strongly non-normal item (West, Finch & Curran, 1995); PLS-SEM
+    doesn't assume normality, so this is descriptive only."""
+    rows = []
+    for construct, items in construct_dict.items():
+        if len(items) < 2:
+            continue
+        for item in items:
+            if item not in df.columns:
+                continue
+            x = pd.to_numeric(df[item], errors="coerce").dropna()
+            if x.empty:
+                continue
+            skew, kurt = float(x.skew()), float(x.kurt())
+            rows.append({"construct": construct, "item": item, "n": int(len(x)), "mean": float(x.mean()),
+                         "sd": float(x.std()), "min": float(x.min()), "max": float(x.max()),
+                         "skewness": skew, "kurtosis": kurt,
+                         "non_normal": bool(abs(skew) > 2 or abs(kurt) > 7)})
+    return rows
+
+
+def _construct_scores(df: pd.DataFrame, construct_dict: Dict[str, List[str]],
+                      composite_scores: Optional[Dict[str, List[float]]] = None) -> pd.DataFrame:
+    """PLS composite scores from R when given, else item means."""
+    latent = {c: items for c, items in construct_dict.items() if len(items) >= 2}
+    if composite_scores:
+        usable = {c: v for c, v in composite_scores.items() if c in latent and len(v) == len(df)}
+        if len(usable) == len(latent):
+            return pd.DataFrame(usable)
+    return pd.DataFrame({c: df[items].apply(pd.to_numeric, errors="coerce").mean(axis=1) for c, items in latent.items()})
+
+
+def common_method_bias(df: pd.DataFrame, construct_dict: Dict[str, List[str]],
+                       composite_scores: Optional[Dict[str, List[float]]] = None) -> dict:
+    """Two standard checks for common method variance in single-source
+    survey data:
+    - Harman's single-factor test: share of total item variance captured by
+      the first unrotated factor (principal components); < 50% passes.
+    - Kock's (2015) full collinearity test: each construct regressed on all
+      the others; every VIF < 3.3 passes. This is the PLS-SEM standard."""
+    items = [i for c, its in construct_dict.items() if len(its) >= 2 for i in its if i in df.columns]
+    data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    eig = np.sort(np.linalg.eigvalsh(np.corrcoef(data.values, rowvar=False)))[::-1]
+    first_pct = float(eig[0] / eig.sum() * 100)
+    scores = _construct_scores(df, construct_dict, composite_scores).dropna()
+    vifs: Dict[str, float] = {}
+    if scores.shape[1] >= 2:
+        for c in scores.columns:
+            others = sm.add_constant(scores.drop(columns=[c]))
+            r2 = sm.OLS(scores[c], others).fit().rsquared
+            vifs[c] = float(1 / (1 - r2)) if r2 < 1 else float("inf")
+    return {
+        "harman_first_factor_pct": round(first_pct, 2),
+        "harman_ok": first_pct < 50,
+        "full_collinearity_vif": {c: round(v, 3) for c, v in vifs.items()},
+        "full_collinearity_ok": all(v < 3.3 for v in vifs.values()),
+        "scores_source": "pls" if composite_scores and len(composite_scores) else "item_mean",
+        "n_items": len(items),
+    }
+
+
+def fornell_larcker(composite_scores: Dict[str, List[float]], ave: Dict[str, float]) -> dict:
+    """Fornell-Larcker criterion: √AVE of each construct (diagonal) should
+    exceed its correlations with every other construct. HTMT is the
+    recommended test today; this is reported because many advisors still ask."""
+    cons = [c for c in composite_scores if ave.get(c) is not None]
+    if len(cons) < 2:
+        return {"constructs": cons, "matrix": {}, "violations": []}
+    corr = pd.DataFrame({c: composite_scores[c] for c in cons}).corr()
+    matrix = {a: {b: (round(float(np.sqrt(ave[a])), 3) if a == b else round(float(corr.loc[a, b]), 3))
+                  for b in cons[: i + 1]} for i, a in enumerate(cons)}
+    violations = [(a, b, round(float(corr.loc[a, b]), 3)) for i, a in enumerate(cons) for b in cons[:i]
+                  if abs(corr.loc[a, b]) >= min(np.sqrt(ave[a]), np.sqrt(ave[b]))]
+    return {"constructs": cons, "matrix": matrix, "violations": violations}

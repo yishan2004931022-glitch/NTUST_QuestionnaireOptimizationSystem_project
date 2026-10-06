@@ -473,6 +473,16 @@ def render_seminr_validation(result: Dict) -> None:
             show_table([{"配對": " / ".join(f["pair"]), "HTMT": f["htmt"]} for f in result["htmt_flagged"]])
             st.caption(result.get("note", ""))
 
+    fl = result.get("fornell_larcker") or {}
+    if fl.get("matrix"):
+        with st.expander("Fornell-Larcker 準則（補充判準）"):
+            cons = fl["constructs"]
+            show_table([{"構面": a, **{b: fl["matrix"][a].get(b) for b in cons}} for a in cons])
+            st.caption("對角線為 √AVE，須大於同列、同欄的相關係數。"
+                       + ("全部構面都通過。" if not fl.get("violations") else
+                          "未通過：" + "、".join(f"{a}／{b}（r = {r}）" for a, b, r in fl["violations"]) + "。")
+                       + "區別效度以 HTMT 為主，這是較舊、較寬鬆的補充判準。")
+
     if result.get("f_squared"):
         with st.expander("f²（效果量）"):
             rows = [
@@ -666,3 +676,44 @@ def delete_reference_document(document_id: int) -> Dict[str, Any]:
     except requests.RequestException as e:
         return {"__error__": True, "detail": f"連不到後端服務：{e}"}
     return _handle(resp)
+
+
+def render_sample_description(result: Dict) -> None:
+    """describe_sample: sample profile (counts / %) and item descriptives."""
+    profile = result.get("sample_profile") or {}
+    if profile:
+        st.markdown(f"**樣本基本資料**（N = {result.get('n')}）")
+        rows = []
+        for col, cats in profile.items():
+            for i, c in enumerate(cats):
+                if c["value"] == "mean_sd":
+                    rows.append({"變項": col, "類別": "平均數 ± 標準差", "人數": c["n"], "百分比": c["label"]})
+                    continue
+                rows.append({"變項": col if i == 0 else "", "類別": c["label"] or f"代碼 {c['value']}",
+                             "人數": c["n"], "百分比": f"{c['pct']:.1f}%"})
+        show_table(rows)
+    if result.get("unlabeled_note"):
+        st.caption("ℹ️ 類別只有數字代碼時，直接告訴我代碼的意思（例如「性別 1=男 2=女」），表格和成果報告就會顯示名稱。")
+    items = result.get("item_descriptives") or []
+    if items:
+        with st.expander(f"題項描述統計（{len(items)} 題）"):
+            show_table([{"構面": r["construct"], "題目": r["item"].split(" - ", 1)[-1], "平均數": round(r["mean"], 2),
+                         "標準差": round(r["sd"], 2), "偏態": round(r["skewness"], 2), "峰度": round(r["kurtosis"], 2),
+                         "非常態": "⚠️" if r["non_normal"] else ""} for r in items])
+            st.caption("偏態絕對值 > 2 或峰度絕對值 > 7 視為明顯非常態；PLS-SEM 不要求常態分配，僅供描述。")
+
+
+def render_common_method_bias(result: Dict) -> None:
+    c1, c2 = st.columns(2)
+    c1.metric("Harman 第一因子解釋變異", f"{result.get('harman_first_factor_pct')}%",
+              "通過（< 50%）" if result.get("harman_ok") else "未通過（≥ 50%）",
+              delta_color="normal" if result.get("harman_ok") else "inverse")
+    vifs = result.get("full_collinearity_vif") or {}
+    over = [c for c, v in vifs.items() if v >= 3.3]
+    c2.metric("完全共線性 VIF 最大值", f"{max(vifs.values()):.2f}" if vifs else "—",
+              "通過（全部 < 3.3）" if not over else f"{len(over)} 個構面 ≥ 3.3",
+              delta_color="normal" if not over else "inverse")
+    if vifs:
+        with st.expander("各構面的完全共線性 VIF"):
+            show_table([{"構面": c, "VIF": v, "結果": "通過" if v < 3.3 else "⚠️ ≥ 3.3"} for c, v in vifs.items()])
+    st.caption(result.get("scores_note", ""))

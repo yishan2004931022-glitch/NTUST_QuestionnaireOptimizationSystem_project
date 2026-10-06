@@ -22,7 +22,8 @@ import streamlit as st
 from api_client import (
     collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error, list_reference_documents,
     post_file, post_json, put_json,
-    render_data_quality_caption, render_ipma, render_measurement, render_optimize_result, render_reply_with_citations,
+    render_common_method_bias, render_data_quality_caption, render_ipma, render_measurement, render_optimize_result,
+    render_reply_with_citations, render_sample_description,
     render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
 
@@ -335,6 +336,10 @@ def _render_tool_call(name: str, result: dict) -> None:
             render_seminr_validation(result)
         elif name == "run_ipma":
             render_ipma(result)
+        elif name == "describe_sample":
+            render_sample_description(result)
+        elif name == "check_common_method_bias":
+            render_common_method_bias(result)
 
 
 if not st.session_state[turns_key]:

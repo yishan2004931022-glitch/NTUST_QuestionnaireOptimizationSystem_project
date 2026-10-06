@@ -2625,7 +2625,7 @@ class TestExports:
         assert r.status_code == 200
         d = docx.Document(io.BytesIO(r.content))
         headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
-        assert "4. 結構模型（L3）" in headings and any(h.endswith("優化搜尋（L4，探索性）") for h in headings)
+        assert any(h.endswith(". 結構模型（L3）") for h in headings) and any(h.endswith("優化搜尋（L4，探索性）") for h in headings)
         # Optional sections that are absent leave no gap in the numbering.
         numbers = [int(h.split(".")[0]) for h in headings if h[:1].isdigit()]
         assert numbers == list(range(1, len(numbers) + 1))
@@ -2855,7 +2855,7 @@ class TestEnglishReport:
         d = docx.Document(io.BytesIO(z.read("Analysis_Report_EN.docx")))
         headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
         numbered = [h for h in headings if h[:1].isdigit()]
-        assert "4. Structural model (L3)" in numbered
+        assert any(h.endswith(". Structural model (L3)") for h in numbered)
         assert [int(h.split(".")[0]) for h in numbered] == list(range(1, len(numbered) + 1))
         assert not any(re.search(r"[\u4e00-\u9fff]", h) for h in numbered), "section headings must be English"
         cells = [c.text for t in d.tables for row in t.rows for c in row.cells]
@@ -2868,3 +2868,79 @@ class TestEnglishReport:
         bundle = {"meta": {"rows": 10}, "model": {"constructs": {}}, "r_paths": {"A → B": {"beta": 0.7, "p_value": 0.0}}}
         lines = export._summary_lines(bundle, "en")
         assert any("1 of 1 paths are significant" in line for line in lines)
+
+
+class TestDescriptivesAndCMV:
+    def test_sample_profile_with_and_without_labels(self):
+        from app.stats_engine import describe_sample
+        df = pd.DataFrame({"性別": [1, 1, 2, 1], "年齡": [25.0, 31.0, 40.0, 22.0]})
+        out = describe_sample(df, ["性別", "不存在"], {"性別": {"1": "男"}})
+        assert set(out) == {"性別"}
+        assert out["性別"] == [{"value": "1", "label": "男", "n": 3, "pct": 75.0}, {"value": "2", "label": None, "n": 1, "pct": 25.0}]
+        many = pd.DataFrame({"年齡": np.arange(18, 60)})
+        assert describe_sample(many, ["年齡"])["年齡"][0]["value"] == "mean_sd"  # continuous: summarized
+
+    def test_item_descriptives_flag_non_normal(self, synthetic_df, construct_dict):
+        from app.stats_engine import describe_items
+        df = synthetic_df.copy()
+        df["TR1"] = [0] * 115 + [50] * 5  # extreme skew
+        rows = {r["item"]: r for r in describe_items(df, construct_dict)}
+        assert len(rows) == 12 and rows["TR1"]["non_normal"] and not rows["TR2"]["non_normal"]
+        assert abs(rows["TR2"]["mean"] - df["TR2"].mean()) < 1e-9
+
+    def test_common_method_bias_detects_a_single_factor(self, construct_dict):
+        from app.stats_engine import common_method_bias
+        rng = np.random.default_rng(0)
+        g = rng.normal(size=300)  # one method factor behind every item
+        df = pd.DataFrame({i: g + rng.normal(scale=0.3, size=300) for items in construct_dict.values() for i in items})
+        bad = common_method_bias(df, construct_dict)
+        assert not bad["harman_ok"] and not bad["full_collinearity_ok"] and bad["scores_source"] == "item_mean"
+
+    def test_common_method_bias_passes_independent_constructs(self, construct_dict):
+        from app.stats_engine import common_method_bias
+        rng = np.random.default_rng(1)
+        df = pd.DataFrame({i: f + rng.normal(scale=0.5, size=300)
+                           for items in construct_dict.values() for f in [rng.normal(size=300)] for i in items})
+        ok = common_method_bias(df, construct_dict)
+        assert ok["harman_ok"] and ok["full_collinearity_ok"]
+
+    def test_fornell_larcker_flags_correlation_above_sqrt_ave(self):
+        from app.stats_engine import fornell_larcker
+        a = list(np.linspace(0, 1, 50))
+        fl = fornell_larcker({"A": a, "B": a, "C": a[::-1]}, {"A": 0.81, "B": 0.64, "C": 0.7})
+        assert fl["matrix"]["A"]["A"] == 0.9 and fl["matrix"]["B"]["A"] == 1.0
+        assert ("B", "A", 1.0) in fl["violations"]
+
+    def test_chat_tools_validate_and_remember_value_labels(self, synthetic_df):
+        session = {"df": synthetic_df.assign(性別=[1, 2] * 60), "demographic_columns": ["性別"],
+                   "construct_dict": {"TR": ["TR1", "TR2", "TR3", "TR4"], "PE": ["PE1", "PE2", "PE3", "PE4"]}}
+
+        class Req:
+            headers = {"x-session-id": "labels"}
+            state = type("S", (), {})()
+        bad = main_module._execute_chat_tool("describe_sample", {"value_labels": {"滿意度": {"1": "高"}}}, session, Req())
+        assert "error" in bad and "value_labels" not in session
+        out = main_module._execute_chat_tool("describe_sample", {"value_labels": {"性別": {"1": "男", 2: "女"}}}, session, Req())
+        assert [c["label"] for c in out["sample_profile"]["性別"]] == ["男", "女"] and "unlabeled_note" not in out
+        assert session["value_labels"] == {"性別": {"1": "男", "2": "女"}}
+        cmv = main_module._execute_chat_tool("check_common_method_bias", {}, session, Req())
+        assert {"harman_first_factor_pct", "full_collinearity_vif", "scores_note"} <= set(cmv)
+
+    def test_exports_include_the_new_tables(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        import io, openpyxl, docx
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        n = len(synthetic_df)
+        rng = np.random.default_rng(3)
+        fake = {"paths": {"TR → PE": {"beta": 0.4, "t_stat": 5.1, "p_value": 0.0, "ci_2_5": 0.2, "ci_97_5": 0.6}},
+                "validity": {"htmt": {"PE": {"TR": 0.5}}}, "f_squared": {}, "predictive": {},
+                "reliability": {c: {"cronbach_alpha": 0.9, "rho_a": 0.9, "composite_reliability": 0.92, "ave": 0.7} for c in construct_dict},
+                "r_squared": {"PE": {"r_squared": 0.3, "adj_r_squared": 0.29}},
+                "composite_scores": {c: list(rng.normal(size=n)) for c in construct_dict}}
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: fake)
+        wb = openpyxl.load_workbook(io.BytesIO(client.get("/export/results").content))
+        assert {"題項描述統計", "共同方法變異"} <= set(wb.sheetnames)
+        d = docx.Document(io.BytesIO(client.get("/export/report").content))
+        headings = [p.text for p in d.paragraphs if p.style.name.startswith("Heading")]
+        assert any(h.endswith("樣本與題項描述") for h in headings)
+        captions = " ".join(p.text for p in d.paragraphs if p.text.startswith("表 "))
+        assert "Fornell-Larcker" in captions and "共同方法變異檢定" in captions and "題項描述統計" in captions
