@@ -64,6 +64,8 @@ if not st.session_state.get("_ui_restored"):
     saved = get("/ui-state")
     if not is_error(saved) and not st.session_state[turns_key]:
         st.session_state[turns_key] = (saved.get("ui_state") or {}).get("turns") or []
+        # What was just loaded is already saved; don't write it straight back.
+        st.session_state["_ui_saved"] = hashlib.md5(json.dumps(st.session_state[turns_key], ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
 def _save_turns() -> None:
@@ -162,7 +164,6 @@ with st.sidebar:
                     "structural_model": structural,
                     "demographics": demographics,
                 }})
-                st.session_state[turns_key].append({"role": "assistant", "content": content})
                 st.rerun()
 
     st.divider()
