@@ -44,7 +44,7 @@ EXPORT_FILES = [
     ("題項定稿清單.docx", "📝 題項定稿清單（Word）", "逐題判定與理由，加上只留保留題目的下一版問卷草稿"),
     ("稽核紀錄附錄.pdf", "🧾 稽核紀錄附錄（PDF）", "時間軸與每一步分析的內容摘要（探索性步驟另外標示），論文附錄用"),
     ("對話紀錄.pdf", "💬 對話紀錄（PDF）", "完整的討論內容、每則回覆執行的分析與引用文獻，附在研究紀錄裡"),
-    # Only in the package when 「同時產生英文版分析報告」 is ticked.
+        # The English report: chosen through the report's 語言 option.
     ("Analysis_Report_EN.docx", "📄 英文版分析報告（Word）", "投英文期刊用；構面名稱與題目維持原文"),
     ("Analysis_Report_EN.pdf", "📄 英文版分析報告（PDF）", "投英文期刊用；構面名稱與題目維持原文"),
 ]
@@ -167,7 +167,6 @@ with st.sidebar:
                 }})
                 st.rerun()
 
-    st.divider()
     if st.button("🔄 重置對話"):
         post_json("/chat/reset", {})
         st.session_state[turns_key] = []
@@ -244,9 +243,27 @@ with st.sidebar:
         else:
             package = st.session_state.get("export_package")
             if not package:
-                st.caption("勾選要產生的檔案（依目前的資料、宣告與分析紀錄產生）：")
-                chosen = [name for name, title, desc in EXPORT_FILES
-                          if st.checkbox(title, value=not name.endswith(("_EN.docx", "_EN.pdf")), key=f"export_pick_{name}", help=desc)]
+                st.caption("勾選要產生的文件（依目前的資料、宣告與分析紀錄產生）：")
+                chosen = []
+                # The analysis report comes in two formats and two languages;
+                # every other deliverable has exactly one file.
+                if st.checkbox("📄 分析報告", value=True, key="export_doc_report",
+                               help="重點結論、建議下一步、模型圖與論文用 APA 表格"):
+                    formats = st.pills("格式", ["Word", "PDF"], selection_mode="multi", default=["Word", "PDF"],
+                                       key="export_report_formats") or []
+                    languages = st.pills("語言", ["中文", "English"], selection_mode="multi", default=["中文"],
+                                         key="export_report_langs", help="英文版的構面名稱、題目等你輸入的內容維持原文") or []
+                    for lang in languages:
+                        for fmt in formats:
+                            ext = "docx" if fmt == "Word" else "pdf"
+                            chosen.append(f"分析報告.{ext}" if lang == "中文" else f"Analysis_Report_EN.{ext}")
+                    if not (formats and languages):
+                        st.caption("⚠️ 請至少選一種格式和一種語言。")
+                for name, title, desc in EXPORT_FILES:
+                    if name.startswith(("分析報告", "Analysis_Report")):
+                        continue
+                    if st.checkbox(title, value=True, key=f"export_doc_{name}", help=desc):
+                        chosen.append(name)
                 needs_r = any(n not in ("稽核紀錄附錄.pdf", "對話紀錄.pdf") for n in chosen)
                 if needs_r:
                     st.caption("含報告或資料檔時會用 R 完整版重算一次，約 20–40 秒。")
