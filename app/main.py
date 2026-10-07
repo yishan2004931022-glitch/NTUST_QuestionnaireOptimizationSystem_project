@@ -2338,8 +2338,10 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
     incomplete."""
     checks: List[Dict] = []
 
-    def add(level, key, title, detail, fix, items=None):
-        checks.append({"level": level, "key": key, "title": title, "detail": detail, "fix": fix, "items": items or []})
+    def add(level, key, title, detail, fix, items=None, en=("", "", "")):
+        # en: (title, detail, fix) for the English report.
+        checks.append({"level": level, "key": key, "title": title, "detail": detail, "fix": fix, "items": items or [],
+                       "title_en": en[0], "detail_en": en[1], "fix_en": en[2]})
 
     latent = {c: items for c, items in (construct_dict or {}).items() if len(items) >= 2}
     singles = [c for c, items in (construct_dict or {}).items() if len(items) == 1]
@@ -2350,37 +2352,53 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
     if not sm:
         add("required", "no_paths", "沒有結構路徑",
             "無法做結構路徑分析與假設檢定，成果報告也會缺少結構模型一節；目前只能做資料品質與信效度。",
-            "在 Excel 加一張 structural_model 工作表（dependent、independent 兩欄）後重新上傳，或直接告訴我假設，例如「信任會影響態度」。")
+            "在 Excel 加一張 structural_model 工作表（dependent、independent 兩欄）後重新上傳，或直接告訴我假設，例如「信任會影響態度」。",
+            en=("No structural paths", "Structural paths and hypotheses could not be tested, so the structural model section is missing; only data quality and reliability/validity were analysed.",
+                "Add a structural_model sheet (dependent, independent) and re-upload, or state the hypotheses in the chat."))
     unknown = sorted(n for n in in_paths if n not in known)
     if sm and unknown:
         add("required", "unknown_path_names", "結構路徑裡有找不到的構面名稱",
             f"{'、'.join(unknown)} 不是偵測到的構面，相關路徑無法估計（可能是名稱打錯，或該構面只有 1 題）。",
-            "修正 structural_model 工作表的名稱後重新上傳，或告訴我正確的構面名稱。", unknown)
+            "修正 structural_model 工作表的名稱後重新上傳，或告訴我正確的構面名稱。", unknown,
+            en=("Path names that match no construct", f"{', '.join(unknown)} matched no detected construct, so the related paths could not be estimated (a typo, or a single-item construct).",
+                "Correct the names in the structural_model sheet and re-upload, or give the correct construct names in the chat."))
     single_in_paths = [c for c in singles if c in in_paths]
     if single_in_paths:
         add("required", "single_item_in_paths", "結構路徑用到只有 1 題的構面",
             f"{'、'.join(single_in_paths)} 只有 1 題，無法計算信度與收斂效度。",
-            "確認是否漏了同構面的其他題目（欄位名稱格式要一致），補齊後重新上傳。", single_in_paths)
+            "確認是否漏了同構面的其他題目（欄位名稱格式要一致），補齊後重新上傳。", single_in_paths,
+            en=("Single-item constructs in the paths", f"{', '.join(single_in_paths)} had only one item, so reliability and convergent validity could not be computed.",
+                "Check whether the construct's other items are missing (consistent column names), then re-upload."))
     assigned = {i for items in (construct_dict or {}).values() for i in items} | set(demographic_columns or [])
     unassigned = [c for c in df.columns if c not in assigned]
     if unassigned:
         add("suggested", "unassigned_columns", f"{len(unassigned)} 個欄位沒有分到任何構面",
             f"這些欄位不會進入分析：{'、'.join(map(str, unassigned[:10]))}{'…' if len(unassigned) > 10 else ''}。可能是欄位名稱不符合「構面 - 題目」或代碼格式。",
-            "如果它們是題目，改成「構面 - 題目」或代碼格式（例如 TRU1）後重新上傳，或告訴我它們屬於哪個構面。", unassigned)
+            "如果它們是題目，改成「構面 - 題目」或代碼格式（例如 TRU1）後重新上傳，或告訴我它們屬於哪個構面。", unassigned,
+            en=(f"{len(unassigned)} column{'s' if len(unassigned) > 1 else ''} assigned to no construct",
+                f"These columns were left out of the analysis: {', '.join(map(str, unassigned[:10]))}{'…' if len(unassigned) > 10 else ''}. Their names may not follow the \"construct - item\" or code format.",
+                "If they are items, rename them (e.g., TRU1) and re-upload, or say which construct they belong to."))
     two_items = [c for c, items in latent.items() if len(items) == 2]
     if two_items:
         add("suggested", "two_item_constructs", "有構面只有 2 題",
-            f"{'、'.join(two_items)} 只有 2 題，信效度判斷較不穩定。", "確認是否漏了題目；若量表本來就是 2 題，可在論文中說明。", two_items)
+            f"{'、'.join(two_items)} 只有 2 題，信效度判斷較不穩定。", "確認是否漏了題目；若量表本來就是 2 題，可在論文中說明。", two_items,
+            en=("Two-item constructs", f"{', '.join(two_items)} had only two items, which makes reliability and validity estimates less stable.",
+                "Check for missing items; if the scale has two items by design, say so in the paper."))
     if sm:
         outside = [c for c in latent if c not in in_paths and c not in {d for spec in (higher_order or {}).values() for d in spec.get("dimensions") or []}]
         if outside:
             add("suggested", "constructs_not_in_paths", "有構面沒有出現在任何結構路徑",
-                f"{'、'.join(outside)} 只會做信效度，不會進入結構模型。", "如果應該有路徑，補進 structural_model 工作表或直接告訴我。", outside)
+                f"{'、'.join(outside)} 只會做信效度，不會進入結構模型。", "如果應該有路徑，補進 structural_model 工作表或直接告訴我。", outside,
+                en=("Constructs in no structural path", f"{', '.join(outside)} were assessed for reliability and validity only and are not part of the structural model.",
+                    "If they should have paths, add them to the structural_model sheet or state them in the chat."))
     if rows_dropped:
         share = rows_dropped / max(rows_dropped + len(df), 1)
         add("suggested", "rows_dropped", f"因缺值排除了 {rows_dropped} 筆",
             f"原始 {rows_dropped + len(df)} 筆中有 {rows_dropped} 筆（{share:.1%}）因為有空白欄位被整列排除，分析使用 {len(df)} 筆。",
-            "檢查原始檔案的空白格是否為漏填或匯出問題；修正後重新上傳。")
+            "檢查原始檔案的空白格是否為漏填或匯出問題；修正後重新上傳。",
+            en=(f"{rows_dropped} row{'s' if rows_dropped > 1 else ''} dropped for missing values",
+                f"{rows_dropped} of {rows_dropped + len(df)} rows ({share:.1%}) had empty cells and were removed; {len(df)} were analysed.",
+                "Check whether the blanks are skipped answers or an export problem, then re-upload."))
     items = [i for its in latent.values() for i in its if i in df.columns]
     if items:
         numeric = df[items].apply(pd.to_numeric, errors="coerce")
@@ -2388,7 +2406,9 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
         if non_numeric:
             add("suggested", "non_numeric_items", "題目欄位裡有非數字的值",
                 f"{'、'.join(non_numeric[:5])}{'…' if len(non_numeric) > 5 else ''} 有文字或空值，計算時會被當成缺值。",
-                "把作答轉成數字（例如「非常同意」= 5）後重新上傳。", non_numeric)
+                "把作答轉成數字（例如「非常同意」= 5）後重新上傳。", non_numeric,
+                en=("Non-numeric item answers", f"{', '.join(non_numeric[:5])}{'…' if len(non_numeric) > 5 else ''} contained text or blanks, which were treated as missing.",
+                    "Convert the answers to numbers (e.g., strongly agree = 5) and re-upload."))
         ranges = {i: (numeric[i].min(), numeric[i].max()) for i in items if numeric[i].notna().any()}
         values = numeric.stack()
         # Only for rating-scale answers (whole numbers, a short range); a
@@ -2401,20 +2421,27 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
             if odd:
                 add("suggested", "out_of_range", "有題目的數值超出其他題目的範圍",
                     f"多數題目介於 {lo:g}–{hi:g}，但 {'、'.join(odd[:5])}{'…' if len(odd) > 5 else ''} 超出這個範圍，可能是輸入錯誤或量表點數不同。",
-                    "確認這些題目的作答尺度；若是輸入錯誤，修正後重新上傳。", odd)
+                    "確認這些題目的作答尺度；若是輸入錯誤，修正後重新上傳。", odd,
+                    en=("Answers outside the common scale range",
+                        f"Most items range {lo:g}–{hi:g}, but {', '.join(odd[:5])}{'…' if len(odd) > 5 else ''} fall outside it (an entry error or a different scale).",
+                        "Check these items' response scale; correct entry errors and re-upload."))
     if sm and latent:
         most_arrows = max((len(ivs) for ivs in sm.values()), default=0)
         need = max(10 * most_arrows, 100)
         if len(df) < need:
             add("suggested", "small_sample", "樣本數偏少",
                 f"有效樣本 {len(df)} 筆；這個模型最多有 {most_arrows} 條路徑指向同一個構面，常用的經驗法則建議至少約 {need} 筆。",
-                "結果可能不穩定，請在論文中說明樣本數的限制。")
+                "結果可能不穩定，請在論文中說明樣本數的限制。",
+                en=("Small sample", f"{len(df)} valid responses; up to {most_arrows} paths point at one construct, and a common rule of thumb suggests at least about {need}.",
+                    "Results may be unstable; mention the sample size as a limitation."))
     coded = [c for c in demographic_columns or [] if c in df.columns and pd.api.types.is_numeric_dtype(df[c])
              and df[c].nunique() <= 20 and c not in (value_labels or {})]
     if coded:
         add("suggested", "coded_demographics", "人口統計欄位只有數字代碼",
             f"{'、'.join(coded)} 的類別以數字儲存，樣本基本資料表只能顯示「代碼 1、2」。",
-            "直接告訴我代碼的意思，例如「性別 1=男 2=女」。", coded)
+            "直接告訴我代碼的意思，例如「性別 1=男 2=女」。", coded,
+            en=("Demographics stored as codes", f"{', '.join(coded)} store categories as numbers, so the sample profile shows codes.",
+                "Tell the chat assistant what the codes mean (e.g., 1 = male, 2 = female)."))
     return checks
 
 

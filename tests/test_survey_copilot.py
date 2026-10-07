@@ -3130,3 +3130,17 @@ class TestUploadChecks:
         monkeypatch.setattr(main_module, "_data_checks", lambda *a: 1 / 0)
         r = _upload_synthetic(_make_client(), synthetic_df)
         assert r.status_code == 200 and r.json()["upload_checks"] == []
+
+
+    def test_english_report_lists_open_checks_in_english(self, synthetic_df):
+        import io, re, zipfile
+        import docx
+        from urllib.parse import quote
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)  # no structural paths
+        z = zipfile.ZipFile(io.BytesIO(client.get("/export/package?files=" + quote("Analysis_Report_EN.docx")).content))
+        d = docx.Document(io.BytesIO(z.read("Analysis_Report_EN.docx")))
+        texts = [p.text for p in d.paragraphs]
+        i = texts.index("Data and setup limitations")
+        assert any(t.startswith("No structural paths:") for t in texts[i:])
+        assert not any(re.search(r"[一-鿿]", t) for t in texts[i:i + 3])
