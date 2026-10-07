@@ -273,18 +273,49 @@ def _split_path(path: str) -> Tuple[str, str]:
     return iv.strip(), dv.strip()
 
 
-def _q2_by_construct(bundle: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """PLSpredict is per indicator; summarise per endogenous construct."""
-    owner = {item: c for c, items in bundle["model"]["constructs"].items() for item in items}
+PREDICTIVE_LEVEL_EN = {"高": "High", "中": "Medium", "低": "Low", "缺乏": "None", "缺乏預測相關性": "No predictive relevance"}
+
+
+def predictive_summary(predictive: Dict[str, Dict], constructs: Dict[str, List[str]],
+                       structural: Dict[str, List[str]]) -> Dict[str, Dict[str, Any]]:
+    """PLSpredict per endogenous construct, judged as Shmueli et al. (2019)
+    recommend: every indicator needs Q²predict > 0 (predictive relevance);
+    then the share of indicators where PLS has the smaller prediction error
+    than the linear-model benchmark gives the level -- all: high, majority:
+    medium, minority: low, none: no predictive power. key_target marks the
+    final dependent construct(s), which the guidelines focus on."""
+    owner = {item: c for c, items in constructs.items() for item in items}
+    ivs = {iv for v in structural.values() for iv in v}
     out: Dict[str, Dict[str, Any]] = {}
-    for item, v in ((bundle.get("r_full_trimmed") or {}).get("predictive") or {}).items():
+    for item, v in (predictive or {}).items():
         c = owner.get(item)
         if c is None or v.get("q2predict") is None:
             continue
-        d = out.setdefault(c, {"q2": [], "beats": 0})
+        d = out.setdefault(c, {"q2": [], "beats": 0, "metrics": set()})
         d["q2"].append(v["q2predict"])
         d["beats"] += 1 if v.get("beats_lm_benchmark") else 0
-    return {c: {"q2": sum(d["q2"]) / len(d["q2"]), "beats": d["beats"], "n": len(d["q2"])} for c, d in out.items()}
+        d["metrics"].add(v.get("metric") or "RMSE")
+    summary = {}
+    for c, d in out.items():
+        n = len(d["q2"])
+        if min(d["q2"]) <= 0:
+            level = "缺乏預測相關性"
+        elif d["beats"] == n:
+            level = "高"
+        elif d["beats"] > n / 2:
+            level = "中"
+        elif d["beats"] > 0:
+            level = "低"
+        else:
+            level = "缺乏"
+        summary[c] = {"q2": sum(d["q2"]) / n, "q2_min": min(d["q2"]), "beats": d["beats"], "n": n,
+                      "metric": "/".join(sorted(d["metrics"])), "level": level, "key_target": c in structural and c not in ivs}
+    return summary
+
+
+def _q2_by_construct(bundle: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return predictive_summary((bundle.get("r_full_trimmed") or {}).get("predictive") or {},
+                              bundle["model"]["constructs"], bundle["model"]["structural"])
 
 
 def _inner_vifs(bundle: Dict[str, Any]) -> List[Tuple[str, str, float]]:
@@ -820,14 +851,29 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
     r2 = r_full.get("r_squared") or {}
     if r2:
         q2 = _q2_by_construct(bundle)
+
+        def dv_name(dv: str) -> str:
+            return dv + (t("（主要依變數）", " (key target)") if (q2.get(dv) or {}).get("key_target") else "")
+
+        def level(dv: str) -> str:
+            lv = (q2.get(dv) or {}).get("level")
+            return "—" if not lv else (PREDICTIVE_LEVEL_EN.get(lv, lv) if lang == "en" else lv)
         b.append(T(t("解釋力與預測力", "Explanatory and predictive power"),
-                   [t("依變數", "Dependent"), "R²", t("調整後 R²", "Adjusted R²"), t("解釋力", "Level"), "Q²predict", t("PLS 優於線性基準", "PLS beats LM benchmark")],
-                   [[dv, _num(v.get("r_squared")), _num(v.get("adj_r_squared")), _w(_r2_label(v.get("r_squared")), lang),
+                   [t("依變數", "Dependent"), "R²", t("調整後 R²", "Adjusted R²"), t("解釋力", "Level"), "Q²predict",
+                    t("PLS 誤差較小的題數", "Items where PLS < LM"), t("預測力", "Predictive power")],
+                   [[dv_name(dv), _num(v.get("r_squared")), _num(v.get("adj_r_squared")), _w(_r2_label(v.get("r_squared")), lang),
                      _num((q2.get(dv) or {}).get("q2")),
-                     (t(f"{q2[dv]['beats']} / {q2[dv]['n']} 題", f"{q2[dv]['beats']} / {q2[dv]['n']} items") if dv in q2 else "—")]
+                     (t(f"{q2[dv]['beats']} / {q2[dv]['n']} 題（{q2[dv]['metric']}）", f"{q2[dv]['beats']} / {q2[dv]['n']} ({q2[dv]['metric']})") if dv in q2 else "—"),
+                     level(dv)]
                     for dv, v in r2.items()],
-                   note=t("R² 判準 0.25 弱、0.50 中、0.75 強；Q²predict > 0 表示具預測相關性（PLSpredict，各題平均）。",
-                          "R²: 0.25 weak, 0.50 moderate, 0.75 substantial; Q²predict > 0 indicates predictive relevance (PLSpredict, averaged over indicators).")))
+                   flags={(i, 6) for i, dv in enumerate(r2) if (q2.get(dv) or {}).get("level") in ("缺乏", "缺乏預測相關性")},
+                   note=t("R² 判準 0.25 弱、0.50 中、0.75 強。預測力依 Shmueli et al.（2019）的 PLSpredict：10 折交叉驗證重複 10 次（亂數種子 123）；"
+                          "各題 Q²predict 皆 > 0 才具預測相關性，再逐題比較 PLS 與線性迴歸基準（LM）的預測誤差（一般用 RMSE，誤差分布偏態絕對值 > 1 時改用 MAE）："
+                          "全部題目 PLS 較小為高、多數為中、少數為低、皆無為缺乏預測力。評估以主要依變數為主。",
+                          "R²: 0.25 weak, 0.50 moderate, 0.75 substantial. Predictive power follows the PLSpredict procedure of Shmueli et al. (2019): "
+                          "10-fold cross-validation repeated 10 times (seed 123); every indicator needs Q²predict > 0 for predictive relevance, then PLS is compared "
+                          "with the linear-model benchmark (LM) on RMSE, or MAE when the prediction errors are highly skewed (|skewness| > 1): smaller for all "
+                          "indicators = high, a majority = medium, a minority = low, none = no predictive power. The key target construct is the focus.")))
     vifs = _inner_vifs(bundle)
     if vifs:
         b.append(T(t("結構模型共線性（VIF）", "Structural model collinearity (VIF)"), [t("依變數", "Dependent"), t("前因構面", "Predictor"), "VIF"],
@@ -1083,6 +1129,20 @@ def _results_sentences(bundle: Dict[str, Any], lang: str = "zh") -> List[Tuple[s
         if r2:
             lines.append(t("模型對" + "、".join(f"{dv}的解釋力 R² 為 {_num(v.get('r_squared'))}" for dv, v in r2.items()) + "。",
                            "The model explained " + ", ".join(f"{_num(v.get('r_squared'))} of the variance in {dv} (R²)" for dv, v in r2.items()) + "."))
+        q2 = _q2_by_construct(bundle)
+        for dv, d in q2.items():
+            if not d["key_target"]:
+                continue
+            lv = d["level"]
+            if lv == "缺乏預測相關性":
+                lines.append(t(f"以 PLSpredict（10 折、重複 10 次）評估，主要依變數{dv}有題項的 Q²predict 未大於 0，模型對{dv}不具預測相關性。",
+                               f"Using PLSpredict (10 folds, 10 repetitions), some indicators of the key target construct {dv} had Q²predict ≤ 0, so the model lacks predictive relevance for {dv}."))
+            else:
+                lv_en = {"高": "high", "中": "medium", "低": "low", "缺乏": "no"}[lv]
+                lines.append(t(f"以 PLSpredict（10 折、重複 10 次）評估，主要依變數{dv}各題的 Q²predict 皆大於 0，且 {d['n']} 題中有 {d['beats']} 題 PLS 的預測誤差（{d['metric']}）小於線性迴歸基準，"
+                               + (f"顯示模型具{lv}度預測力。" if lv != "缺乏" else "顯示模型具預測相關性，但預測力未優於線性基準。"),
+                               f"Using PLSpredict (10 folds, 10 repetitions), all indicators of the key target construct {dv} had Q²predict > 0, and PLS had a smaller prediction error ({d['metric']}) "
+                               f"than the linear-model benchmark for {d['beats']} of {d['n']} indicators, indicating {lv_en} predictive power."))
         out.append((t("結構模型", "Structural model"), lines))
     return out
 
@@ -2160,6 +2220,11 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
         sheets.append(("解釋力與預測力", pd.DataFrame([{
             "依變數": dv, "R²": v.get("r_squared"), "調整後 R²": v.get("adj_r_squared"), "解釋力": _r2_label(v.get("r_squared")),
             "Q²predict（各題平均）": (q2.get(dv) or {}).get("q2"),
+            "Q²predict（最小）": (q2.get(dv) or {}).get("q2_min"),
+            "PLS 誤差較小的題數": f"{q2[dv]['beats']} / {q2[dv]['n']}" if dv in q2 else None,
+            "比較指標": (q2.get(dv) or {}).get("metric"),
+            "預測力": (q2.get(dv) or {}).get("level"),
+            "主要依變數": "是" if (q2.get(dv) or {}).get("key_target") else "",
         } for dv, v in r2.items()])))
     sheets.append(("題項清單", pd.DataFrame(item_assessment(bundle),
                                          columns=["構面", "代碼", "題目", "負荷量", "VIF", "判定", "建議", "欄位名稱"])))

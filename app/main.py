@@ -3023,6 +3023,12 @@ def _tool_exec_run_seminr_validation(
         is_exploratory=False,
     )
     trimmed = _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
+    if result.get("predictive") and _chat_assistant_request(request):
+        # Judged per Shmueli et al. (2019), so the reply can say "high / medium
+        # / low predictive power" for the key target construct.
+        trimmed["predictive_summary"] = report_export.predictive_summary(
+            result["predictive"], session.get("construct_dict") or {}, structural_model)
+        trimmed["predictive_settings"] = result.get("predictive_settings")
     scores = result.get("composite_scores") or {}
     ave = {c: v.get("ave") for c, v in (result.get("reliability") or {}).items() if c not in (formative_constructs or set())}
     if scores and ave:

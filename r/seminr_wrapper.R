@@ -374,13 +374,20 @@ tryCatch({
     out$moderation[[result_key]] <- mod_result
   }
 
-  # Q2predict / PLSpredict (Shmueli et al. 2019 out-of-sample procedure).
-  # Uses k-fold CV (not LOOCV) to keep runtime bounded on larger uploads.
+  # Q2predict / PLSpredict, following Shmueli et al. (2019): 10-fold cross-
+  # validation repeated 10 times (predictions averaged over the repetitions,
+  # as SmartPLS does), with a fixed seed so the same data always gives the
+  # same numbers -- a single unseeded run moved Q2predict between 0.466 and
+  # 0.480 from one report to the next. Each indicator compares PLS with the
+  # linear-model benchmark on RMSE, or on MAE when its prediction errors are
+  # highly skewed (|skewness| > 1).
+  set.seed(123)
   pred <- tryCatch(
-    predict_pls(results, technique = predict_DA, noFolds = 10),
+    predict_pls(results, technique = predict_DA, noFolds = 10, reps = 10),
     error = function(e) NULL
   )
   if (!is.null(pred) && !is.null(pred$items)) {
+    out$predictive_settings <- list(folds = 10, repetitions = 10, seed = 123, technique = "direct antecedent (DA)")
     # Only endogenous (dependent) constructs' indicators get out-of-sample
     # predictions -- exogenous constructs have nothing upstream to predict them.
     items <- colnames(pred$items$PLS_out_of_sample_residuals)
@@ -393,11 +400,21 @@ tryCatch({
       q2predict <- if (sso > 0) 1 - sse / sso else NA_real_
       rmse_pls <- sqrt(mean(pls_resid^2, na.rm = TRUE))
       rmse_lm <- sqrt(mean(lm_resid^2, na.rm = TRUE))
+      mae_pls <- mean(abs(pls_resid), na.rm = TRUE)
+      mae_lm <- mean(abs(lm_resid), na.rm = TRUE)
+      r <- pls_resid[!is.na(pls_resid)] - mean(pls_resid, na.rm = TRUE)
+      skew <- if (length(r) > 2 && sum(r^2) > 0) (mean(r^3)) / (mean(r^2)^1.5) else 0
+      metric <- if (abs(skew) > 1) "MAE" else "RMSE"
+      beats <- if (metric == "MAE") mae_pls < mae_lm else rmse_pls < rmse_lm
       out$predictive[[it]] <- list(
         q2predict = if (is.na(q2predict)) NULL else round(q2predict, 4),
         rmse_pls = round(rmse_pls, 4),
         rmse_lm_benchmark = round(rmse_lm, 4),
-        beats_lm_benchmark = rmse_pls < rmse_lm
+        mae_pls = round(mae_pls, 4),
+        mae_lm_benchmark = round(mae_lm, 4),
+        error_skewness = round(skew, 3),
+        metric = metric,
+        beats_lm_benchmark = beats
       )
     }
   }

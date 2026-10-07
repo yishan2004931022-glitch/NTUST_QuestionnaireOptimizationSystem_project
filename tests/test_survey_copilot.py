@@ -3144,3 +3144,19 @@ class TestUploadChecks:
         i = texts.index("Data and setup limitations")
         assert any(t.startswith("No structural paths:") for t in texts[i:])
         assert not any(re.search(r"[一-鿿]", t) for t in texts[i:i + 3])
+
+
+class TestPredictiveSummary:
+    def test_levels_follow_shmueli_2019(self):
+        from app.export import predictive_summary
+        constructs = {"A": ["a1", "a2"], "B": ["b1", "b2", "b3"], "C": ["c1", "c2"]}
+        structural = {"B": ["A"], "C": ["B"]}
+        item = lambda q2, beats: {"q2predict": q2, "beats_lm_benchmark": beats, "metric": "RMSE"}
+        s = predictive_summary({"b1": item(.4, True), "b2": item(.3, True), "b3": item(.2, False),
+                                "c1": item(.1, True), "c2": item(-.01, True)}, constructs, structural)
+        assert s["B"]["level"] == "中" and not s["B"]["key_target"]
+        assert s["C"]["level"] == "缺乏預測相關性" and s["C"]["key_target"]
+        s = predictive_summary({"c1": item(.1, False), "c2": item(.2, False)}, constructs, structural)
+        assert s["C"]["level"] == "缺乏"
+        s = predictive_summary({"c1": item(.1, True), "c2": item(.2, True)}, constructs, structural)
+        assert s["C"]["level"] == "高"

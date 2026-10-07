@@ -520,10 +520,17 @@ def render_seminr_validation(result: Dict) -> None:
 
     if result.get("predictive"):
         with st.expander("Q²predict（樣本外預測力）"):
+            summary = result.get("predictive_summary")  # only on the 對話助手's results
             show_table([
-                {"題項": k, "Q²predict": v.get("q2predict"), "贏過線性基準": "✅" if v.get("beats_lm_benchmark") else "—"}
+                {"題項": k, "Q²predict": v.get("q2predict"), "贏過線性基準": "✅" if v.get("beats_lm_benchmark") else "—",
+                 **({"比較指標": v.get("metric", "RMSE")} if summary else {})}
                 for k, v in result["predictive"].items()
             ])
+            if summary:
+                st.caption("；".join(
+                    f"{c}{'（主要依變數）' if d.get('key_target') else ''}：預測力{d['level']}（{d['beats']} / {d['n']} 題 PLS 誤差較小）"
+                    for c, d in summary.items())
+                    + "。依 Shmueli et al.（2019）PLSpredict：10 折交叉驗證重複 10 次。")
 
     if result.get("mediation"):
         st.markdown("**中介（間接效果）分析**")
