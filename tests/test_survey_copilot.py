@@ -3049,3 +3049,42 @@ class TestChatDataQualityAndExclusion:
         assert ws.max_row - 1 == len(synthetic_df)  # the original data keeps every row
         assert [ws.cell(r, 4).value for r in (2, 3, 4)] == ["測試排除", "測試排除", None]
         assert wb["優化後資料"].max_row - 1 == len(synthetic_df) - 2
+
+
+class TestProgressAndVersions:
+    def test_progress_label_during_a_tool_and_cleared_after(self, monkeypatch):
+        import asyncio
+        seen = []
+        session = {}
+
+        def slow_tool(name, args, sess, request):
+            seen.append(sess.get("chat_progress", {}).get("label"))
+            return {"ok": True}
+        monkeypatch.setattr(main_module, "_execute_chat_tool", slow_tool)
+        asyncio.run(main_module._run_tool("run_seminr_validation", {}, session, None))
+        assert seen == [f"正在執行 R 完整版驗證（bootstrap {main_module.SEMINR_BOOTSTRAP_DEFAULT} 次，約 15–40 秒）"]
+        assert session["chat_progress"]["label"] == "AI 正在整理結果並撰寫回答"
+
+        async def fake_llm(**kwargs):
+            return "好的", []
+        monkeypatch.setattr(main_module, "_call_llm_chat", fake_llm)
+        monkeypatch.setenv("LLM_PROVIDER", "openai")
+        monkeypatch.setenv("LLM_API_KEY", "x")
+        client = _make_client()
+        client.headers["x-session-id"] = "progress"
+        assert client.post("/chat", json={"message": "hi"}).status_code == 200
+        assert client.get("/chat/progress").json() == {"progress": None}
+
+    def test_versions_in_report_and_audit(self, synthetic_df, construct_dict, structural_model):
+        import io, zipfile
+        import docx
+        from urllib.parse import quote
+        from pypdf import PdfReader
+        client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)
+        z = zipfile.ZipFile(io.BytesIO(client.get("/export/package?files=" + quote("分析報告.docx,稽核紀錄附錄.pdf")).content))
+        d = docx.Document(io.BytesIO(z.read("分析報告.docx")))
+        assert any("軟體版本" in p.text for p in d.paragraphs)
+        cells = {c.text for t in d.tables for row in t.rows for c in row.cells}
+        assert {"Python", "pandas"} <= cells
+        audit = "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(z.read("稽核紀錄附錄.pdf"))).pages)
+        assert "軟體版本" in audit and "Python" in audit

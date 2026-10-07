@@ -18,6 +18,8 @@ cd "$(dirname "$0")"
 
 case "${1:-}" in
   deploy)
+    # The server has no .git: record the deployed commit for the reports.
+    git rev-parse --short HEAD > VERSION 2>/dev/null || true
     COPYFILE_DISABLE=1 tar -czf - \
       --exclude ./.venv --exclude ./data --exclude './問卷和論文資料' --exclude ./.git --exclude '__pycache__' \
       --exclude .pytest_cache --exclude '*.pyc' --exclude .DS_Store --exclude ./Rplots.pdf . \

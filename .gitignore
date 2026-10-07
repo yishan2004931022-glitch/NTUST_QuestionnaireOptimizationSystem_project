@@ -53,3 +53,4 @@ Thumbs.db
 # Local Graphviz install (installed into the project dir instead of
 # Program Files -- binaries/DLLs, not source, never belongs in git)
 /Graphviz/
+VERSION

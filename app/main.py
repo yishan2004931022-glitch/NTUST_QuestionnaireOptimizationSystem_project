@@ -2286,6 +2286,40 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     return result
 
 
+def software_versions() -> Dict[str, str]:
+    """Versions behind the numbers, for the reproducibility notes in the
+    report and the audit appendix."""
+    import platform
+    from importlib.metadata import PackageNotFoundError, version as pkg_version
+    from app.r_bridge import r_versions
+
+    out = {"Survey Co-Pilot": _app_version(), "Python": platform.python_version()}
+    out.update(r_versions())
+    for pkg in ("pandas", "numpy", "scipy", "statsmodels", "factor_analyzer"):
+        try:
+            out[pkg] = pkg_version(pkg)
+        except PackageNotFoundError:
+            pass
+    return out
+
+
+def _app_version() -> str:
+    """The deployed commit: VERSION (written by deploy_vm.sh, the server has
+    no .git) or the local git commit."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, "VERSION"), encoding="utf-8") as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        pass
+    try:
+        import subprocess
+        return subprocess.run(["git", "-C", root, "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                              timeout=5).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def _original_df(session: Dict):
     """The data as uploaded (before any quality-based exclusion)."""
     original = session.get("df_original")
@@ -3082,11 +3116,45 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
     return result
 
 
+TOOL_PROGRESS = {
+    "set_declaration": "正在更新構面與結構路徑宣告",
+    "run_full_pipeline": "正在做快速診斷（資料品質、信效度、結構路徑）",
+    "check_data_quality": "正在檢查作答品質",
+    "exclude_respondents": "正在更新排除的樣本",
+    "describe_sample": "正在整理樣本基本資料與題項描述統計",
+    "check_common_method_bias": "正在檢定共同方法變異",
+    "search_reference_documents": "正在查詢參考文獻",
+    "run_ipma": "正在做重要性-表現分析（IPMA）",
+    "rerun_optimization": "正在跑優化搜尋（逐條路徑搜尋，可能需要 1–2 分鐘）",
+}
+
+
+def _set_progress(session: Dict, label: Optional[str]) -> None:
+    """What the current /chat request is doing, for the page's progress line
+    (GET /chat/progress). None clears it."""
+    if label is None:
+        session.pop("chat_progress", None)
+    else:
+        session["chat_progress"] = {"label": label, "since": datetime.now(timezone.utc).isoformat()}
+
+
+def _tool_progress_label(name: str, args: dict) -> str:
+    if name == "run_seminr_validation":
+        boot = args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT
+        extra = "，含中介／調節分析，會更久" if args.get("mediation") or args.get("moderation") else ""
+        return f"正在執行 R 完整版驗證（bootstrap {boot} 次，約 15–40 秒{extra}）"
+    return TOOL_PROGRESS.get(name, "正在執行分析")
+
+
 async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     """Run a chat tool off the event loop. Tools run R (subprocess, up to
     ~40 s) or Python bootstraps; called inline they froze the whole server,
     so every other user's page hung until one person's analysis finished."""
-    return await asyncio.to_thread(_execute_chat_tool, name, args, session, request)
+    _set_progress(session, _tool_progress_label(name, args or {}))
+    try:
+        return await asyncio.to_thread(_execute_chat_tool, name, args, session, request)
+    finally:
+        _set_progress(session, "AI 正在整理結果並撰寫回答")
 
 
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
@@ -3432,6 +3500,12 @@ async def _call_llm_chat(
         return CHAT_TOOL_LIMIT_MESSAGE, tool_results
 
 
+@app.get("/chat/progress")
+async def chat_progress(request: Request):
+    """The step the running /chat request is on (empty when idle)."""
+    return {"progress": _get_user_session(request).get("chat_progress")}
+
+
 @app.post("/chat")
 async def chat(request: Request, body: ChatInput):
     session = _get_user_session(request)
@@ -3449,6 +3523,7 @@ async def chat(request: Request, body: ChatInput):
         raise HTTPException(status_code=400, detail="請提供有效的 LLM provider 與 api_key（或在後端環境變數設定 LLM_PROVIDER / LLM_API_KEY）")
 
     history.append({"role": "user", "content": body.message})
+    _set_progress(session, "AI 正在理解你的問題")
 
     try:
         reply, tool_results = await _call_llm_chat(
@@ -3462,6 +3537,8 @@ async def chat(request: Request, body: ChatInput):
     except Exception as e:
         history.pop()
         raise HTTPException(status_code=500, detail=_friendly_llm_error(e))
+    finally:
+        _set_progress(session, None)
 
     history.append({"role": "assistant", "content": reply})
 
@@ -3945,6 +4022,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             # The hash identifies the uploaded data; exclusions are listed separately.
             "dataset_hash": hashlib.sha256(_original_df(session).to_csv(index=False).encode("utf-8")).hexdigest(),
             "rows_original": int(len(_original_df(session))),
+            "software": software_versions(),
             "excluded": session.get("excluded_respondents") or [],
             "declaration_id": session.get("declaration_id"),
             "declaration_created_at": (declaration or {}).get("created_at"),

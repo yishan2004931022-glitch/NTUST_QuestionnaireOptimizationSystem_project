@@ -175,3 +175,28 @@ def run_seminr(
                     os.remove(p)
             except OSError:
                 pass
+
+
+_R_VERSIONS: Optional[dict] = None
+
+
+def r_versions() -> dict:
+    """R and seminr versions, for the reproducibility notes in the exports.
+    Asked once per process; {} when R isn't available."""
+    global _R_VERSIONS
+    if _R_VERSIONS is not None:
+        return _R_VERSIONS
+    rscript = _find_rscript()
+    if not rscript:
+        _R_VERSIONS = {}
+        return _R_VERSIONS
+    try:
+        proc = subprocess.run(
+            [rscript, "-e", 'cat(paste(R.version$major, R.version$minor, sep="."), as.character(packageVersion("seminr")), sep="|")'],
+            capture_output=True, text=True, timeout=60,
+        )
+        r_ver, seminr_ver = proc.stdout.strip().split("|")
+        _R_VERSIONS = {"R": r_ver, "seminr": seminr_ver}
+    except Exception:
+        _R_VERSIONS = {}
+    return _R_VERSIONS

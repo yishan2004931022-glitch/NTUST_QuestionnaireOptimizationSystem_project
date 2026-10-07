@@ -21,7 +21,8 @@ from datetime import datetime
 import streamlit as st
 
 from api_client import (
-    collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error, list_reference_documents,
+    chat_with_progress, collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error,
+    list_reference_documents,
     post_file, post_json, put_json,
     render_common_method_bias, render_data_quality, render_exclusion, render_ipma, render_measurement, render_optimize_result,
     render_reply_with_citations, render_sample_description,
@@ -279,8 +280,9 @@ with st.sidebar:
                 needs_r = any(n not in ("稽核紀錄附錄.pdf", "Audit_Appendix_EN.pdf", "對話紀錄.pdf") for n in chosen)
                 if needs_r:
                     st.caption("含報告或資料檔時會用 R 完整版重算一次，約 20–40 秒。")
+                autostart = st.session_state.pop("export_autostart", False) and bool(chosen)
                 if st.button(f"產生所選檔案（{len(chosen)} 個）", key="export_generate", type="primary", width="stretch",
-                             disabled=not chosen):
+                             disabled=not chosen) or autostart:
                     with st.spinner("產生中，會用 R 完整版重算一次…" if needs_r else "產生中…"):
                         data = get_bytes("/export/package?files=" + quote(",".join(chosen)))
                     if is_error(data):
@@ -444,14 +446,38 @@ for turn in st.session_state[turns_key]:
             _render_tool_call(tc["name"], result)
 
 _save_turns()  # every change above is followed by st.rerun(), so this run sees it
-prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt")
+# Quick actions above the input: a new user otherwise faces an empty box
+# with no idea what to ask. Each one sends a ready-made message.
+QUICK_ACTIONS_START = [("這個系統能做什麼？", "這個系統能做什麼？可以怎麼開始？"),
+                       ("資料檔案要怎麼準備？", "我的問卷資料檔案要怎麼準備才能上傳？")]
+QUICK_ACTIONS = [("開始分析", "開始分析"),
+                 ("檢查資料品質", "哪些樣本被標記為品質可疑？為什麼？"),
+                 ("R 完整版驗證", "用 R 完整版驗證結構模型"),
+                 ("樣本基本資料", "幫我做樣本基本資料表和題項描述統計"),
+                 ("共同方法變異", "有沒有共同方法變異的問題？"),
+                 ("產生報告", None)]
+actions = QUICK_ACTIONS if st.session_state.get("construct_dict") else QUICK_ACTIONS_START
+st.caption("常用動作（也可以直接在下面輸入問題）：")
+for col, (i, (label, message)) in zip(st.columns(len(actions)), enumerate(actions)):
+    if col.button(label, key=f"quick_action_{i}", width="stretch"):
+        if message is None:  # 產生報告: generate with the sidebar's current choices
+            st.session_state.pop("export_package", None)  # replace files from an earlier run
+            st.session_state["export_autostart"] = True
+            st.toast("正在產生成果檔案，完成後在左側「成果下載」下載。")
+        else:
+            st.session_state["quick_prompt"] = message
+        st.rerun()
+
+prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt") or st.session_state.pop("quick_prompt", None)
 if prompt:
     st.session_state[turns_key].append({"role": "user", "content": prompt})
     # Show the question right away; it used to appear only with the reply.
     with st.chat_message("user"):
         st.write(fix_cjk_bold(prompt))
-    with st.chat_message("assistant"), st.spinner("AI 正在分析..."):
-        answer = post_json("/chat", {"message": prompt}, timeout=300)
+    with st.chat_message("assistant"):
+        status = st.status("AI 正在理解你的問題…", expanded=False)
+        answer = chat_with_progress(prompt, lambda label, secs: status.update(label=f"{label}…（已等待 {secs} 秒）"))
+        status.update(label="完成", state="complete")
     if is_error(answer):
         st.session_state[turns_key].append({"role": "assistant", "content": f"❌ {answer.get('detail', '後端錯誤')}"})
     else:

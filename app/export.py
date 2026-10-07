@@ -954,6 +954,12 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
         t("各步驟的時間與參數見「稽核紀錄附錄」。本報告由系統自動產生，撰寫論文時請自行確認內容與研究脈絡一致。",
           "Timestamps and parameters of every step are in the audit appendix. This report is generated automatically; check that it fits your research context before using it."),
     ])]
+    software = meta.get("software") or {}
+    if software:
+        b.append(T(t("軟體版本", "Software versions"), [t("軟體", "Software"), t("版本", "Version")],
+                   [[k, v] for k, v in software.items()],
+                   note=t("重現分析時請使用相同版本；Survey Co-Pilot 的版本為程式的 commit 編號。R/seminr 的 bootstrap 使用固定亂數種子（123）。",
+                          "Use the same versions to reproduce the analysis; the Survey Co-Pilot version is the code commit. R/seminr bootstrapping uses a fixed seed (123).")))
     if lang == "en":
         b.append(("note", "Construct names, item wording and other text entered by the researcher are shown as entered."))
     # Number the sections in order; optional ones (進階分析, 文獻依據 ...) may be absent.
@@ -1269,6 +1275,7 @@ def audit_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
             (t("研究設計宣告", "Pre-registered design"), declaration),
             (t("產生時間", "Generated"), meta.get("generated_at")),
             (t("資料雜湊值", "Data hash (SHA-256)"), meta.get("dataset_hash")),
+            (t("軟體版本", "Software"), "・".join(f"{k} {v}" for k, v in (meta.get("software") or {}).items()) or "—"),
         ]}),
         ("summary", {"title": t("說明", "About this appendix"), "lines": [
             t(f"共 {len(entries)} 筆紀錄：驗證性 {len(entries) - n_exp} 筆、探索性 {n_exp} 筆（表中以淡黃底標示）。",
