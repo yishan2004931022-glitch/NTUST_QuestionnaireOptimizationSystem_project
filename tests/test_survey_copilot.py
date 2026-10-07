@@ -3088,3 +3088,45 @@ class TestProgressAndVersions:
         assert {"Python", "pandas"} <= cells
         audit = "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(z.read("稽核紀錄附錄.pdf"))).pages)
         assert "軟體版本" in audit and "Python" in audit
+
+
+
+class TestUploadChecks:
+    def _checks(self, df, cd, sm=None, demo=None, dropped=0, labels=None):
+        return {c["key"]: c for c in main_module._data_checks(df, cd, sm, demo or [], dropped, None, labels)}
+
+    def test_complete_setup_has_no_required_items(self, synthetic_df, construct_dict, structural_model):
+        checks = self._checks(synthetic_df, construct_dict, structural_model)
+        assert not [k for k, c in checks.items() if c["level"] == "required"]
+
+    def test_missing_paths_typos_and_single_items(self, synthetic_df, construct_dict, structural_model):
+        assert self._checks(synthetic_df, construct_dict)["no_paths"]["level"] == "required"
+        typo = {"PE": ["TRX"], "EE": ["TR", "PE"]}
+        assert self._checks(synthetic_df, construct_dict, typo)["unknown_path_names"]["items"] == ["TRX"]
+        cd = {**construct_dict, "SAT": ["EE4"]}
+        sm = {**structural_model, "SAT": ["TR"]}
+        assert "single_item_in_paths" in self._checks(synthetic_df, cd, sm)
+        assert "out_of_range" not in self._checks(synthetic_df, construct_dict, structural_model)  # continuous scores: skipped
+
+    def test_suggestions(self, synthetic_df, construct_dict, structural_model):
+        df = synthetic_df.copy()
+        items = [i for its in construct_dict.values() for i in its]
+        df[items] = df[items].clip(-2, 2).round() + 3  # 1-5 rating scale
+        df["note"] = "x"
+        df.loc[3, "TR1"] = 9
+        df["性別"] = [1, 2] * 60
+        checks = self._checks(df, construct_dict, {"PE": ["TR"]}, demo=["性別"], dropped=5)
+        assert checks["unassigned_columns"]["items"] == ["note"]
+        assert checks["out_of_range"]["items"] == ["TR1"]
+        assert checks["rows_dropped"]["level"] == "suggested"
+        assert checks["constructs_not_in_paths"]["items"] == ["EE"]
+        assert "coded_demographics" in checks
+        assert "coded_demographics" not in self._checks(df, construct_dict, {"PE": ["TR"]}, demo=["性別"], labels={"性別": {"1": "男"}})
+
+    def test_upload_returns_checks_and_never_fails_because_of_them(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        r = _upload_synthetic(client, synthetic_df)
+        assert r.status_code == 200 and any(c["key"] == "no_paths" for c in r.json()["upload_checks"])
+        monkeypatch.setattr(main_module, "_data_checks", lambda *a: 1 / 0)
+        r = _upload_synthetic(_make_client(), synthetic_df)
+        assert r.status_code == 200 and r.json()["upload_checks"] == []

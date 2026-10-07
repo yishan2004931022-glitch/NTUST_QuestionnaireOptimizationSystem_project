@@ -486,6 +486,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "df": df,
             "construct_dict": construct_dict,
             "demographic_columns": demographic_columns,
+            "rows_dropped_for_missing": rows_dropped_for_missing,
             "filepath": tmp_path,
             "dataset_id": dataset_record["id"],
             "declaration_id": declaration_id,
@@ -557,6 +558,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "structural_model": structural_model,
             "all_columns": df.columns.tolist(),
             "dataset_id": dataset_record["id"],
+            "upload_checks": _safe_upload_checks(df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing),
             "message": (
                 f"成功載入 {len(df)} 份問卷"
                 + (f"（原始 {len(df) + rows_dropped_for_missing} 筆，因缺值移除 {rows_dropped_for_missing} 筆）" if rows_dropped_for_missing else "")
@@ -1731,6 +1733,10 @@ CHAT_SYSTEM_PROMPT = (
     "使用者明確說要排除哪幾列、並給了理由時，才呼叫 exclude_respondents；看完品質檢查後不要主動提議用優化搜尋看排除後的影響。"
     "(h) 品質可疑的樣本要不要複查，只能依作答品質本身決定；不能說「如果路徑不顯著，可以檢查／排除這些樣本」，"
     "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料。"
+    "(j) 系統狀態裡的「資料檢查待補」是上傳檔案缺少或需要確認的資訊。有【必要】項目時，使用者要求分析或問為什麼某項分析做不了，"
+    "要先用白話說明缺了什麼、會影響哪些分析、怎麼補（重新上傳修正後的檔案，或直接在對話中告訴你，例如說出假設路徑），能做的部分照常做；"
+    "使用者在對話中補齊後（例如呼叫 set_declaration 設定了路徑）要告訴他這一項已補齊。不要每次都貼出整份清單，只講跟當下問題有關的項目；"
+    "建議項目只在相關時順帶一提。"
     "(g) 使用者只是說明預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
     "要分析時（例如使用者說「開始分析」）才執行。工具結果有 repeat_note 時照它的說明簡短回覆，不要重寫一次完整報告。"
     "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
@@ -2318,6 +2324,117 @@ def _app_version() -> str:
                               timeout=5).stdout.strip() or "unknown"
     except Exception:
         return "unknown"
+
+
+def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]],
+                 demographic_columns: List[str], rows_dropped: int = 0,
+                 higher_order: Optional[Dict] = None, value_labels: Optional[Dict] = None) -> List[Dict]:
+    """What the upload (or the current setup) is missing or should double-check,
+    each with its impact and how to fix it -- a safety net for a file that
+    didn't carry everything (no structural_model sheet, a column whose name
+    didn't match the format, a typo in a path...). Read-only: it never
+    changes the data or the declarations. level "required" = some analyses
+    can't run; "suggested" = they run, but results or the report are
+    incomplete."""
+    checks: List[Dict] = []
+
+    def add(level, key, title, detail, fix, items=None):
+        checks.append({"level": level, "key": key, "title": title, "detail": detail, "fix": fix, "items": items or []})
+
+    latent = {c: items for c, items in (construct_dict or {}).items() if len(items) >= 2}
+    singles = [c for c, items in (construct_dict or {}).items() if len(items) == 1]
+    sm = structural_model or {}
+    known = set(latent) | set((higher_order or {}).keys())
+    in_paths = set(sm) | {iv for ivs in sm.values() for iv in ivs}
+
+    if not sm:
+        add("required", "no_paths", "沒有結構路徑",
+            "無法做結構路徑分析與假設檢定，成果報告也會缺少結構模型一節；目前只能做資料品質與信效度。",
+            "在 Excel 加一張 structural_model 工作表（dependent、independent 兩欄）後重新上傳，或直接告訴我假設，例如「信任會影響態度」。")
+    unknown = sorted(n for n in in_paths if n not in known)
+    if sm and unknown:
+        add("required", "unknown_path_names", "結構路徑裡有找不到的構面名稱",
+            f"{'、'.join(unknown)} 不是偵測到的構面，相關路徑無法估計（可能是名稱打錯，或該構面只有 1 題）。",
+            "修正 structural_model 工作表的名稱後重新上傳，或告訴我正確的構面名稱。", unknown)
+    single_in_paths = [c for c in singles if c in in_paths]
+    if single_in_paths:
+        add("required", "single_item_in_paths", "結構路徑用到只有 1 題的構面",
+            f"{'、'.join(single_in_paths)} 只有 1 題，無法計算信度與收斂效度。",
+            "確認是否漏了同構面的其他題目（欄位名稱格式要一致），補齊後重新上傳。", single_in_paths)
+    assigned = {i for items in (construct_dict or {}).values() for i in items} | set(demographic_columns or [])
+    unassigned = [c for c in df.columns if c not in assigned]
+    if unassigned:
+        add("suggested", "unassigned_columns", f"{len(unassigned)} 個欄位沒有分到任何構面",
+            f"這些欄位不會進入分析：{'、'.join(map(str, unassigned[:10]))}{'…' if len(unassigned) > 10 else ''}。可能是欄位名稱不符合「構面 - 題目」或代碼格式。",
+            "如果它們是題目，改成「構面 - 題目」或代碼格式（例如 TRU1）後重新上傳，或告訴我它們屬於哪個構面。", unassigned)
+    two_items = [c for c, items in latent.items() if len(items) == 2]
+    if two_items:
+        add("suggested", "two_item_constructs", "有構面只有 2 題",
+            f"{'、'.join(two_items)} 只有 2 題，信效度判斷較不穩定。", "確認是否漏了題目；若量表本來就是 2 題，可在論文中說明。", two_items)
+    if sm:
+        outside = [c for c in latent if c not in in_paths and c not in {d for spec in (higher_order or {}).values() for d in spec.get("dimensions") or []}]
+        if outside:
+            add("suggested", "constructs_not_in_paths", "有構面沒有出現在任何結構路徑",
+                f"{'、'.join(outside)} 只會做信效度，不會進入結構模型。", "如果應該有路徑，補進 structural_model 工作表或直接告訴我。", outside)
+    if rows_dropped:
+        share = rows_dropped / max(rows_dropped + len(df), 1)
+        add("suggested", "rows_dropped", f"因缺值排除了 {rows_dropped} 筆",
+            f"原始 {rows_dropped + len(df)} 筆中有 {rows_dropped} 筆（{share:.1%}）因為有空白欄位被整列排除，分析使用 {len(df)} 筆。",
+            "檢查原始檔案的空白格是否為漏填或匯出問題；修正後重新上傳。")
+    items = [i for its in latent.values() for i in its if i in df.columns]
+    if items:
+        numeric = df[items].apply(pd.to_numeric, errors="coerce")
+        non_numeric = [i for i in items if numeric[i].isna().any()]
+        if non_numeric:
+            add("suggested", "non_numeric_items", "題目欄位裡有非數字的值",
+                f"{'、'.join(non_numeric[:5])}{'…' if len(non_numeric) > 5 else ''} 有文字或空值，計算時會被當成缺值。",
+                "把作答轉成數字（例如「非常同意」= 5）後重新上傳。", non_numeric)
+        ranges = {i: (numeric[i].min(), numeric[i].max()) for i in items if numeric[i].notna().any()}
+        values = numeric.stack()
+        # Only for rating-scale answers (whole numbers, a short range); a
+        # continuous score has no common range to compare against.
+        likert = len(values) > 0 and bool((values % 1 == 0).all()) and float(values.max() - values.min()) <= 10
+        if ranges and likert:
+            lo = pd.Series([r[0] for r in ranges.values()]).mode().iloc[0]
+            hi = pd.Series([r[1] for r in ranges.values()]).mode().iloc[0]
+            odd = [i for i, (a_, b_) in ranges.items() if a_ < lo or b_ > hi]
+            if odd:
+                add("suggested", "out_of_range", "有題目的數值超出其他題目的範圍",
+                    f"多數題目介於 {lo:g}–{hi:g}，但 {'、'.join(odd[:5])}{'…' if len(odd) > 5 else ''} 超出這個範圍，可能是輸入錯誤或量表點數不同。",
+                    "確認這些題目的作答尺度；若是輸入錯誤，修正後重新上傳。", odd)
+    if sm and latent:
+        most_arrows = max((len(ivs) for ivs in sm.values()), default=0)
+        need = max(10 * most_arrows, 100)
+        if len(df) < need:
+            add("suggested", "small_sample", "樣本數偏少",
+                f"有效樣本 {len(df)} 筆；這個模型最多有 {most_arrows} 條路徑指向同一個構面，常用的經驗法則建議至少約 {need} 筆。",
+                "結果可能不穩定，請在論文中說明樣本數的限制。")
+    coded = [c for c in demographic_columns or [] if c in df.columns and pd.api.types.is_numeric_dtype(df[c])
+             and df[c].nunique() <= 20 and c not in (value_labels or {})]
+    if coded:
+        add("suggested", "coded_demographics", "人口統計欄位只有數字代碼",
+            f"{'、'.join(coded)} 的類別以數字儲存，樣本基本資料表只能顯示「代碼 1、2」。",
+            "直接告訴我代碼的意思，例如「性別 1=男 2=女」。", coded)
+    return checks
+
+
+def _safe_upload_checks(*args) -> List[Dict]:
+    """Never let the checks break an upload."""
+    try:
+        return _data_checks(*args)
+    except Exception:
+        logger.warning("upload checks failed", exc_info=True)
+        return []
+
+
+def _session_checks(session: Dict) -> List[Dict]:
+    """_data_checks on the current setup (declarations changed in chat count)."""
+    try:
+        return _data_checks(_original_df(session), session.get("construct_dict") or {}, session.get("chat_structural_model"),
+                            session.get("demographic_columns") or [], session.get("rows_dropped_for_missing") or 0,
+                            session.get("higher_order_constructs"), session.get("value_labels"))
+    except Exception:
+        return []
 
 
 def _original_df(session: Dict):
@@ -3287,6 +3404,10 @@ def _turn_state_note(session: Dict) -> str:
         key = _analysis_state_key(session)
         parts.append("目前的資料與宣告已經做過快速診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
                      else "目前的資料與宣告還沒做過快速診斷")
+        checks = _session_checks(session)
+        if checks:
+            parts.append("資料檢查待補：" + "；".join(
+                f"{'【必要】' if c['level'] == 'required' else ''}{c['title']}" for c in checks))
     return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
 
 
@@ -4023,6 +4144,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             "dataset_hash": hashlib.sha256(_original_df(session).to_csv(index=False).encode("utf-8")).hexdigest(),
             "rows_original": int(len(_original_df(session))),
             "software": software_versions(),
+            "data_checks": [c for c in _session_checks(session) if c["key"] != "coded_demographics"],
             "excluded": session.get("excluded_respondents") or [],
             "declaration_id": session.get("declaration_id"),
             "declaration_created_at": (declaration or {}).get("created_at"),

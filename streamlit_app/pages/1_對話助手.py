@@ -169,6 +169,7 @@ with st.sidebar:
                                    for c, items in constructs.items()},
                     "structural_model": structural,
                     "demographics": demographics,
+                    "checks": result.get("upload_checks"),
                 }})
                 st.rerun()
 
@@ -332,6 +333,24 @@ def _render_upload_summary(summary: dict) -> None:
         with st.expander(f"🔗 結構路徑（{sum(len(v) for v in structural.values())} 條）"):
             st.dataframe([{"自變數": iv, "→": "→", "依變數": dv} for dv, ivs in structural.items() for iv in ivs],
                          hide_index=True, width="stretch")
+    _render_upload_checks(summary.get("checks"))
+
+
+def _render_upload_checks(checks) -> None:
+    """What the upload is missing: required items as visible errors, the
+    rest folded away. None = an upload from before the checks existed."""
+    if checks is None:
+        return
+    required = [c for c in checks if c["level"] == "required"]
+    suggested = [c for c in checks if c["level"] != "required"]
+    if not required:
+        st.success("✅ 資料完整，可以開始分析" + (f"（另有 {len(suggested)} 項建議，見下方）" if suggested else ""))
+    for c in required:
+        st.error(f"**{c['title']}**：{c['detail']}\n\n👉 {c['fix']}")
+    if suggested:
+        with st.expander(f"其他建議（{len(suggested)} 項）"):
+            for c in suggested:
+                st.warning(f"**{c['title']}**：{c['detail']}\n\n👉 {c['fix']}")
 
 
 def _render_tool_call(name: str, result: dict) -> None:
