@@ -2,6 +2,16 @@
 
 AI-powered PLS-SEM diagnostic + optimization engine.
 
+## 文件
+
+| 文件 | 對象 | 內容 |
+|---|---|---|
+| [docs/使用者手冊.md](docs/使用者手冊.md) | 使用者、指導教授 | 使用流程、各功能、成果下載、常見問題 |
+| [docs/技術架構.md](docs/技術架構.md) | 開發者、審查者 | 系統與部署架構、請求流程、LLM 工具、統計方法與公式、判準、匯出、資料庫、API |
+| [docs/測試清單.md](docs/測試清單.md) | 測試者 | 最終功能測試清單（PDF 版：docs/Survey_Co-Pilot_測試清單.pdf） |
+
+舊文件（含已停用的分頁版本說明與開發紀錄）移至 [docs/archive/](docs/archive/)，僅供參考。
+
 ## Quick Start (Windows 11 + Docker Desktop)
 
 外在需求：
@@ -204,4 +214,4 @@ Streamlit 使用者可直接在「優化模擬器」頁面的「與 AI 繼續優
 - `POST /optimization-sessions/{id}/messages`：以固定快照和 LLM 對話。
 - `POST /optimization-sessions/{id}/scenarios`、`POST /optimization-scenarios/{id}/simulate`：建立並模擬候選方案。
 
-完整資料流與文件分工見 [ARCHITECTURE.md](ARCHITECTURE.md)。
+完整架構見 [docs/技術架構.md](docs/技術架構.md)。
