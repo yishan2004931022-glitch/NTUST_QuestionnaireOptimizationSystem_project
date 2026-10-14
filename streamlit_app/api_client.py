@@ -423,7 +423,11 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
         return
     if structural.get("blocked_by_l2_gate"):
         st.error(f"結構模型（L3）：🔴 被 L2 關卡擋下，未達標構面：{', '.join(structural.get('blocked_constructs', []))}")
+        st.caption("可以先處理這些構面（檢視題項或移除構面），或在對話中說明理由後繼續看結構結果（會標記為探索性）。")
         return
+    if structural.get("l2_override"):
+        override = structural["l2_override"]
+        st.warning(f"⚠️ {'、'.join(override.get('constructs') or [])} 未通過信效度，依你的理由（{override.get('reason')}）繼續分析；這次的結構結果屬探索性。")
     if structural.get("error"):
         st.error(f"結構模型（L3）：❌ 分析失敗：{structural['error']}")
         return
@@ -725,6 +729,8 @@ def render_sample_description(result: Dict) -> None:
                 rows.append({"變項": col if i == 0 else "", "類別": c["label"] or f"代碼 {c['value']}",
                              "人數": c["n"], "百分比": f"{c['pct']:.1f}%"})
         show_table(rows)
+    if result.get("label_mismatch"):
+        st.warning("⚠️ " + result["label_mismatch"].replace("，請跟使用者確認", "，請確認"))
     if result.get("unlabeled_note"):
         st.caption("ℹ️ 類別只有數字代碼時，直接告訴我代碼的意思（例如「性別 1=男 2=女」），表格和成果報告就會顯示名稱。")
     items = result.get("item_descriptives") or []

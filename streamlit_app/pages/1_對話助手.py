@@ -150,17 +150,21 @@ with st.sidebar:
                 n_items = sum(len(items) for items in constructs.values())
                 demographics = result.get("demographic_columns") or []
                 structural = result.get("structural_model") or {}
-                lines = [
-                    f"✅ 已上傳「{uploaded.name}」：{result.get('rows')} 筆資料、{result.get('columns')} 個欄位。",
-                    f"自動偵測到 **{len(constructs)} 個構面、{n_items} 題**"
-                    + (f"，以及 {len(demographics)} 個人口統計欄位" if demographics else "")
-                    + "。分組與題目在下方表格，可以直接沿用，也可以跟我說要怎麼調整。",
-                ]
-                if structural:
+                lines = [f"✅ 已上傳「{uploaded.name}」：{result.get('rows')} 筆資料、{result.get('columns')} 個欄位。"]
+                if constructs:
+                    lines.append(f"自動偵測到 **{len(constructs)} 個構面、{n_items} 題**"
+                                 + (f"，以及 {len(demographics)} 個人口統計欄位" if demographics else "")
+                                 + "。分組與題目在下方表格，可以直接沿用，也可以跟我說要怎麼調整。")
+                else:
+                    # A Google Forms export: headers are question text, so
+                    # nothing says which construct an item belongs to.
+                    lines.append("**沒有偵測到構面**：欄位名稱是題目文字，沒有構面資訊。請告訴我每個構面包含哪些題目"
+                                 "（例如「沈浸感：影片具有沈浸感、影片具沈浸感」），或把欄位名稱改成「構面 - 題目」後重新上傳。")
+                if structural and constructs:
                     lines.append("檔案附的結構路徑已經生效"
                                  + (f"（已自動建立宣告 #{result.get('declaration_id')}，作為驗證性分析的時間基準點）" if result.get("auto_declared") else "")
                                  + "，可以直接說「開始分析」，或先討論要不要調整。")
-                else:
+                elif constructs:
                     lines.append("接下來告訴我結構路徑（例如：「信任會影響態度，態度會影響使用意向」），或直接說「用這個分組開始分析」。")
                 content = "\n\n".join(lines)
                 st.session_state[turns_key].append({"role": "assistant", "content": content, "upload_summary": {
@@ -378,6 +382,11 @@ def _render_tool_call(name: str, result: dict) -> None:
         for ho_name, info in (result.get("higher_order_constructs") or {}).items():
             kind = "形成性" if info.get("formative") else "反映性"
             lines.append(f"二階構面 {ho_name}（{kind}）＝ {'、'.join(info.get('dimensions', []))}")
+        removed = result.get("removed") or {}
+        for key, label in (("constructs", "已移除構面"), ("paths", "已移除路徑"),
+                           ("higher_order_constructs", "已取消二階構面"), ("formative_constructs", "已改回反映性")):
+            if removed.get(key):
+                lines.append(f"{label}：{'、'.join(removed[key])}")
         # Older turns have no *_changed flags: treat them as changed.
         cd = result.get("construct_dict") if result.get("construct_dict_changed", True) else None
         sm = result.get("structural_model") if result.get("structural_model_changed", True) else None
@@ -386,6 +395,8 @@ def _render_tool_call(name: str, result: dict) -> None:
         with st.container(border=True):
             for line in lines:
                 st.caption(f"✅ {line}")
+            if result.get("warning"):
+                st.warning(result["warning"])
             if cd:
                 n_items = sum(len(v) for v in cd.values())
                 with st.expander(f"✅ 已更新構面宣告：{len(cd)} 個構面、{n_items} 題"):

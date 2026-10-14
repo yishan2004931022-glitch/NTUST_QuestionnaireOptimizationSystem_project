@@ -3160,3 +3160,122 @@ class TestPredictiveSummary:
         assert s["C"]["level"] == "缺乏"
         s = predictive_summary({"c1": item(.1, True), "c2": item(.2, True)}, constructs, structural)
         assert s["C"]["level"] == "高"
+
+
+class TestGoogleFormsExportAndChatSafeguards:
+    """Fixes from the 金幼齡 (Google Forms) end-to-end test."""
+
+    class Req:
+        headers = {"x-session-id": "gf"}
+        state = type("S", (), {})()
+        url = type("U", (), {"path": "/chat"})()
+
+    def _forms_df(self, n=60):
+        rng = np.random.default_rng(2)
+        f = rng.normal(size=n)
+        item = lambda: np.clip(np.round(3 + f + rng.normal(scale=0.8, size=n)), 1, 5).astype(int)
+        return pd.DataFrame({
+            "時間戳記": pd.date_range("2025-09-26", periods=n, freq="h"),
+            "您的性別為？": rng.choice(["女", "男"], n),
+            "您的最高教育程度為？": rng.choice(["小學", "國中", "高中", "大學", "碩士"], n),
+            "常觀看短影音的平台": rng.choice(["IG", "IG, 小紅書", "小紅書", "IG, FB", "FB"], n),
+            "影片具有沈浸感": item(), "我願意看更多內容": item(),
+            "我可能會按讚、留言或分享這隻影片": item(), "我可能會按讚、留言或分享這隻影片.1": item(),
+            "我可能會按讚、留言或分享這隻影片.2": item(),
+        })
+
+    def test_forms_export_is_not_misgrouped(self):
+        df = self._forms_df()
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            df.to_excel(tmp.name, index=False)
+            out, constructs, _, demographics, _ = load_data(tmp.name)
+        assert constructs == {}  # no bogus construct from the .1/.2 copies
+        assert "時間戳記" not in demographics and "影片具有沈浸感" not in demographics
+        assert {"您的性別為？", "您的最高教育程度為？", "常觀看短影音的平台"} <= set(demographics)
+        checks = {c["key"]: c for c in main_module._data_checks(out, constructs, None, demographics, 0)}
+        assert checks["items_not_grouped"]["level"] == "required"
+        assert "我可能會按讚、留言或分享這隻影片.1" in checks["items_not_grouped"]["items"]
+        assert "multi_select" in checks and "unassigned_columns" not in checks
+
+    def test_sample_profile_labels_order_and_multi_select(self):
+        from app.stats_engine import describe_sample
+        df = self._forms_df()
+        prof = describe_sample(df, ["您的性別為？", "您的最高教育程度為？", "常觀看短影音的平台"])
+        assert all(c["label"] == c["value"] for c in prof["您的性別為？"])  # text is its own label, no 「代碼」
+        assert [c["value"] for c in prof["您的最高教育程度為？"]] == ["小學", "國中", "高中", "大學", "碩士"]
+        multi = prof["常觀看短影音的平台（複選）"]
+        assert {c["value"] for c in multi} == {"IG", "小紅書", "FB"} and sum(c["pct"] for c in multi) > 100
+
+    def test_straight_lining_needs_enough_items_in_chat_mode(self):
+        df = pd.DataFrame({"A1": [3, 1, 2, 5] * 10, "A2": [3, 2, 2, 4] * 10, "A3": [3, 1, 3, 5] * 10})
+        res = detect_careless_responses(df, {"A": ["A1", "A2", "A3"]}, merge_straightlining=True)
+        assert res["flagged_count"] == 0 and not res["criteria"]["straight_lining_judged"]
+
+    def test_exclusion_reason_must_come_from_the_user(self):
+        df = TestChatDataQualityAndExclusion()._df()
+        session = {**TestChatDataQualityAndExclusion()._session(df), "chat_history": [{"role": "user", "content": "排除第 5 列"}]}
+        ex = main_module._tool_exec_exclude_respondents
+        assert "error" in ex(session, self.Req(), {"rows": [5], "reason": "整份問卷答案完全相同"})
+        session["chat_history"].append({"role": "user", "content": "排除第 5 列，理由是整份答案都一樣"})
+        assert ex(session, self.Req(), {"rows": [5], "reason": "整份答案都一樣"})["rows_now"] == 119
+
+    def test_declaration_removals_and_replacement(self):
+        df = pd.DataFrame(np.random.default_rng(1).integers(1, 6, (40, 6)), columns=["a1", "a2", "b1", "b2", "c1", "c2"])
+        s = {"df": df, "construct_dict": {"A": ["a1", "a2"], "B": ["b1", "b2"], "C": ["c1", "c2"], "X": ["a2", "b1"]},
+             "chat_structural_model": {"C": ["A", "B", "X"]}, "declaration_id": 1}
+        decl = main_module._tool_exec_set_declaration
+        assert decl(s, self.Req(), {"remove_constructs": ["X"]})["removed"] == {"constructs": ["X"]}
+        assert "X" not in s["construct_dict"] and s["chat_structural_model"] == {"C": ["A", "B"]}
+        decl(s, self.Req(), {"higher_order_constructs": {"AB": {"dimensions": ["A", "B"]}}, "structural_model": {"C": ["AB"]}})
+        decl(s, self.Req(), {"remove_higher_order": ["AB"]})
+        assert s["higher_order_constructs"] == {} and s["chat_structural_model"] == {"C": ["A", "B"]}
+        decl(s, self.Req(), {"structural_model": {"C": ["A"]}, "replace_structural_model": True})
+        assert s["chat_structural_model"] == {"C": ["A"]}
+        assert "warning" in decl(s, self.Req(), {"construct_dict": {"Y": ["a1", "c1"]}})
+        assert "error" in decl(s, self.Req(), {"remove_paths": [{"from": "B", "to": "C"}]})
+
+    def test_l2_gate_can_be_passed_with_a_reason(self, monkeypatch):
+        df = TestL2Gate()._bad_and_good_df()
+        session = {"df": df, "construct_dict": {"G": ["G1", "G2", "G3"], "N": ["N1", "N2", "N3"]},
+                   "chat_structural_model": {"G": ["N"]}, "dataset_id": 1, "declaration_id": 1}
+        blocked = main_module._compute_measurement_structural(session, self.Req(), {})
+        assert blocked["structural"]["blocked_by_l2_gate"] and blocked["structural"]["how_to_continue"]
+        released = main_module._compute_measurement_structural(session, self.Req(), {"override_l2_reason": "先看路徑結果"})
+        assert "bootstrapping" in released["structural"] and released["structural"]["l2_override"]["reason"] == "先看路徑結果"
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: {"paths": {}, "validity": {"htmt": {}}})
+        r = main_module._tool_exec_run_seminr_validation(session, self.Req(), {})  # the same constructs stay released
+        assert "error" not in r and any("探索性" in n for n in r["model_notes"])
+        assert any(e["action"].endswith("_l2_override") and e["is_exploratory"] for e in audit_db.get_audit_history("gf", limit=20))
+
+    def test_fallback_on_timeout_and_reply_from_tool_results(self):
+        import asyncio
+
+        class APITimeoutError(Exception):
+            pass
+
+        calls = []
+
+        class Completions:
+            async def create(self, model, **kw):
+                calls.append(model)
+                if model == "slow":
+                    raise APITimeoutError("Request timed out.")
+                return "ok"
+        client = type("C", (), {"chat": type("Ch", (), {"completions": Completions()})()})()
+        assert asyncio.run(main_module._openai_create_with_fallback(client, ["slow", "fast"])) == ("ok", "fast")
+        reply = main_module._tool_fallback_reply([{"name": "exclude_respondents", "result": {
+            "action": "exclude", "rows_now": 158, "rows_original": 162, "warning": "第 20 列沒有被作答品質檢查標記"}}])
+        assert "158 / 162" in reply and "第 20 列沒有被作答品質檢查標記" in reply
+
+    def test_unbacked_save_claim_and_label_mismatch(self):
+        assert main_module._UNBACKED_SAVE_CLAIM.search("對照已補齊這部分的對照記錄")
+        assert not main_module._UNBACKED_SAVE_CLAIM.search("先前已排除的第 117 列")
+        df = pd.DataFrame({"音樂": [1, 2, 3, 4, 5] * 8})
+        session = {"df": df, "demographic_columns": ["音樂"], "construct_dict": {}}
+        res = main_module._tool_exec_describe_sample(session, self.Req(), {"value_labels": {"音樂": {"1": "是", "2": "否"}}})
+        assert "3、4、5" in res["label_mismatch"]
+
+    def test_reliability_verdict_follows_alpha(self):
+        from app.export import _rel_verdict
+        assert _rel_verdict({"cronbach_alpha": 0.689, "rho_a": 0.694, "composite_reliability": 0.865, "ave": 0.762}).startswith("CR、AVE 達標")
+        assert _rel_verdict({"cronbach_alpha": 0.8, "rho_a": 0.8, "composite_reliability": 0.9, "ave": 0.7}) == "達標"

@@ -167,6 +167,18 @@ def _rel_ok(v: Dict[str, Any]) -> bool:
     return (v.get("ave") or 0) >= 0.5 and (v.get("composite_reliability") or 0) >= 0.7
 
 
+def _rel_verdict(v: Dict[str, Any], lang: str = "zh") -> str:
+    """Verdict against the table's own criteria (α, ρA, CR ≥ .70; AVE ≥ .50).
+    It used to read only CR/AVE, so α .689 showed 「達標」 under a note
+    saying α must reach .70."""
+    if not _rel_ok(v):
+        return "Not met" if lang == "en" else "未達"
+    low = [name for name, key in (("α", "cronbach_alpha"), ("ρA", "rho_a")) if v.get(key) is not None and v[key] < 0.7]
+    if low:
+        return (f"CR and AVE met; {', '.join(low)} below .70" if lang == "en" else f"CR、AVE 達標；{'、'.join(low)} 未達")
+    return "Met" if lang == "en" else "達標"
+
+
 def item_assessment(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
     """One row per item: loading (R when available, else the fast engine),
     item VIF, and a verdict a questionnaire designer can act on."""
@@ -437,8 +449,14 @@ def _summary_lines(bundle: Dict[str, Any], lang: str = "zh") -> List[str]:
     rel = (bundle.get("r_full") or {}).get("reliability") or {}
     if rel:
         ok = [c for c, v in rel.items() if _rel_ok(v)]
-        lines.append(t(f"測量模型：{len(ok)} / {len(rel)} 個構面的 CR ≥ 0.70 且 AVE ≥ 0.50。",
-                       f"Measurement model: {len(ok)} of {len(rel)} constructs meet CR ≥ 0.70 and AVE ≥ 0.50."))
+        # The count includes second-order constructs; say so, or 「7 個構面」
+        # above and 「8 / 8」 here read as a contradiction.
+        second = [c for c in rel if c in (bundle["model"].get("higher_order") or {})]
+        low_alpha = [c for c, v in rel.items() if _rel_ok(v) and (v.get("cronbach_alpha") or 1) < 0.7]
+        lines.append(t(f"測量模型：{len(ok)} / {len(rel)} 個構面" + (f"（含二階構面 {'、'.join(second)}）" if second else "")
+                       + "的 CR ≥ 0.70 且 AVE ≥ 0.50" + (f"；{'、'.join(low_alpha)} 的 Cronbach's α 低於 0.70" if low_alpha else "") + "。",
+                       f"Measurement model: {len(ok)} of {len(rel)} constructs" + (f" (including the second-order {', '.join(second)})" if second else "")
+                       + " meet CR ≥ 0.70 and AVE ≥ 0.50" + (f"; Cronbach's α is below 0.70 for {', '.join(low_alpha)}" if low_alpha else "") + "."))
     cmv = bundle.get("cmv") or {}
     if cmv.get("harman_first_factor_pct") is not None:
         fails = _cmv_failures(cmv)
@@ -693,10 +711,12 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                          "Flagging does not remove anyone; exclusion is the researcher's decision based on response quality.")))
         if merged:
             b.append(("note", t(f"判斷標準：多變量離群為 Mahalanobis D² > {crit.get('mahalanobis_threshold')}（χ² 臨界值，α = {crit.get('mahalanobis_alpha')}，{crit.get('n_items')} 題）；"
-                                f"直線作答為連續 {crit.get('long_string_threshold')} 題以上相同或整份答案相同"
+                                + (f"直線作答為連續 {crit.get('long_string_threshold')} 題以上相同或整份答案相同" if crit.get("straight_lining_judged", True)
+                                 else f"題目少於 {crit.get('min_items_straight_lining')} 題，未判斷直線作答")
                                 + (f"；作答過快依「{crit.get('time_column')}」欄位最快的 5%" if crit.get("time_column") else "") + "。",
                                 f"Criteria: multivariate outlier = Mahalanobis D² > {crit.get('mahalanobis_threshold')} (χ² critical value, α = {crit.get('mahalanobis_alpha')}, {crit.get('n_items')} items); "
-                                f"straight-lining = {crit.get('long_string_threshold')}+ identical consecutive answers or the same answer to every item"
+                                + (f"straight-lining = {crit.get('long_string_threshold')}+ identical consecutive answers or the same answer to every item" if crit.get("straight_lining_judged", True)
+                                 else f"straight-lining was not judged (fewer than {crit.get('min_items_straight_lining')} items)")
                                 + (f"; speeding = fastest 5% on 「{crit.get('time_column')}」" if crit.get("time_column") else "") + ".")))
         counts = {s: sum(1 for r in dq.get("respondents") or [] if s in (r.get("signals_triggered") or [])) for s in dq.get("signals_used") or []}
         if counts:
@@ -750,7 +770,7 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
             for j, (val, cut) in enumerate(zip(vals, (0.7, 0.7, 0.7, 0.5))):
                 if val is not None and val < cut and c not in formative:
                     flags.add((i, j + 1))
-            rows.append([c, *(_num(x) for x in vals), "—" if c in formative else _w("達標" if _rel_ok(v) else "未達", lang)])
+            rows.append([c, *(_num(x) for x in vals), "—" if c in formative else _rel_verdict(v, lang)])
         b.append(T(t("信度與收斂效度", "Reliability and convergent validity"),
                    [t("構面", "Construct"), "Cronbach's α", "ρA", t("CR（ρC）", "CR (ρC)"), "AVE", t("判定", "Criteria")], rows, flags=flags,
                    note=t("R/seminr。判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。形成性構面不適用；二階構面的數值描述的是一階構面之間的關係。",
@@ -2140,11 +2160,14 @@ GUIDE = [
     ("題項清單", "每一題的代碼、負荷量、VIF、判定與建議", "決定下一版問卷要保留、修改或刪除哪些題目"),
     ("樣本品質", "觸發品質訊號的樣本（✓ 表示觸發）；黃底為建議複查", "回頭檢查可疑問卷"),
     ("樣本排除紀錄", "優化搜尋中每條路徑排除的樣本、Cook's D 與 L1 訊號", "說明探索性分析排除了誰"),
-    ("原始資料", "上傳時的資料（已排除有缺值的列），前四欄為標記（含依作答品質排除）；資料本身沒有修改", "追溯每一筆樣本"),
+    ("原始資料", "上傳時的全部資料，前幾欄為標記（建議複查、依作答品質排除、因缺值未納入分析）；資料本身沒有修改", "追溯每一筆樣本"),
     ("優化後資料", "分析實際使用的資料：去掉依作答品質排除的樣本與 Stage A 移除的題項（有排除或刪題時才會出現）", "以相同資料重跑模型"),
     ("構面對照", "構面、題項欄位、反映性／形成性、所屬二階構面", "核對模型設定"),
     ("structural_model", "結構路徑（dependent → independent）", "與資料一起另存成 .xlsx，可重新上傳本系統或匯入 SmartPLS"),
 ]
+
+
+ORIGINAL_MARKER_COLUMNS = ("原始檔案列號", "L1建議複查", "優化搜尋中被排除（路徑）", "依作答品質排除（理由）", "因缺值未納入分析")
 
 
 def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
@@ -2166,10 +2189,19 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
     # Markers first, so they stay in view next to the row number (frozen).
     quality_excluded = {e["file_row"]: e.get("reason", "") for e in bundle["meta"].get("excluded") or []}
     original = df.copy()
-    original.insert(0, "依作答品質排除（理由）", [quality_excluded.get(_file_row(idx), "") for idx in df.index])
-    original.insert(0, "優化搜尋中被排除（路徑）", ["；".join(excluded.get(idx, [])) for idx in df.index])
-    original.insert(0, "L1建議複查", ["是" if idx in flagged else "" for idx in df.index])
-    original.insert(0, "原始檔案列號", [_file_row(idx) for idx in df.index])
+    # Rows dropped at upload for empty cells belong here too: the sheet is
+    # the uploaded data, and it was one row short of the file.
+    missing = bundle.get("missing_rows")
+    missing_idx = set()
+    if isinstance(missing, pd.DataFrame) and not missing.empty:
+        missing_idx = set(missing.index)
+        original = pd.concat([original, missing[[c for c in original.columns if c in missing.columns]]]).sort_index()
+        original.insert(0, "因缺值未納入分析", ["是" if idx in missing_idx else "" for idx in original.index])
+    rows = original.index
+    original.insert(0, "依作答品質排除（理由）", [quality_excluded.get(_file_row(idx), "") for idx in rows])
+    original.insert(0, "優化搜尋中被排除（路徑）", ["；".join(excluded.get(idx, [])) for idx in rows])
+    original.insert(0, "L1建議複查", ["是" if idx in flagged else "" for idx in rows])
+    original.insert(0, "原始檔案列號", [_file_row(idx) for idx in rows])
 
     sheets: List[Tuple[str, pd.DataFrame]] = []
     sample_rows, _ = _sample_rows(bundle)
@@ -2195,7 +2227,7 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
         formative = set(model.get("formative") or [])
         sheets.append(("信效度", pd.DataFrame([{
             "構面": c, "Cronbach's α": v.get("cronbach_alpha"), "ρA": v.get("rho_a"), "CR": v.get("composite_reliability"),
-            "AVE": v.get("ave"), "判定": "—（形成性）" if c in formative else ("達標" if _rel_ok(v) else "未達"),
+            "AVE": v.get("ave"), "判定": "—（形成性）" if c in formative else _rel_verdict(v),
         } for c, v in rel.items()])))
     order, pairs = _htmt_matrix(bundle)
     if pairs:
@@ -2369,14 +2401,15 @@ def _style_workbook(wb, data_sheets: set) -> None:
         # Data sheets: the item wording is the column name -- keep columns
         # narrow and let the header wrap instead of 60-character-wide columns.
         ws.row_dimensions[1].height = 90 if is_data else 30
-        ws.freeze_panes = "E2" if ws.title == "原始資料" else ("B2" if ws.title in ("區別效度HTMT", "優化後資料") else "A2")
+        markers = sum(1 for c in ws[1] if c.value in ORIGINAL_MARKER_COLUMNS) if ws.title == "原始資料" else 0
+        ws.freeze_panes = f"{get_column_letter(markers + 1)}2" if markers else ("B2" if ws.title in ("區別效度HTMT", "優化後資料") else "A2")
         if ws.max_row > 1:
             ws.auto_filter.ref = ws.dimensions
         for idx, col in enumerate(ws.iter_cols(min_row=1, max_row=min(ws.max_row, 400)), start=1):
             name = col[0].value
             longest = max(units(c.value) for c in col[1:]) if len(col) > 1 else 0
             if is_data:
-                width = 14 if idx > 4 or ws.title != "原始資料" else max(units(name) + 2, 10)
+                width = 14 if idx > markers else max(units(name) + 2, 10)
             else:
                 width = min(max(longest, units(name), 6) + 3, 56)
             ws.column_dimensions[get_column_letter(idx)].width = width
@@ -2411,6 +2444,7 @@ def _style_workbook(wb, data_sheets: set) -> None:
             tint_rows("L1建議複查", lambda v: v == "是", fills["review"])
             tint_rows("優化搜尋中被排除（路徑）", lambda v: bool(v), fills["excluded"])
             tint_rows("依作答品質排除（理由）", lambda v: bool(v), fills["excluded"])
+            tint_rows("因缺值未納入分析", lambda v: v == "是", fills["excluded"])
         elif ws.title == "題項清單":
             tint_rows("判定", lambda v: isinstance(v, str) and v.startswith("保留・"), fills["review"])
             tint_rows("判定", lambda v: isinstance(v, str) and v.startswith(VERDICT_ATTENTION), fills["excluded"])

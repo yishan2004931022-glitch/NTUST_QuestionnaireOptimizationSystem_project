@@ -5,6 +5,7 @@ PLS-SEM computation + AI Optimization Engine (Two-Tier Loop)
 """
 
 import os
+import re
 import pandas as pd
 import numpy as np
 import statsmodels.api as sm
@@ -18,6 +19,72 @@ from typing import Dict, List, Tuple, Optional
 # ─────────────────────────────────────────────
 # PHASE 0: Data Ingestion
 # ─────────────────────────────────────────────
+
+# pandas renames a repeated header "Q" to "Q.1", "Q.2"... -- Google Forms
+# exports one column per question, so a question asked again for another
+# video/condition arrives this way.
+_PANDAS_DUP_SUFFIX = re.compile(r"^(.*)\.(\d+)$")
+
+_DEMOGRAPHIC_WORDS = re.compile(
+    r"性別|年齡|年紀|歲|教育|學歷|收入|所得|薪資|職業|職稱|職級|年級|科系|婚姻|居住|地區|縣市|年資|族群|宗教|"
+    r"gender|sex|age|education|income|occupation|job|grade|marital|region",
+    re.IGNORECASE,
+)
+
+
+# Short labels for a variable rather than a statement (資訊背景調查, 公司員工數).
+_LABEL_ENDINGS = re.compile(r"(調查|人數|員工數|次數|秒數|數|程度|類別|別|時間|代碼|編號|id)$", re.IGNORECASE)
+
+
+def repeated_question_groups(columns) -> Dict[str, List[str]]:
+    """{question text: [its columns]} for questions that appear more than
+    once (pandas suffixed the copies with .1, .2...)."""
+    names = [str(c) for c in columns]
+    present = set(names)
+    groups: Dict[str, List[str]] = {}
+    for col in names:
+        m = _PANDAS_DUP_SUFFIX.match(col)
+        if m and m.group(1) in present:
+            groups.setdefault(m.group(1), [m.group(1)]).append(col)
+    return groups
+
+
+def is_timestamp_column(series: pd.Series, name: str) -> bool:
+    return pd.api.types.is_datetime64_any_dtype(series) or str(name).strip().lower() in ("時間戳記", "timestamp", "時間", "填答時間戳記")
+
+
+def multi_select_options(series: pd.Series) -> Optional[List[str]]:
+    """Options of a check-box question exported as one text column
+    ("IG, 小紅書, FB"), or None. Google Forms joins the chosen options with
+    ", "; a column counts when at least 15% of answers hold more than one
+    option and the parts also occur on their own."""
+    values = series.dropna().astype(str)
+    if values.empty or pd.api.types.is_numeric_dtype(series):
+        return None
+    joined = values[values.str.contains(", ", regex=False)]
+    if len(joined) < max(3, 0.15 * len(values)):
+        return None
+    parts = [p.strip() for v in values for p in v.split(", ") if p.strip()]
+    singles = set(values[~values.str.contains(", ", regex=False)].str.strip())
+    if not singles & set(parts):
+        return None
+    return sorted(set(parts))
+
+
+def looks_like_rating_item(series: pd.Series, name: str) -> bool:
+    """A single column that is probably a questionnaire item (a statement
+    rated 1-5/1-7...), not a demographic: whole numbers within 1-10 with at
+    least 3 distinct answers, and a header that reads like a question
+    rather than a short label such as 性別 or 教育程度. Live, 17 rating items
+    of a Google Forms export were listed as coded demographics."""
+    name = str(name).strip()
+    if len(name) < 6 or _DEMOGRAPHIC_WORDS.search(name) or _LABEL_ENDINGS.search(name):
+        return False
+    values = pd.to_numeric(series, errors="coerce").dropna()
+    if values.empty or values.nunique() < 3 or not (values % 1 == 0).all():
+        return False
+    return values.min() >= 1 and values.max() <= 10
+
 
 def _parse_structural_sheet(sm_df: pd.DataFrame) -> Optional[Dict[str, List[str]]]:
     """
@@ -94,17 +161,32 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
     df.columns = [str(c).strip() for c in df.columns]
 
     rows_before = len(df)
+    missing_rows = df[df.isna().any(axis=1)]
     df = df.dropna()
     rows_dropped_for_missing = rows_before - len(df)
+    # The dropped rows themselves, so the exported "original data" sheet can
+    # still list every uploaded row; callers pop this right away.
+    df.attrs["missing_rows"] = missing_rows
 
     # Auto-detect construct dict from "ConstructName - ItemLabel" headers
     construct_dict: Dict[str, List[str]] = {}
     plain_items: Dict[str, List[str]] = {}
 
+    # Neither a construct nor a demographic: the submission time, and copies
+    # of a repeated question (grouping "Q.1", "Q.2" by their digit-stripped
+    # prefix made one bogus construct out of three videos' answers while the
+    # first video's column, which has no suffix, went to the demographics).
+    repeated = {c for cols in repeated_question_groups(df.columns).values() for c in cols}
+    timestamps = {c for c in df.columns if is_timestamp_column(df[c], c)}
+
     for col in df.columns:
+        if col in timestamps:
+            continue
         if " - " in col:
             construct = col.split(" - ")[0].strip()
             construct_dict.setdefault(construct, []).append(col)
+        elif col in repeated:
+            plain_items.setdefault(col, []).append(col)
         else:
             # Try prefix matching: TR1 → TR, PE1 → PE, etc.
             prefix = ''.join(c for c in col if not c.isdigit())
@@ -133,7 +215,9 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
     for construct in list(construct_dict.keys()):
         items = construct_dict[construct]
         if len(items) < 2:
-            demographic_columns.extend(items)
+            # A lone rating item (often a repeated question) is left for the
+            # researcher to assign; the upload checks say so.
+            demographic_columns.extend(c for c in items if c not in repeated and not looks_like_rating_item(df[c], c))
             del construct_dict[construct]
 
     structural_model = None
@@ -600,6 +684,9 @@ def _longest_run(values: np.ndarray) -> int:
     return longest
 
 
+MIN_ITEMS_STRAIGHT_LINING = 6
+
+
 def detect_careless_responses(
     df: pd.DataFrame,
     construct_dict: Dict[str, List[str]],
@@ -632,7 +719,8 @@ def detect_careless_responses(
     its own. Every respondent also gets the underlying values (Mahalanobis
     D², longest run, row SD) so the size of a flag can be judged.
     """
-    all_items = [item for items in construct_dict.values() for item in items if item in df.columns]
+    # dict.fromkeys: an item declared in two constructs is still one answer.
+    all_items = list(dict.fromkeys(item for items in construct_dict.values() for item in items if item in df.columns))
     sub = df[all_items].apply(pd.to_numeric, errors="coerce")
     n = len(sub)
 
@@ -653,7 +741,15 @@ def detect_careless_responses(
     long_string_threshold = max(2, int(len(all_items) * long_string_ratio))
     runs = sub.apply(lambda row: _longest_run(row.values), axis=1)
     all_identical = (irv == 0).fillna(False)
-    if merge_straightlining:
+    # On a handful of items the same answer throughout is ordinary: live,
+    # 3 items flagged 54 of 162 respondents (33%) as "whole questionnaire
+    # identical". Below MIN_ITEMS_STRAIGHT_LINING the chat assistant
+    # (merge_straightlining) doesn't judge it at all.
+    straight_lining_judged = not merge_straightlining or len(all_items) >= MIN_ITEMS_STRAIGHT_LINING
+    if not straight_lining_judged:
+        all_identical = pd.Series(False, index=sub.index)
+        runs = pd.Series(0, index=sub.index)
+    elif merge_straightlining:
         signals["straight_lining"] = ((runs >= long_string_threshold) | all_identical).fillna(False)
     else:
         signals["low_irv"] = (irv <= irv_cutoff).fillna(False)
@@ -706,6 +802,8 @@ def detect_careless_responses(
             "long_string_threshold": long_string_threshold,
             "irv_cutoff": round(float(irv_cutoff), 3),
             "time_column": time_column if "fast_response" in flag_df.columns else None,
+            "straight_lining_judged": straight_lining_judged,
+            "min_items_straight_lining": MIN_ITEMS_STRAIGHT_LINING,
         },
     }
 
@@ -1246,18 +1344,76 @@ def describe_sample(df: pd.DataFrame, demographic_columns: List[str],
             # A continuous variable (e.g. age in years): summarize instead of listing every value.
             out[col] = [{"value": "mean_sd", "label": f"{series.mean():.2f} ± {series.std():.2f}", "n": total, "pct": None}]
             continue
-        try:
-            ordered = sorted(counts.index, key=lambda v: float(v))
-        except (TypeError, ValueError):
-            ordered = sorted(counts.index, key=str)
+        options = multi_select_options(series)
+        if options:
+            # Check-box question: each option counted once per respondent
+            # who chose it, so the percentages add up to more than 100%.
+            chosen = series.astype(str).str.split(", ")
+            option_counts = {o: int(chosen.apply(lambda parts: o in [p.strip() for p in parts]).sum()) for o in options}
+            out[f"{col}（複選）"] = [{"value": o, "label": o, "n": n, "pct": round(n / total * 100, 1)}
+                                    for o, n in sorted(option_counts.items(), key=lambda kv: -kv[1])]
+            continue
+        numeric = pd.api.types.is_numeric_dtype(series)
+        if numeric:
+            ordered = sorted(counts.index, key=float)
+        else:
+            rank = _category_order(list(counts.index))
+            # Ordered answers (education, frequency, agreement, 1-3小時...)
+            # keep their order; others go from most to least common. Sorting
+            # by text put 國中/大學/小學/碩士/高中 in that order.
+            ordered = sorted(counts.index, key=rank) if rank else list(counts.index)
         col_labels = {str(k): v for k, v in (labels.get(col) or {}).items()}
         rows = []
         for v in ordered:
             key = str(int(v)) if isinstance(v, (float, np.floating)) and float(v).is_integer() else str(v)
-            rows.append({"value": key, "label": col_labels.get(key), "n": int(counts[v]),
+            # A text category is its own name; only numeric codes need one
+            # from the researcher (they used to show as 「代碼 女」).
+            label = col_labels.get(key) or (None if numeric else key)
+            rows.append({"value": key, "label": label, "n": int(counts[v]),
                          "pct": round(float(counts[v]) / total * 100, 1)})
         out[col] = rows
     return out
+
+
+# Ordered answer words, most specific first; the number is the position.
+_ORDERED_WORDS = [
+    ("非常不同意", 1), ("很不同意", 1), ("不太同意", 2), ("不同意", 2), ("普通", 3), ("一般", 3), ("中立", 3), ("尚可", 3),
+    ("非常同意", 5), ("很同意", 5), ("同意", 4),
+    ("小學", 1), ("國小", 1), ("國中", 2), ("初中", 2), ("高中", 3), ("高職", 3), ("專科", 4), ("大學", 5), ("學士", 5),
+    ("碩士", 6), ("研究所", 6), ("博士", 7),
+    ("完全不", 0), ("從不", 0), ("從來不", 0), ("幾乎不", 1), ("很少", 2), ("偶爾", 3), ("每月", 4), ("一個月", 4),
+    ("一週1次", 5), ("每週1次", 5), ("一週一次", 5), ("每週一次", 5), ("每週", 6), ("一週", 6), ("每天", 8), ("每日", 8),
+]
+_CHINESE_DIGITS = {"一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _category_order(values: List) -> Optional[callable]:
+    """A sort key for answers that have a natural order, or None when some
+    answer has no recognisable position (then the caller sorts by count)."""
+    def key(v):
+        text = str(v).strip()
+        m = re.match(r"^(\d+(?:\.\d+)?)", text)
+        if m:
+            base = float(m.group(1))
+        else:
+            for word, pos in _ORDERED_WORDS:
+                if word in text:
+                    return pos
+            if text[:1] in _CHINESE_DIGITS:
+                base = float(_CHINESE_DIGITS[text[:1]])
+            else:
+                return None
+        # 「一小時內」 comes before 「1-3小時」, 「6小時以上」 after 「3-6小時」.
+        if re.search(r"內|以下|以內|未滿", text):
+            base -= 0.1
+        elif re.search(r"以上|超過", text):
+            base += 0.1
+        return base
+    keys = [key(v) for v in values]
+    if any(k is None for k in keys):
+        return None
+    positions = dict(zip(values, keys))
+    return lambda v: positions[v]
 
 
 def describe_items(df: pd.DataFrame, construct_dict: Dict[str, List[str]]) -> List[dict]:

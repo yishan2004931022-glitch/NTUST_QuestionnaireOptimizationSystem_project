@@ -32,6 +32,11 @@ from typing import Optional
 
 from app.stats_engine import (
     load_data,
+    MIN_ITEMS_STRAIGHT_LINING,
+    repeated_question_groups,
+    is_timestamp_column,
+    looks_like_rating_item,
+    multi_select_options,
     calc_cronbach,
     calc_loadings_ave_cr,
     calc_cross_loadings,
@@ -465,6 +470,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
 
     try:
         df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing = load_data(tmp_path)
+        missing_rows = df.attrs.pop("missing_rows", None)
         user_id = _resolve_user_id(request)
         declaration_id = _get_user_session(request).get("declaration_id")
         auto_declaration = None
@@ -487,6 +493,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "construct_dict": construct_dict,
             "demographic_columns": demographic_columns,
             "rows_dropped_for_missing": rows_dropped_for_missing,
+            "missing_rows": missing_rows,
             "filepath": tmp_path,
             "dataset_id": dataset_record["id"],
             "declaration_id": declaration_id,
@@ -514,7 +521,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             )
         if auto_declaration:
             chat_seed += f"。系統已經自動建立宣告 #{auto_declaration['id']}（時間戳記：{auto_declaration['created_at']}），作為驗證性分析的基準點。"
-        if not calc_item_stems(construct_dict):
+        if not construct_dict:
+            chat_seed += "（沒有偵測到任何構面：欄位名稱是題目文字，沒有構面資訊，要請我說明每個構面包含哪些題目，不要自己分組）"
+        elif not calc_item_stems(construct_dict):
             # Code-only headers (TE1, OE2...) carry no construct meaning. A
             # prompt rule alone didn't stop Gemini from glossing TE as
             # 「技術期望/效能」 -- stating the fact in the conversation itself does.
@@ -564,7 +573,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
                 + (f"（原始 {len(df) + rows_dropped_for_missing} 筆，因缺值移除 {rows_dropped_for_missing} 筆）" if rows_dropped_for_missing else "")
                 + f"，偵測到 {len(construct_dict)} 個構面"
                 + (f"、{len(demographic_columns)} 個人口統計/控制欄位" if demographic_columns else "")
-                + (f"，並讀到 {len(structural_model)} 條結構路徑宣告" if structural_model else "")
+                + (f"，並讀到 {sum(len(v) for v in structural_model.values())} 條結構路徑宣告" if structural_model else "")
                 + (f"，已自動建立宣告 #{auto_declaration['id']}（作為驗證性分析基準點）。" if auto_declaration else "。")
             ),
         }
@@ -1084,6 +1093,32 @@ def _check_l2_gate(df, construct_dict: Dict[str, List[str]], formative_construct
     result = optimize_measurement(df, latent_constructs, formative_constructs=formative_constructs)
     blocked = [e["construct"] for e in result["log"] if e["action"] in ("⚠️ 無可救藥", "❌ 計算錯誤")]
     return len(blocked) == 0, blocked
+
+
+L2_OVERRIDE_HINT = ("要告訴使用者兩個選擇：先處理這些構面（檢視題項、或移除這個構面），或說明理由後仍繼續看結構結果"
+                    "（會標記為探索性，結構結果要保守解讀）。使用者給了理由才帶 override_l2_reason 再呼叫一次，不要自己填理由。")
+
+
+def _chat_l2_override(session: Dict, request: Request, blocked: List[str], args: dict, action: str) -> Optional[dict]:
+    """The chat's way past the L2 gate (the REST endpoints have
+    override_l2_gate). Live, one two-item construct with alpha .41 blocked
+    every structural result and R validation, and the chat could only say
+    "不行". A reason from the user releases the gate for these constructs
+    for the rest of the session; it is logged as exploratory."""
+    reason = str(args.get("override_l2_reason") or "").strip()
+    if reason:
+        session["l2_override"] = {"reason": reason, "constructs": sorted(blocked),
+                                  "at": datetime.now(timezone.utc).isoformat()}
+        audit_db.log_action(
+            _resolve_user_id(request), f"{action}_l2_override",
+            dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+            request_params={"blocked_constructs": blocked, "override_reason": reason},
+            is_exploratory=True,
+        )
+    override = session.get("l2_override")
+    if override and set(blocked) <= set(override.get("constructs") or []):
+        return override
+    return None
 
 
 def _validate_higher_order_spec(higher_order: Dict[str, dict], known_constructs: set) -> str:
@@ -1741,6 +1776,15 @@ CHAT_SYSTEM_PROMPT = (
     "要分析時（例如使用者說「開始分析」）才執行。工具結果有 repeat_note 時照它的說明簡短回覆，不要重寫一次完整報告。"
     "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
     "說明區別效度時以 HTMT 為主，Fornell-Larcker 是較舊、較寬鬆的補充判準。"
+    "(k) 使用者要刪除構面、刪除路徑、取消二階構面或改回反映性時，用 set_declaration 的 remove_constructs／remove_paths／remove_higher_order／remove_formative；"
+    "使用者完整重述「我的結構模型是…」時帶 replace_structural_model=true 和完整的 structural_model。"
+    "只有工具結果的 removed 裡列出的項目才算已移除，沒列出的不能說已刪除；結果有 warning 時要轉告使用者。"
+    "(l) 結構分析或 R 驗證被 L2 關卡擋下時，不能只說「不行」：要說明有兩條路——先處理未達標的構面，或說明理由後繼續（標記為探索性、解讀要保守）；"
+    "使用者說了理由（例如「先看看路徑結果」「這個構面理論上一定要保留」）才帶 override_l2_reason 呼叫，理由用使用者的說法。"
+    "(m) 工具結果有 key_facts、summary、signals_note、straight_lining_note、label_mismatch 時，數字照它們說：樣本數用 key_facts.n_used，"
+    "HTMT ≥ 0.85 的配對要全部列出，建議複查的筆數照 summary；signals_note、label_mismatch 要轉告使用者。"
+    "(n) 說「已記錄／已儲存／已設定／已補齊」之前，這一輪一定要真的呼叫對應的工具（預期結果、構面、路徑用 set_declaration；代碼對照用 describe_sample 帶 value_labels）；"
+    "沒有呼叫工具就不能說已經存好。系統狀態裡有「最近一次 R 完整版驗證」時，使用者問剛剛的係數就照它回答。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -1748,7 +1792,7 @@ CHAT_TOOLS_OPENAI = [
         "type": "function",
         "function": {
             "name": "set_declaration",
-            "description": "設定或更新構面（測量模型）與結構路徑宣告。只帶要更新的部分即可，沒提到的構面/路徑會維持原樣（合併，不是整個覆蓋）。",
+            "description": "設定或更新構面（測量模型）與結構路徑宣告。只帶要更新的部分即可，沒提到的構面/路徑會維持原樣（合併，不是整個覆蓋）；要刪除構面、路徑、二階或形成性設定用 remove_* 參數，使用者完整重述結構模型時帶 replace_structural_model=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1785,6 +1829,27 @@ CHAT_TOOLS_OPENAI = [
                             },
                         },
                     },
+                    "remove_constructs": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "要刪除的構面名稱（例如自動偵測錯的構面）。連同它的結構路徑、形成性設定一起移除；二階構面剩不到 2 個一階構面時也會移除。",
+                    },
+                    "remove_paths": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"}}},
+                        "description": "要刪除的結構路徑，每一筆 {from: 自變數構面, to: 依變數構面}。",
+                    },
+                    "remove_higher_order": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "要取消的二階構面名稱。用到它的路徑會改回由它的一階構面預測；一階構面本身保留。",
+                    },
+                    "remove_formative": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "改回反映性測量的構面名稱。",
+                    },
+                    "replace_structural_model": {
+                        "type": "boolean",
+                        "description": "true 表示用這次帶的 structural_model 整個取代原本的結構路徑（使用者完整重述「我的結構模型是…」時用）；預設 false 為合併。",
+                    },
                 },
             },
         },
@@ -1796,7 +1861,7 @@ CHAT_TOOLS_OPENAI = [
             "description": "對目前已上傳的資料與已宣告的構面/結構模型，依序執行 L1 資料品質檢測、L2 測量模型信效度診斷、L3 結構路徑顯著性分析並回傳結果。"
                            "只在使用者要求分析（例如「開始分析」「幫我診斷」），或宣告剛改變、需要重新分析時呼叫；"
                            "使用者只是說明預期結果、構面意義或研究背景時不要呼叫（用 set_declaration 記下即可）。",
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {"type": "object", "properties": {"override_l2_reason": {"type": "string", "description": "測量模型有構面未通過 L2 關卡、使用者明確說明理由後仍要繼續時才帶，填使用者的理由；不要自己填。之後同一批構面不會再被擋，結果標記為探索性。"}}},
         },
     },
     {
@@ -1836,6 +1901,7 @@ CHAT_TOOLS_OPENAI = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "override_l2_reason": {"type": "string", "description": "測量模型有構面未通過 L2 關卡、使用者明確說明理由後仍要繼續時才帶，填使用者的理由；不要自己填。之後同一批構面不會再被擋，結果標記為探索性。"},
                     "bootstrap": {"type": "integer", "description": "bootstrap 迭代次數，預設 5000（PLS-SEM 報告標準），通常不用指定"},
                     "mediation": {
                         "type": "array",
@@ -1951,7 +2017,7 @@ CHAT_TOOLS_OPENAI += [
                 "type": "object",
                 "properties": {
                     "rows": {"type": "array", "items": {"type": "integer"}, "description": "要排除的原始檔案列號（check_data_quality 回傳的 file_row）。restore=true 時可省略，代表全部加回。"},
-                    "reason": {"type": "string", "description": "排除理由，用使用者自己的說法（例如「整份問卷答案完全相同，判定為隨意作答」）。"},
+                    "reason": {"type": "string", "description": "排除理由，用使用者自己的說法（例如「整份問卷答案完全相同，判定為隨意作答」）。使用者沒說理由時不要呼叫、也不要自己填，先問使用者。"},
                     "restore": {"type": "boolean", "description": "true 表示把 rows（或全部已排除的樣本）加回來。"},
                 },
             },
@@ -2143,6 +2209,14 @@ def _split_joined_items(construct_dict: Dict, columns: set) -> Dict[str, List[st
     return fixed
 
 
+def _items_in_several_constructs(construct_dict: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    owners: Dict[str, List[str]] = {}
+    for construct, items in construct_dict.items():
+        for item in items:
+            owners.setdefault(item, []).append(construct)
+    return {item: cs for item, cs in owners.items() if len(cs) > 1}
+
+
 def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     new_cd = args.get("construct_dict") or {}
@@ -2175,17 +2249,79 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     new_formative = args.get("formative_constructs")
     new_higher_order = args.get("higher_order_constructs")
 
+    # Removals and replacement work on copies; nothing is written to the
+    # session until every check below has passed. Before these existed a
+    # declaration could only grow: live, a wrongly auto-detected construct
+    # could not be deleted (its items then counted twice) and a second-order
+    # construct could not be undone, so the report mixed both models.
+    cd = copy.deepcopy(session.get("construct_dict") or {})
+    sm = copy.deepcopy(session.get("chat_structural_model") or {})
+    ho = copy.deepcopy(session.get("higher_order_constructs") or {})
+    formative = list(session.get("formative_constructs") or [])
+    removed: Dict[str, list] = {}
+
+    def _as_list(value) -> List[str]:
+        return [str(v) for v in value] if isinstance(value, list) else []
+
+    remove_constructs = _as_list(args.get("remove_constructs"))
+    remove_higher_order = _as_list(args.get("remove_higher_order"))
+    remove_formative = _as_list(args.get("remove_formative"))
+    remove_paths = [p for p in (args.get("remove_paths") or []) if isinstance(p, dict)]
+    replace_sm = _coerce_bool(args.get("replace_structural_model"), False)
+
+    unknown_removals = sorted(set(remove_constructs) - set(cd)) + sorted(set(remove_higher_order) - set(ho))
+    if unknown_removals:
+        return {"error": f"要移除的構面不存在，沒有套用這次宣告：{unknown_removals}。目前的構面是：{sorted(cd)}，二階構面是：{sorted(ho)}"}
+    for name in remove_higher_order:
+        # Paths that named the second-order construct go back to its dimensions.
+        dims = list(ho.pop(name).get("dimensions") or [])
+        for dv in list(sm):
+            if dv == name:
+                sm.pop(dv)
+            elif name in sm[dv]:
+                sm[dv] = [x for x in sm[dv] if x != name] + [d for d in dims if d not in sm[dv] and d != dv]
+        removed.setdefault("higher_order_constructs", []).append(name)
+    for name in remove_constructs:
+        cd.pop(name)
+        sm.pop(name, None)
+        for dv in list(sm):
+            sm[dv] = [x for x in sm[dv] if x != name]
+            if not sm[dv]:
+                sm.pop(dv)
+        formative = [c for c in formative if c != name]
+        for ho_name in list(ho):
+            dims = [d for d in (ho[ho_name].get("dimensions") or []) if d != name]
+            if len(dims) < 2:
+                ho.pop(ho_name)
+                removed.setdefault("higher_order_constructs", []).append(ho_name)
+            else:
+                ho[ho_name] = {**ho[ho_name], "dimensions": dims}
+        removed.setdefault("constructs", []).append(name)
+    for path in remove_paths:
+        iv, dv = str(path.get("from") or ""), str(path.get("to") or "")
+        if iv not in (sm.get(dv) or []):
+            return {"error": f"沒有 {iv} → {dv} 這條路徑，沒有套用這次宣告。目前的路徑：" +
+                             "；".join(f"{a} → {b}" for b, ivs in sm.items() for a in ivs)}
+        sm[dv] = [x for x in sm[dv] if x != iv]
+        if not sm[dv]:
+            sm.pop(dv)
+        removed.setdefault("paths", []).append(f"{iv} → {dv}")
+    for name in remove_formative:
+        if name in formative:
+            formative.remove(name)
+            removed.setdefault("formative_constructs", []).append(name)
+
     # Validate every part before applying any of it: the higher-order check
     # used to run after construct_dict/structural_model were already written
     # to the session, so a bad spec left a half-applied declaration.
-    known_constructs = set(session.get("construct_dict", {}).keys()) | set(new_cd.keys())
+    known_constructs = set(cd) | set(new_cd.keys())
     if new_higher_order and isinstance(new_higher_order, dict):
         bad = _validate_higher_order_spec(new_higher_order, known_constructs)
         if bad:
             return {"error": f"高階構面設定有問題，沒有套用這次宣告：{bad}"}
     structural_names = (
         known_constructs
-        | set(session.get("higher_order_constructs") or {})
+        | set(ho)
         | (set(new_higher_order) if isinstance(new_higher_order, dict) else set())
         | (set(df.columns) if df is not None else set())
     )
@@ -2205,20 +2341,30 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         not_constructs = sorted({str(c) for c in new_formative} - known_constructs)
         if not_constructs:
             return {"error": f"形成性構面必須是已宣告的構面，沒有套用這次宣告：{not_constructs}"}
+    if replace_sm and not new_sm:
+        return {"error": "replace_structural_model=true 時要帶完整的 structural_model。"}
 
     updated = {}
     # The model often re-sends the whole declaration with a small change (or
     # none); *_changed tells the chat page whether there's anything to show.
-    if new_cd:
-        before = copy.deepcopy(session.get("construct_dict") or {})
-        session["construct_dict"] = _merge_dict_of_lists(session.get("construct_dict"), new_cd)
+    cd_before = copy.deepcopy(session.get("construct_dict") or {})
+    sm_before = copy.deepcopy(session.get("chat_structural_model") or {})
+    if new_cd or "constructs" in removed:
+        session["construct_dict"] = _merge_dict_of_lists(cd, new_cd)
         updated["construct_dict"] = session["construct_dict"]
-        updated["construct_dict_changed"] = session["construct_dict"] != before
-    if new_sm:
-        before = copy.deepcopy(session.get("chat_structural_model") or {})
-        session["chat_structural_model"] = _merge_dict_of_lists(session.get("chat_structural_model"), new_sm)
+        updated["construct_dict_changed"] = session["construct_dict"] != cd_before
+    if new_sm or removed.get("paths") or removed.get("constructs") or removed.get("higher_order_constructs"):
+        session["chat_structural_model"] = _merge_dict_of_lists({} if replace_sm else sm, new_sm)
         updated["structural_model"] = session["chat_structural_model"]
-        updated["structural_model_changed"] = session["chat_structural_model"] != before
+        updated["structural_model_changed"] = session["chat_structural_model"] != sm_before
+    if removed.get("higher_order_constructs") or removed.get("constructs"):
+        session["higher_order_constructs"] = ho
+        updated["higher_order_constructs"] = ho
+    if removed.get("formative_constructs") or removed.get("constructs"):
+        session["formative_constructs"] = formative
+        updated["formative_constructs"] = formative
+    if removed:
+        updated["removed"] = removed
     if new_expected and isinstance(new_expected, str) and new_expected.strip():
         # Narrative-only, by design -- see create_declaration's docstring.
         # Never read this key anywhere that decides what to compute.
@@ -2233,9 +2379,14 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         merged_higher_order.update(new_higher_order)
         session["higher_order_constructs"] = merged_higher_order
         updated["higher_order_constructs"] = merged_higher_order
+    duplicated = _items_in_several_constructs(session.get("construct_dict") or {})
+    if duplicated and (new_cd or removed):
+        updated["warning"] = ("這些題項同時屬於多個構面，會被重複計算：" +
+                              "；".join(f"{item}（{'、'.join(cs)}）" for item, cs in duplicated.items()) +
+                              "。請確認每題要放在哪個構面，再移除錯誤的構面或重新設定題項。")
 
     if not updated:
-        return {"error": "沒有帶 construct_dict、structural_model、expected_outcome、formative_constructs 或 higher_order_constructs，沒有東西可以更新"}
+        return {"error": "沒有帶任何要新增、修改或移除的內容，沒有東西可以更新"}
 
     # Same rule as /upload's auto-declaration: the first time this session
     # holds a complete theory (constructs + structural paths) and nothing
@@ -2289,6 +2440,17 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     } for r in result["respondents"] if r["recommend_review"]]
     if session.get("excluded_respondents"):
         result["already_excluded"] = session["excluded_respondents"]
+    # Stated outright: live, a reply said 「0 筆」 for a result with
+    # flagged_count 4, and accepted 「至少 3 個訊號」 with only 2 available.
+    result["summary"] = (f"{result['flagged_count']} / {result['total_respondents']} 筆建議複查"
+                         + (f"（其中 {result['all_identical_count']} 筆整份答案完全相同，不論門檻都會列出）" if result.get("all_identical_count") else ""))
+    n_signals = len(result.get("signals_used") or [])
+    if result.get("min_signals_required", 0) > n_signals:
+        result["signals_note"] = (f"這份資料只有 {n_signals} 種訊號可用（{'、'.join(result.get('signals_used') or [])}），"
+                                  f"「至少 {result['min_signals_required']} 個訊號」不可能成立，只會列出整份答案完全相同的樣本；"
+                                  "有作答時間欄位時可以加上作答過快這個訊號。")
+    if not (result.get("criteria") or {}).get("straight_lining_judged", True):
+        result["straight_lining_note"] = f"題目少於 {MIN_ITEMS_STRAIGHT_LINING} 題，沒有判斷直線作答與整份答案相同。"
     return result
 
 
@@ -2370,7 +2532,46 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
             en=("Single-item constructs in the paths", f"{', '.join(single_in_paths)} had only one item, so reliability and convergent validity could not be computed.",
                 "Check whether the construct's other items are missing (consistent column names), then re-upload."))
     assigned = {i for items in (construct_dict or {}).values() for i in items} | set(demographic_columns or [])
-    unassigned = [c for c in df.columns if c not in assigned]
+    unassigned = [c for c in df.columns if c not in assigned and not is_timestamp_column(df[c], c)]
+    # Rating items that ended up in no construct: a Google Forms export has
+    # question text for headers, so nothing groups them. Live, 17 of 18
+    # items went unnoticed and the analysis ran on one bogus construct.
+    repeated = repeated_question_groups(df.columns)
+    repeated_cols = {c for cols in repeated.values() for c in cols}
+    loose_items = [c for c in unassigned if c in repeated_cols or looks_like_rating_item(df[c], c)]
+    unassigned = [c for c in unassigned if c not in loose_items]
+    n_assigned_items = sum(len(items) for items in latent.values())
+    if len(loose_items) >= 3:
+        level = "required" if not latent or len(loose_items) >= n_assigned_items else "suggested"
+        rep = [q for q, cols in repeated.items() if any(c in loose_items for c in cols)]
+        rep_text = (f"其中 {len(rep)} 題在問卷中重複出現（例如每部影片各問一次）：{'、'.join(rep[:4])}{'…' if len(rep) > 4 else ''}；"
+                    "同一題的各次作答不一定屬於同一個構面，請依研究設計決定。") if rep else ""
+        add(level, "items_not_grouped", f"{len(loose_items)} 個題目沒有分到任何構面",
+            f"這些欄位看起來是量表題（1–{int(pd.to_numeric(df[loose_items].stack(), errors='coerce').max())} 分），但欄位名稱沒有構面資訊，所以沒有進入信效度與結構分析：{'、'.join(map(str, loose_items[:6]))}{'…' if len(loose_items) > 6 else ''}。{rep_text}",
+            "直接告訴我每個構面包含哪些題目，例如「沈浸感：影片具有沈浸感、影片具沈浸感」；或把欄位名稱改成「構面 - 題目」格式後重新上傳。",
+            loose_items,
+            en=(f"{len(loose_items)} items assigned to no construct",
+                f"These columns look like rating items but their headers carry no construct, so they were left out of the reliability and structural analyses: {', '.join(map(str, loose_items[:6]))}{'…' if len(loose_items) > 6 else ''}."
+                + (f" {len(rep)} question(s) appear more than once (e.g., asked for each video); repeated answers do not necessarily belong to one construct." if rep else ""),
+                "Tell the chat assistant which items form each construct, or rename the columns to \"construct - item\" and re-upload."))
+    duplicated = {}
+    for construct, its in (construct_dict or {}).items():
+        for it in its:
+            duplicated.setdefault(it, []).append(construct)
+    duplicated = {it: cs for it, cs in duplicated.items() if len(cs) > 1}
+    if duplicated:
+        add("required", "items_in_several_constructs", "有題目同時屬於多個構面",
+            "這些題目會被重複計算：" + "；".join(f"{it}（{'、'.join(cs)}）" for it, cs in list(duplicated.items())[:5]) + ("…" if len(duplicated) > 5 else "") + "。",
+            "告訴我每題要放在哪個構面，或移除錯誤的構面。", list(duplicated),
+            en=("Items in several constructs", "These items are counted more than once: " + "; ".join(f"{it} ({', '.join(cs)})" for it, cs in list(duplicated.items())[:5]) + ".",
+                "Say which construct each item belongs to, or remove the wrong construct."))
+    multi = [c for c in demographic_columns or [] if c in df.columns and multi_select_options(df[c])]
+    if multi:
+        add("suggested", "multi_select", "有複選題",
+            f"{'、'.join(multi)} 是複選題（一格裡有多個選項）；樣本基本資料表會改成逐一計算每個選項的人數，百分比加總會超過 100%。",
+            "確認選項拼法一致（例如 YT、Youtube 會被當成不同選項）；需要的話在原始檔案統一後重新上傳。", multi,
+            en=("Multiple-choice questions", f"{', '.join(multi)} hold several options per answer; the sample profile counts each option, so percentages add up to more than 100%.",
+                "Make option spellings consistent (e.g., YT vs Youtube) and re-upload if needed."))
     if unassigned:
         add("suggested", "unassigned_columns", f"{len(unassigned)} 個欄位沒有分到任何構面",
             f"這些欄位不會進入分析：{'、'.join(map(str, unassigned[:10]))}{'…' if len(unassigned) > 10 else ''}。可能是欄位名稱不符合「構面 - 題目」或代碼格式。",
@@ -2516,7 +2717,7 @@ def _fast_structural_model(session: Dict) -> tuple:
     return expanded, note
 
 
-def _compute_measurement_structural(session: Dict) -> dict:
+def _compute_measurement_structural(session: Dict, request: Optional[Request] = None, args: Optional[dict] = None) -> dict:
     """L2 (+ L3 if L2 passes). Split out of the old run_full_pipeline body
     for the same reason as _compute_data_quality above."""
     df = session["df"]
@@ -2554,8 +2755,8 @@ def _compute_measurement_structural(session: Dict) -> dict:
     structural = None
     if not structural_model:
         structural = {"skipped": True, "reason": "還沒有結構路徑宣告"}
-    elif not l2_passed:
-        structural = {"blocked_by_l2_gate": True, "blocked_constructs": l2_blocked}
+    elif not l2_passed and not _chat_l2_override(session, request, l2_blocked, args or {}, "chat_run_full_pipeline"):
+        structural = {"blocked_by_l2_gate": True, "blocked_constructs": l2_blocked, "how_to_continue": L2_OVERRIDE_HINT}
     else:
         try:
             bootstrapping = calc_bootstrapping(df, latent_constructs, structural_model, 300)
@@ -2575,6 +2776,8 @@ def _compute_measurement_structural(session: Dict) -> dict:
         except Exception as e:
             structural = {"error": str(e)}
 
+    if not l2_passed and isinstance(structural, dict) and "bootstrapping" in structural:
+        structural["l2_override"] = {**session["l2_override"], "note": "使用者選擇在這些構面未達標的情況下繼續，這次的結構結果屬探索性，解讀要保守。"}
     result = {"measurement": measurement, "structural": structural}
     if fast_note:
         result["fast_engine_note"] = fast_note
@@ -2609,7 +2812,7 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
     if not construct_dict:
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
 
-    result = {"data_quality": _compute_data_quality(session, chat=True), **_compute_measurement_structural(session)}
+    result = {"data_quality": _compute_data_quality(session, chat=True), **_compute_measurement_structural(session, request, args)}
     # Same data and declarations as the previous quick diagnosis: the numbers
     # are identical (seeded bootstrap), so tell the model not to retell them.
     key = _analysis_state_key(session)
@@ -2659,7 +2862,7 @@ def _tool_exec_analyze_measurement_structural(session: Dict, request: Request, a
     if not construct_dict:
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
 
-    result = _compute_measurement_structural(session)
+    result = _compute_measurement_structural(session, request, args)
     session["last_pipeline_result"] = {**session.get("last_pipeline_result", {}), **result}
 
     audit_db.log_action(
@@ -2956,8 +3159,11 @@ def _tool_exec_run_seminr_validation(
             )}
 
     l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs, formative_constructs)
+    l2_override = None
     if not l2_passed:
-        return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），跑區辨效度驗證沒有意義，請先處理這些構面。"}
+        l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
+        if not l2_override:
+            return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{L2_OVERRIDE_HINT}"}
 
     mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
     # Each mediation hop must be a path in the model actually estimated.
@@ -3010,6 +3216,15 @@ def _tool_exec_run_seminr_validation(
     if result.get("error"):
         return {"error": f"區辨效度驗證失敗：{result['error']}"}
 
+    # A second-order construct is built from its dimensions, so its HTMT
+    # with them is meaningless (live: 1.228 and 1.199, which the report then
+    # told the user to fix by rewording items).
+    htmt_raw = (result.get("validity") or {}).get("htmt") or {}
+    if higher_order and htmt_raw:
+        own = {frozenset((n, d)) for n, spec in higher_order.items() for d in spec.get("dimensions") or []}
+        result["validity"]["htmt"] = {row: {col: v for col, v in cols.items() if frozenset((row, col)) not in own}
+                                      for row, cols in htmt_raw.items()}
+
     audit_db.log_action(
         _resolve_user_id(request), audit_action,
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
@@ -3046,6 +3261,23 @@ def _tool_exec_run_seminr_validation(
         )
     if formative_constructs:
         model_notes.append(f"這次的 R 模型把 {'、'.join(sorted(formative_constructs))} 當成形成性構面估計。")
+    # The facts a reply most often got wrong, stated outright: live, a reply
+    # mentioned one HTMT above 0.90 out of four and said the model used 158
+    # respondents (it used 162).
+    pairs = sorted(((row, col, v) for row, cols in ((result.get("validity") or {}).get("htmt") or {}).items()
+                    for col, v in (cols or {}).items() if v is not None and v >= 0.85
+                    and row not in (formative_constructs or set()) and col not in (formative_constructs or set())),
+                   key=lambda x: -x[2])
+    if audit_action == "chat_run_seminr_validation":
+        session["last_r_validation"] = {"paths": trimmed.get("paths") or {}, "n": int(len(df)), "key": _analysis_state_key(session)}
+    trimmed["key_facts"] = {
+        "n_used": int(len(df)),
+        "excluded_rows": [e["file_row"] for e in session.get("excluded_respondents") or []],
+        "htmt_at_or_above_0_85": [f"{a}–{b} {v:.3f}" for a, b, v in pairs],
+        "note": "回覆時樣本數用 n_used；HTMT ≥ 0.85 的配對要全部列出，不能只挑一個。",
+    }
+    if l2_override:
+        model_notes.append(f"{'、'.join(l2_blocked)} 的信效度未達標，使用者說明理由（{l2_override['reason']}）後選擇繼續；這次結果屬探索性，解讀要保守。")
     if model_notes:
         trimmed["model_notes"] = model_notes
         trimmed["structural_model_used"] = structural_model
@@ -3094,7 +3326,8 @@ def _tool_exec_describe_sample(session: Dict, request: Request, args: dict) -> d
     new_labels = args.get("value_labels") or {}
     unknown = [c for c in new_labels if c not in demographics]
     if unknown:
-        return {"error": f"{'、'.join(unknown)} 不是這份資料的人口統計欄位（目前的人口統計欄位：{'、'.join(demographics) or '無'}），代碼對照沒有儲存。"}
+        return {"error": f"{'、'.join(unknown)} 不是這份資料的人口統計欄位（目前的人口統計欄位：{'、'.join(demographics) or '無'}），代碼對照沒有儲存。"
+                         "如果它是量表題（例如 1–5 分），不需要代碼對照，告訴使用者它被當成題目、可以分到構面。"}
     labels = {**(session.get("value_labels") or {})}
     for col, mapping in new_labels.items():
         labels[col] = {**labels.get(col, {}), **{str(k): str(v) for k, v in (mapping or {}).items()}}
@@ -3104,6 +3337,21 @@ def _tool_exec_describe_sample(session: Dict, request: Request, args: dict) -> d
         "item_descriptives": describe_items(df, session.get("construct_dict") or {}),
         "n": int(len(df)),
     }
+    # Live, a code book said 1=是 2=否 for two columns whose answers were
+    # 1-5; the labels were taken as given and nobody noticed.
+    mismatches = []
+    for col, mapping in new_labels.items():
+        rows = result["sample_profile"].get(col) or []
+        in_data = {r["value"] for r in rows if r["value"] != "mean_sd"}
+        given = {str(k) for k in (mapping or {})}
+        missing, unused = sorted(in_data - given), sorted(given - in_data)
+        if missing or unused:
+            mismatches.append(f"{col}：資料裡的代碼是 {'、'.join(sorted(in_data)) or '（連續數值）'}，"
+                              + (f"對照沒有涵蓋 {'、'.join(missing)}" if missing else "")
+                              + ("；" if missing and unused else "")
+                              + (f"對照裡的 {'、'.join(unused)} 在資料中沒有出現" if unused else ""))
+    if mismatches:
+        result["label_mismatch"] = ("代碼對照跟實際資料不一致，請跟使用者確認（定義表與資料可能不同、或這欄其實是量表題）：" + "；".join(mismatches))
     unlabeled = [c for c, rows in result["sample_profile"].items() if any(r.get("label") is None and r["value"] != "mean_sd" for r in rows)]
     if unlabeled:
         result["unlabeled_note"] = f"{'、'.join(unlabeled)} 只有數字代碼、沒有類別名稱；請使用者說明代碼意義（例如「性別 1=男 2=女」）後再帶 value_labels 呼叫。"
@@ -3145,6 +3393,30 @@ def _tool_exec_check_data_quality(session: Dict, request: Request, args: dict) -
     return result
 
 
+# Words that only say *which* rows to exclude. What is left of the user's
+# message after removing them (and digits/punctuation) is their reason.
+_EXCLUDE_COMMAND_WORDS = re.compile(
+    r"排除|刪除|刪掉|移除|拿掉|去掉|剔除|踢掉|第|列|行|筆|號|和|跟|與|及|還有|以及|把|將|請|幫我|幫忙|麻煩|我要|我想|要|"
+    r"這些|這|那些|那|個|樣本|受訪者|資料|吧|好|的|了|也|一起|都|全部|先|再|就|row|rows",
+    re.IGNORECASE,
+)
+
+
+def _latest_user_message(session: Dict, request: Request) -> Optional[str]:
+    """The message that triggered the current chat turn, or None when the
+    tool isn't running inside a chat turn (direct calls, tests)."""
+    history = session.get("chat_history" if _chat_assistant_request(request) else "staged_chat_history") or []
+    if not history or history[-1].get("role") != "user":
+        return None
+    return str(history[-1].get("content") or "")
+
+
+def _message_gives_reason(message: str) -> bool:
+    residue = _EXCLUDE_COMMAND_WORDS.sub("", message)
+    residue = re.sub(r"[\W\d_]+", "", residue)
+    return len(residue) >= 2
+
+
 def _tool_exec_exclude_respondents(session: Dict, request: Request, args: dict) -> dict:
     """Quality-based exclusion. The uploaded data is kept (df_original) and
     never modified; session["df"] becomes the data every later analysis
@@ -3172,6 +3444,13 @@ def _tool_exec_exclude_respondents(session: Dict, request: Request, args: dict) 
         reason = str(args.get("reason") or "").strip()
         if not reason:
             return {"error": "排除樣本一定要有理由（reason），請先問使用者排除的原因。"}
+        # Live, 「排除第 117 列」 came back excluded with a reason the model
+        # wrote itself, and that reason went into the audit log and report
+        # as the researcher's. The reason has to be in what the user said.
+        user_message = _latest_user_message(session, request)
+        if user_message is not None and not _message_gives_reason(user_message):
+            return {"error": "使用者這則訊息沒有說排除的理由，沒有排除任何樣本。不要自己填理由：請先問使用者為什麼要排除這幾列，"
+                             "等使用者回答後再用他的說法呼叫。"}
         index_by_row = {_file_row_number(i): i for i in original.index}
         unknown = [r for r in rows if r not in index_by_row]
         if unknown:
@@ -3420,7 +3699,8 @@ def _analysis_state_key(session: Dict) -> str:
     return json.dumps([session.get("dataset_id"), session.get("construct_dict") or {}, session.get("chat_structural_model") or {},
                        sorted(session.get("formative_constructs") or []), session.get("higher_order_constructs") or {},
                        [e["file_row"] for e in session.get("excluded_respondents") or []],
-                       session.get("dq_min_signals"), session.get("dq_time_column")],
+                       session.get("dq_min_signals"), session.get("dq_time_column"),
+                       (session.get("l2_override") or {}).get("constructs")],
                       ensure_ascii=False, sort_keys=True, default=str)
 
 
@@ -3439,8 +3719,21 @@ def _turn_state_note(session: Dict) -> str:
                      else "目前的資料與宣告還沒做過快速診斷")
         checks = _session_checks(session)
         if checks:
+            # With the columns named: live, the title alone (「人口統計欄位只
+            # 有數字代碼」) had the model telling users 性別 was coded when
+            # it was text and only two other columns were.
             parts.append("資料檢查待補：" + "；".join(
-                f"{'【必要】' if c['level'] == 'required' else ''}{c['title']}" for c in checks))
+                f"{'【必要】' if c['level'] == 'required' else ''}{c['title']}"
+                + (f"（{'、'.join(map(str, c['items'][:4]))}{'…' if len(c['items']) > 4 else ''}）" if c.get("items") else "")
+                for c in checks))
+    last_r = session.get("last_r_validation")
+    if last_r:
+        # Live, 「剛剛 R 驗證的係數是多少？」 got 「工具結果裡沒有記錄」 a few
+        # turns after the run: tool results never enter the stored history.
+        parts.append(f"最近一次 R 完整版驗證（{last_r['n']} 筆）的路徑："
+                     + "；".join(f"{p} β={v.get('beta'):.3f}, p={v.get('p_value'):.3f}" for p, v in last_r["paths"].items()
+                                 if v.get("beta") is not None and v.get("p_value") is not None)
+                     + ("（之後資料或宣告有改過，這是舊結果）" if last_r.get("key") != _analysis_state_key(session) else ""))
     return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
 
 
@@ -3478,8 +3771,10 @@ def _friendly_llm_error(exc: Exception) -> str:
 # One LLM call's time limit, and no SDK-level retries: the OpenAI SDK
 # otherwise retries 429/5xx twice with backoff before raising, so each
 # overloaded model in the fallback chain burned extra time first -- a live
-# turn with two 503ing models ran past the page's 180s timeout.
-LLM_REQUEST_TIMEOUT = 90
+# turn with two 503ing models ran past the page's 180s timeout. A timeout
+# now moves on to the next model too, so it is kept short: 90s per model
+# left users waiting 100-160s for a 500.
+LLM_REQUEST_TIMEOUT = 45
 
 
 # Provider-side "try again later" statuses worth retrying on a different
@@ -3488,6 +3783,14 @@ LLM_REQUEST_TIMEOUT = 90
 # "model is currently experiencing high demand" is a 503). Anything else
 # (400/401/404...) is a request/config problem another model won't fix.
 FALLBACK_STATUSES = {429, 500, 502, 503, 504}
+# A model that hangs (timeout) or drops the connection carries no status
+# code. Live, Gemini's first fallback timed out while the primary 503ed and
+# the whole turn failed although the next fallback would have answered.
+FALLBACK_ERROR_TYPES = {"APITimeoutError", "APIConnectionError"}
+
+
+def _should_fall_back(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) in FALLBACK_STATUSES or type(exc).__name__ in FALLBACK_ERROR_TYPES
 
 
 def _llm_model_chain(primary: str) -> List[str]:
@@ -3511,9 +3814,10 @@ async def _openai_create_with_fallback(client, models: List[str], **kwargs):
         try:
             return await client.chat.completions.create(model=m, **kwargs), m
         except Exception as e:
-            if getattr(e, "status_code", None) not in FALLBACK_STATUSES:
+            if not _should_fall_back(e):
                 raise
-            logger.warning("LLM model %s unavailable (%s), trying next fallback", m, getattr(e, "status_code", None))
+            logger.warning("LLM model %s unavailable (%s), trying next fallback", m,
+                           getattr(e, "status_code", None) or type(e).__name__)
             last_exc = e
     raise last_exc
 
@@ -3524,6 +3828,47 @@ REPEAT_TOOL_CALL_RESULT = {
     "error": "你剛剛已經用完全相同的參數呼叫過這個工具、而且失敗了，這次沒有重新執行。"
               "不要再用一樣的參數重試——請根據前面的錯誤訊息修正參數，或者直接停下來跟使用者說明卡住的原因。",
 }
+
+
+TOOL_DONE_LABELS = {
+    "set_declaration": "更新構面與結構路徑宣告",
+    "run_full_pipeline": "快速診斷（資料品質、信效度、結構路徑）",
+    "check_data_quality": "作答品質檢查",
+    "exclude_respondents": "更新排除的樣本",
+    "describe_sample": "樣本基本資料與題項描述統計",
+    "check_common_method_bias": "共同方法變異檢定",
+    "search_reference_documents": "查詢參考文獻",
+    "run_ipma": "重要性-表現分析（IPMA）",
+    "rerun_optimization": "優化搜尋（探索性）",
+    "run_seminr_validation": "R 完整版驗證",
+}
+
+
+def _tool_fallback_reply(tool_results: List[Dict]) -> str:
+    """Reply for a turn whose tools ran but whose LLM call then failed.
+    Live, a 500 here hid work that had already happened: an exclusion was
+    applied but its "not flagged" warning never reached the user, and the
+    retry only said "already excluded". Built from the tool results alone,
+    so it can't misstate a number."""
+    lines = ["AI 服務在整理回覆時暫時沒有回應，不過下面這些步驟已經完成（結果已保存，表格在下方）："]
+    for t in tool_results:
+        label = TOOL_DONE_LABELS.get(t["name"], t["name"])
+        result = t.get("result") or {}
+        if isinstance(result, dict) and result.get("error"):
+            lines.append(f"- {label}：沒有執行成功——{result['error']}")
+            continue
+        detail = ""
+        if t["name"] == "exclude_respondents" and isinstance(result, dict):
+            if result.get("action") == "restore":
+                detail = f"：已加回第 {', '.join(map(str, result.get('restored_rows') or []))} 列"
+            else:
+                detail = "：已排除"
+            detail += f"，目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆，原始資料沒有被修改"
+        lines.append(f"- {label}{detail}")
+        if isinstance(result, dict) and result.get("warning"):
+            lines.append(f"  - ⚠️ {result['warning']}")
+    lines.append("\n需要我解讀結果的話，再傳一次訊息即可。")
+    return "\n".join(lines)
 
 
 def _dedupe_key(name: str, args) -> tuple:
@@ -3569,10 +3914,16 @@ async def _call_llm_chat(
         seen_calls = set()
 
         for _ in range(MAX_CHAT_TOOL_ITERATIONS):
-            completion, used = await _openai_create_with_fallback(
-                client, models, temperature=float(temperature), max_tokens=int(max_tokens),
-                tools=tools_openai, messages=convo,
-            )
+            try:
+                completion, used = await _openai_create_with_fallback(
+                    client, models, temperature=float(temperature), max_tokens=int(max_tokens),
+                    tools=tools_openai, messages=convo,
+                )
+            except Exception:
+                if not tool_results:
+                    raise
+                logger.warning("LLM failed after tools ran; replying from tool results", exc_info=True)
+                return _tool_fallback_reply(tool_results), tool_results
             models = models[models.index(used):]
             msg = completion.choices[0].message
             if not msg.tool_calls:
@@ -3622,10 +3973,16 @@ async def _call_llm_chat(
         seen_calls = set()
 
         for _ in range(MAX_CHAT_TOOL_ITERATIONS):
-            msg = cli.messages.create(
-                model=req_model, temperature=float(temperature), max_tokens=int(max_tokens),
-                system=system_prompt, tools=tools_anthropic, messages=convo,
-            )
+            try:
+                msg = cli.messages.create(
+                    model=req_model, temperature=float(temperature), max_tokens=int(max_tokens),
+                    system=system_prompt, tools=tools_anthropic, messages=convo,
+                )
+            except Exception:
+                if not tool_results:
+                    raise
+                logger.warning("LLM failed after tools ran; replying from tool results", exc_info=True)
+                return _tool_fallback_reply(tool_results), tool_results
             if msg.stop_reason != "tool_use":
                 text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
                 if msg.stop_reason == "max_tokens":
@@ -3658,6 +4015,13 @@ async def _call_llm_chat(
 async def chat_progress(request: Request):
     """The step the running /chat request is on (empty when idle)."""
     return {"progress": _get_user_session(request).get("chat_progress")}
+
+
+# A reply that says something was recorded/saved although no tool ran in
+# the turn. Live, 「代碼 1=是 2=否」 got 「已補齊這部分的對照記錄」 and the
+# expected outcome got 「已經記錄下來了」 with no tool call: nothing was saved.
+_UNBACKED_SAVE_CLAIM = re.compile(r"已(經)?(幫您|為您|幫你|為你)?(將|把)?[^。\n]{0,30}?(記錄|記下|儲存|保存|補齊|套用|設定好)")
+UNBACKED_SAVE_NOTE = "\n\n（⚠️ 系統提醒：這一輪沒有執行任何設定或分析，上面說已記錄／已儲存的內容其實還沒有生效。請再說一次，例如「把代碼對照存起來」。）"
 
 
 @app.post("/chat")
@@ -3693,6 +4057,9 @@ async def chat(request: Request, body: ChatInput):
         raise HTTPException(status_code=500, detail=_friendly_llm_error(e))
     finally:
         _set_progress(session, None)
+
+    if not tool_results and _UNBACKED_SAVE_CLAIM.search(reply or ""):
+        reply += UNBACKED_SAVE_NOTE
 
     history.append({"role": "assistant", "content": reply})
 
@@ -4199,6 +4566,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         # What the chat page showed (saved through /ui-state), for 對話紀錄.pdf.
         "transcript": (session.get("ui_state") or {}).get("turns") or [],
         "value_labels": session.get("value_labels") or {},
+        "missing_rows": session.get("missing_rows"),
         "sample_profile": describe_sample(df, session.get("demographic_columns") or [], session.get("value_labels")),
         "item_descriptives": describe_items(df, latent),
         "reference_documents": audit_db.list_reference_documents(session["declaration_id"]) if session.get("declaration_id") else [],
