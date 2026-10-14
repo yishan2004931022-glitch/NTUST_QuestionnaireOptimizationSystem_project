@@ -3229,6 +3229,11 @@ class TestGoogleFormsExportAndChatSafeguards:
         decl(s, self.Req(), {"higher_order_constructs": {"AB": {"dimensions": ["A", "B"]}}, "structural_model": {"C": ["AB"]}})
         decl(s, self.Req(), {"remove_higher_order": ["AB"]})
         assert s["higher_order_constructs"] == {} and s["chat_structural_model"] == {"C": ["A", "B"]}
+        # a second-order construct that was itself predicted hands its predictors to its dimensions
+        decl(s, self.Req(), {"higher_order_constructs": {"AB": {"dimensions": ["A", "B"]}},
+                             "structural_model": {"AB": ["C"]}, "replace_structural_model": True})
+        decl(s, self.Req(), {"remove_higher_order": ["AB"]})
+        assert s["chat_structural_model"] == {"A": ["C"], "B": ["C"]}
         decl(s, self.Req(), {"structural_model": {"C": ["A"]}, "replace_structural_model": True})
         assert s["chat_structural_model"] == {"C": ["A"]}
         assert "warning" in decl(s, self.Req(), {"construct_dict": {"Y": ["a1", "c1"]}})

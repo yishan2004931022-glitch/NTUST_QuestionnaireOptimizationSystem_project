@@ -1767,7 +1767,8 @@ CHAT_SYSTEM_PROMPT = (
     "不要提到工具或欄位名稱（例如 check_data_quality、flagged_details、irv、all_identical、straight_lining）。"
     "使用者明確說要排除哪幾列、並給了理由時，才呼叫 exclude_respondents；看完品質檢查後不要主動提議用優化搜尋看排除後的影響。"
     "(h) 品質可疑的樣本要不要複查，只能依作答品質本身決定；不能說「如果路徑不顯著，可以檢查／排除這些樣本」，"
-    "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料。"
+    "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料；同樣不能說「排除後信效度、HTMT 會比較好看」來建議排除，"
+    "也不要每一則回覆都重提要不要排除——說明過一次後，由使用者自己決定。"
     "(j) 系統狀態裡的「資料檢查待補」是上傳檔案缺少或需要確認的資訊。有【必要】項目時，使用者要求分析或問為什麼某項分析做不了，"
     "要先用白話說明缺了什麼、會影響哪些分析、怎麼補（重新上傳修正後的檔案，或直接在對話中告訴你，例如說出假設路徑），能做的部分照常做；"
     "使用者在對話中補齊後（例如呼叫 set_declaration 設定了路徑）要告訴他這一項已補齊。不要每次都貼出整份清單，只講跟當下問題有關的項目；"
@@ -2277,7 +2278,11 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         dims = list(ho.pop(name).get("dimensions") or [])
         for dv in list(sm):
             if dv == name:
-                sm.pop(dv)
+                # Its predictors go to each dimension (音樂適配 → 情緒反應
+                # becomes 音樂適配 → 愉悅感 and → 興奮感); live, they were dropped.
+                for d in dims:
+                    sm[d] = list(dict.fromkeys((sm.get(d) or []) + [x for x in sm[name] if x != d]))
+                sm.pop(name)
             elif name in sm[dv]:
                 sm[dv] = [x for x in sm[dv] if x != name] + [d for d in dims if d not in sm[dv] and d != dv]
         removed.setdefault("higher_order_constructs", []).append(name)
