@@ -471,6 +471,14 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     try:
         df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing = load_data(tmp_path)
         missing_rows = df.attrs.pop("missing_rows", None)
+        # Only the first sheet (and structural_model) is read; a code book or
+        # a second copy of the data in another sheet is not.
+        unread_sheets = []
+        if suffix == ".xlsx":
+            try:
+                unread_sheets = [n for n in pd.ExcelFile(tmp_path).sheet_names[1:] if n.strip().lower() != "structural_model"]
+            except Exception:
+                pass
         user_id = _resolve_user_id(request)
         declaration_id = _get_user_session(request).get("declaration_id")
         auto_declaration = None
@@ -494,6 +502,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "demographic_columns": demographic_columns,
             "rows_dropped_for_missing": rows_dropped_for_missing,
             "missing_rows": missing_rows,
+            "unread_sheets": unread_sheets,
             "filepath": tmp_path,
             "dataset_id": dataset_record["id"],
             "declaration_id": declaration_id,
@@ -567,7 +576,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "structural_model": structural_model,
             "all_columns": df.columns.tolist(),
             "dataset_id": dataset_record["id"],
-            "upload_checks": _safe_upload_checks(df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing),
+            "upload_checks": _safe_upload_checks(df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing,
+                                                 None, None, unread_sheets),
             "message": (
                 f"成功載入 {len(df)} 份問卷"
                 + (f"（原始 {len(df) + rows_dropped_for_missing} 筆，因缺值移除 {rows_dropped_for_missing} 筆）" if rows_dropped_for_missing else "")
@@ -1782,7 +1792,7 @@ CHAT_SYSTEM_PROMPT = (
     "只有工具結果的 removed 裡列出的項目才算已移除，沒列出的不能說已刪除；結果有 warning 時要轉告使用者。"
     "(l) 結構分析或 R 驗證被 L2 關卡擋下時，不能只說「不行」：要說明有兩條路——先處理未達標的構面，或說明理由後繼續（標記為探索性、解讀要保守）；"
     "使用者說了理由（例如「先看看路徑結果」「這個構面理論上一定要保留」）才帶 override_l2_reason 呼叫，理由用使用者的說法。"
-    "(m) 工具結果有 key_facts、summary、signals_note、straight_lining_note、label_mismatch 時，數字照它們說：樣本數用 key_facts.n_used，"
+    "(m) 工具結果有 key_facts（含 two_item_note）、summary、signals_note、straight_lining_note、label_mismatch 時，數字照它們說：樣本數用 key_facts.n_used，"
     "HTMT ≥ 0.85 的配對要全部列出，建議複查的筆數照 summary；signals_note、label_mismatch 要轉告使用者。"
     "(n) 說「已記錄／已儲存／已設定／已補齊」之前，這一輪一定要真的呼叫對應的工具（預期結果、構面、路徑用 set_declaration；代碼對照用 describe_sample 帶 value_labels）；"
     "沒有呼叫工具就不能說已經存好。系統狀態裡有「最近一次 R 完整版驗證」時，使用者問剛剛的係數就照它回答。"
@@ -2495,7 +2505,8 @@ def _app_version() -> str:
 
 def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]],
                  demographic_columns: List[str], rows_dropped: int = 0,
-                 higher_order: Optional[Dict] = None, value_labels: Optional[Dict] = None) -> List[Dict]:
+                 higher_order: Optional[Dict] = None, value_labels: Optional[Dict] = None,
+                 unread_sheets: Optional[List[str]] = None) -> List[Dict]:
     """What the upload (or the current setup) is missing or should double-check,
     each with its impact and how to fix it -- a safety net for a file that
     didn't carry everything (no structural_model sheet, a column whose name
@@ -2570,6 +2581,25 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
             "告訴我每題要放在哪個構面，或移除錯誤的構面。", list(duplicated),
             en=("Items in several constructs", "These items are counted more than once: " + "; ".join(f"{it} ({', '.join(cs)})" for it, cs in list(duplicated.items())[:5]) + ".",
                 "Say which construct each item belongs to, or remove the wrong construct."))
+    # Answers given by a single respondent in a short category list (性別:
+    # 「海綿寶寶」「變形金剛」 in a real export) are worth a look before the
+    # sample profile goes into a thesis.
+    rare = []
+    for c in demographic_columns or []:
+        if c not in df.columns or pd.api.types.is_numeric_dtype(df[c]) or multi_select_options(df[c]):
+            continue
+        counts = df[c].dropna().astype(str).value_counts()
+        if 2 < len(counts) <= 15 and counts.max() >= 10:
+            singles = [v for v, n in counts.items() if n == 1]
+            if singles:
+                rare.append(f"{c}：{'、'.join(singles[:4])}{'…' if len(singles) > 4 else ''}")
+    if rare:
+        add("suggested", "rare_answers", "人口統計有只出現一次的答案",
+            f"{'；'.join(rare[:4])}{'…' if len(rare) > 4 else ''}。可能是開放填寫的玩笑或打錯字，也可能是真的少數樣本。",
+            "看一下這幾筆的整份作答；確定是無效答案就在原始檔案修正或合併類別後重新上傳，或在論文中說明。",
+            [r.split("：")[0] for r in rare],
+            en=("Demographic answers given only once", f"{'; '.join(rare[:4])}. They may be joke or mistyped answers, or genuinely rare respondents.",
+                "Check these responses; fix or merge invalid answers and re-upload, or explain them in the paper."))
     multi = [c for c in demographic_columns or [] if c in df.columns and multi_select_options(df[c])]
     if multi:
         add("suggested", "multi_select", "有複選題",
@@ -2577,6 +2607,14 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
             "確認選項拼法一致（例如 YT、Youtube 會被當成不同選項）；需要的話在原始檔案統一後重新上傳。", multi,
             en=("Multiple-choice questions", f"{', '.join(multi)} hold several options per answer; the sample profile counts each option, so percentages add up to more than 100%.",
                 "Make option spellings consistent (e.g., YT vs Youtube) and re-upload if needed."))
+    if unread_sheets:
+        add("suggested", "unread_sheets", f"有 {len(unread_sheets)} 張工作表沒有讀取",
+            f"系統只讀第一張工作表的資料（以及 structural_model）；{'、'.join(unread_sheets)} 沒有讀取。如果其中有代碼對照表，裡面的代碼意思不會自動套用。",
+            "需要的代碼意思直接在對話中告訴我（例如「性別 1=男 2=女」）；如果分析的資料不在第一張工作表，把它移到第一張後重新上傳。",
+            list(unread_sheets),
+            en=(f"{len(unread_sheets)} sheet{'s' if len(unread_sheets) > 1 else ''} not read",
+                f"Only the first sheet (and structural_model) is read; {', '.join(unread_sheets)} were not. Code labels in a code-book sheet are not applied.",
+                "Give code meanings in the chat; if the data is not on the first sheet, move it there and re-upload."))
     if unassigned:
         add("suggested", "unassigned_columns", f"{len(unassigned)} 個欄位沒有分到任何構面",
             f"這些欄位不會進入分析：{'、'.join(map(str, unassigned[:10]))}{'…' if len(unassigned) > 10 else ''}。可能是欄位名稱不符合「構面 - 題目」或代碼格式。",
@@ -2665,7 +2703,7 @@ def _session_checks(session: Dict) -> List[Dict]:
     try:
         return _data_checks(_original_df(session), session.get("construct_dict") or {}, session.get("chat_structural_model"),
                             session.get("demographic_columns") or [], session.get("rows_dropped_for_missing") or 0,
-                            session.get("higher_order_constructs"), session.get("value_labels"))
+                            session.get("higher_order_constructs"), session.get("value_labels"), session.get("unread_sheets"))
     except Exception:
         return []
 
@@ -2907,6 +2945,7 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
 
     session["optimized_construct_dict"] = result["stage_a"]["optimized_construct_dict"]
     session["last_pipeline_result"] = {**session.get("last_pipeline_result", {}), "optimize_full_search": result}
+    session["last_optimization_key"] = _analysis_state_key(session)
 
     entry_id = audit_db.log_action(
         _resolve_user_id(request), "optimize_full_search",
@@ -3236,6 +3275,9 @@ def _tool_exec_run_seminr_validation(
         request_params={
             "measurement": measurement, "structural": structural_model,
             "mediation": mediation, "moderation": moderation,
+            # Which data + declarations this ran on, so the report can leave
+            # out a mediation/moderation result from an earlier model.
+            "state_key": _analysis_state_key(session),
             "formative_constructs": sorted(formative_constructs) if formative_constructs else None,
             "higher_order": higher_order,
         },
@@ -3281,6 +3323,14 @@ def _tool_exec_run_seminr_validation(
         "htmt_at_or_above_0_85": [f"{a}–{b} {v:.3f}" for a, b, v in pairs],
         "note": "回覆時樣本數用 n_used；HTMT ≥ 0.85 的配對要全部列出，不能只挑一個。",
     }
+    two_item = [c for c, its in latent_constructs.items() if len(its) == 2 and c not in (formative_constructs or set())]
+    if two_item:
+        # PLS loadings for two items are each item's correlation with their
+        # sum, sqrt((1 + r) / 2): even uncorrelated items give AVE .50. Live,
+        # α .41 (r = .26) came back as AVE .63 and CR .77.
+        trimmed["key_facts"]["two_item_note"] = (
+            f"{'、'.join(two_item)} 只有 2 題：PLS 的 AVE、CR 在 2 題時會偏高（兩題完全不相關也有 AVE 0.5），"
+            "這幾個構面的信度要以 Cronbach's α、ρA 為準，AVE、CR 達標不代表測量可靠。")
     if l2_override:
         model_notes.append(f"{'、'.join(l2_blocked)} 的信效度未達標，使用者說明理由（{l2_override['reason']}）後選擇繼續；這次結果屬探索性，解讀要保守。")
     if model_notes:
@@ -3543,7 +3593,7 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
     audit_db.log_action(
         _resolve_user_id(request), "chat_run_ipma",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
-        request_params={"structural_model": structural_model, "target_construct": target},
+        request_params={"structural_model": structural_model, "target_construct": target, "state_key": _analysis_state_key(session)},
         result_summary=result,
         is_exploratory=False,
     )
@@ -3794,6 +3844,10 @@ FALLBACK_STATUSES = {429, 500, 502, 503, 504}
 FALLBACK_ERROR_TYPES = {"APITimeoutError", "APIConnectionError"}
 
 
+OVERLOAD_STATUSES = {500, 502, 503, 504}
+OVERLOAD_RETRY_DELAY = 3
+
+
 def _should_fall_back(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in FALLBACK_STATUSES or type(exc).__name__ in FALLBACK_ERROR_TYPES
 
@@ -3815,15 +3869,25 @@ async def _openai_create_with_fallback(client, models: List[str], **kwargs):
     multi-step tool loop stays on the model that is actually answering
     instead of re-hitting the overloaded one every iteration."""
     last_exc = None
-    for m in models:
-        try:
-            return await client.chat.completions.create(model=m, **kwargs), m
-        except Exception as e:
-            if not _should_fall_back(e):
-                raise
-            logger.warning("LLM model %s unavailable (%s), trying next fallback", m,
-                           getattr(e, "status_code", None) or type(e).__name__)
-            last_exc = e
+    for attempt in range(2):
+        overloaded_only = True
+        for m in models:
+            try:
+                return await client.chat.completions.create(model=m, **kwargs), m
+            except Exception as e:
+                if not _should_fall_back(e):
+                    raise
+                logger.warning("LLM model %s unavailable (%s), trying next fallback", m,
+                               getattr(e, "status_code", None) or type(e).__name__)
+                overloaded_only = overloaded_only and getattr(e, "status_code", None) in OVERLOAD_STATUSES
+                last_exc = e
+        # Gemini's "high demand" 503s usually clear within seconds; when every
+        # model answered that quickly, one more pass is cheap. Not after a 429
+        # (quota) or a timeout, where waiting a few seconds doesn't help.
+        if attempt == 0 and overloaded_only:
+            await asyncio.sleep(OVERLOAD_RETRY_DELAY)
+            continue
+        break
     raise last_exc
 
 
@@ -4575,14 +4639,31 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
         "sample_profile": describe_sample(df, session.get("demographic_columns") or [], session.get("value_labels")),
         "item_descriptives": describe_items(df, latent),
         "reference_documents": audit_db.list_reference_documents(session["declaration_id"]) if session.get("declaration_id") else [],
-        "advanced": {
-            "mediation": ((latest("chat_run_seminr_validation", "mediation") or {}).get("result_summary") or {}).get("mediation"),
-            "moderation": ((latest("chat_run_seminr_validation", "moderation") or {}).get("result_summary") or {}).get("moderation"),
-            "ipma": (latest("chat_run_ipma") or {}).get("result_summary"),
-        },
+        "advanced": {},
+        "advanced_stale": [],
     }
+    # Only results from the current data + declarations go into the report.
+    # Live, after a second-order construct was added and taken out again,
+    # the report showed IPMA and moderation from one model next to
+    # structural results from another.
+    current_key = _analysis_state_key(session)
+    for name, action, key, pick in (
+        ("mediation", "chat_run_seminr_validation", "mediation", lambda e: (e.get("result_summary") or {}).get("mediation")),
+        ("moderation", "chat_run_seminr_validation", "moderation", lambda e: (e.get("result_summary") or {}).get("moderation")),
+        ("ipma", "chat_run_ipma", None, lambda e: e.get("result_summary")),
+    ):
+        entry = latest(action, key)
+        if not entry:
+            continue
+        if (entry.get("request_params") or {}).get("state_key") == current_key:
+            bundle["advanced"][name] = pick(entry)
+        else:
+            bundle["advanced_stale"].append(name)
 
     opt = (session.get("last_pipeline_result") or {}).get("optimize_full_search")
+    if opt and session.get("last_optimization_key") not in (None, current_key):
+        bundle["advanced_stale"].append("optimization")
+        opt = None
     if opt:
         optimized = session.get("optimized_construct_dict") or {}
         bundle["optimization"] = {

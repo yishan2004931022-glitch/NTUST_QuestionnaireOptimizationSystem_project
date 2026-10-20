@@ -3284,3 +3284,66 @@ class TestGoogleFormsExportAndChatSafeguards:
         from app.export import _rel_verdict
         assert _rel_verdict({"cronbach_alpha": 0.689, "rho_a": 0.694, "composite_reliability": 0.865, "ave": 0.762}).startswith("CR、AVE 達標")
         assert _rel_verdict({"cronbach_alpha": 0.8, "rho_a": 0.8, "composite_reliability": 0.9, "ave": 0.7}) == "達標"
+
+
+class TestRawExportHandling:
+    """Second round: raw survey exports and stale report sections."""
+
+    def test_blank_optional_fields_keep_the_row_and_ids_are_skipped(self):
+        rng = np.random.default_rng(4)
+        n = 40
+        df = pd.DataFrame({f"A{i}": rng.integers(1, 6, n) for i in (1, 2, 3)})
+        df["性別"] = rng.choice(["女", "男"], n)
+        df["備註"] = [None] * (n - 1) + ["謝謝"]
+        df["IP紀錄"] = [f"10.0.0.{i}" for i in range(n)]
+        df.loc[5, "A2"] = None
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            df.to_excel(tmp.name, index=False)
+            out, constructs, _, demographics, dropped = load_data(tmp.name)
+        assert dropped == 1 and len(out) == n - 1  # only the blank item answer removes a row
+        assert "IP紀錄" not in demographics and constructs == {"A": ["A1", "A2", "A3"]}
+
+    def test_text_ratings_become_numbers_but_ranges_do_not(self):
+        from app.stats_engine import scale_text_to_number
+        s = scale_text_to_number(pd.Series(["1非常不同意", "3 一般", "5 非常同意", "2 不太同意", None]))
+        assert list(s.dropna()) == [1, 3, 5, 2]
+        assert scale_text_to_number(pd.Series(["1-3小時", "3-6小時", "6小時以上", "一小時內"])) is None
+
+    def test_multi_select_merges_spellings_and_rare_answers_are_flagged(self):
+        from app.stats_engine import multi_select_counts
+        counts = dict(multi_select_counts(pd.Series(["IG, YouTube", "IG, Youtube", "youtube", "IG", "YT, IG", "IG, FB"] * 2)))
+        assert counts["IG"] == 10 and counts["YouTube"] == 8
+        df = pd.DataFrame({"性別": ["女"] * 30 + ["男"] * 20 + ["海綿寶寶"], "Q1": range(51)})
+        checks = {c["key"]: c for c in main_module._data_checks(df, {}, None, ["性別"], 0, None, None, ["Defination"])}
+        assert "海綿寶寶" in checks["rare_answers"]["detail"] and checks["unread_sheets"]["items"] == ["Defination"]
+
+    def test_report_leaves_out_advanced_results_from_an_older_model(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        key = next(k for k, v in main_module._inprocess_sessions.items() if v.get("df") is not None)
+        session = main_module._inprocess_sessions[key]
+        session["construct_dict"], session["chat_structural_model"] = construct_dict, structural_model
+        user = main_module._resolve_user_id(type("R", (), {"headers": client.headers, "state": None})())
+        audit_db.log_action(user, "chat_run_ipma", dataset_id=session["dataset_id"],
+                            request_params={"state_key": "an older model"}, result_summary={"map": {}}, is_exploratory=False)
+        bundle = main_module.build_export_bundle(session, type("R", (), {"headers": client.headers, "state": None})(), False)
+        assert "ipma" not in bundle["advanced"] and bundle["advanced_stale"] == ["ipma"]
+
+    def test_overloaded_models_get_one_more_pass(self, monkeypatch):
+        import asyncio
+
+        class Busy(Exception):
+            status_code = 503
+
+        calls = []
+
+        class Completions:
+            async def create(self, model, **kw):
+                calls.append(model)
+                if len(calls) <= 2:
+                    raise Busy()
+                return "ok"
+        monkeypatch.setattr(main_module, "OVERLOAD_RETRY_DELAY", 0)
+        client = type("C", (), {"chat": type("Ch", (), {"completions": Completions()})()})()
+        assert asyncio.run(main_module._openai_create_with_fallback(client, ["a", "b"])) == ("ok", "a")
+        assert calls == ["a", "b", "a"]

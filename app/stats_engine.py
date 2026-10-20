@@ -49,26 +49,116 @@ def repeated_question_groups(columns) -> Dict[str, List[str]]:
     return groups
 
 
+_ID_NAMES = re.compile(r"(^|_)(id|ip)$|編號|序號|hash|ip紀錄|ip位址|email|電子郵件|姓名|電話", re.IGNORECASE)
+
+
 def is_timestamp_column(series: pd.Series, name: str) -> bool:
-    return pd.api.types.is_datetime64_any_dtype(series) or str(name).strip().lower() in ("時間戳記", "timestamp", "時間", "填答時間戳記")
+    """Submission time or a record identifier (IP, hash, member number): kept
+    in the data but neither an item nor a demographic -- listed as one, it
+    put one row per respondent into the sample profile."""
+    if pd.api.types.is_datetime64_any_dtype(series) or str(name).strip().lower() in ("時間戳記", "timestamp", "時間", "填答時間戳記"):
+        return True
+    if _ID_NAMES.search(str(name).strip()):
+        return True
+    values = series.dropna()
+    return (not pd.api.types.is_numeric_dtype(series) and len(values) >= 20
+            and values.astype(str).nunique() >= 0.9 * len(values))
 
 
-def multi_select_options(series: pd.Series) -> Optional[List[str]]:
-    """Options of a check-box question exported as one text column
-    ("IG, 小紅書, FB"), or None. Google Forms joins the chosen options with
-    ", "; a column counts when at least 15% of answers hold more than one
-    option and the parts also occur on their own."""
+_OPTION_ALIASES = {"yt": "youtube", "ytshorts": "youtubeshorts", "tiktok": "tiktok抖音", "抖音": "tiktok抖音", "脆": "threads"}
+
+
+def _option_key(option: str) -> str:
+    """Spelling-insensitive key: YouTube / Youtube / youtube / YT are one option."""
+    key = re.sub(r"\s+", "", option).casefold()
+    return _OPTION_ALIASES.get(key, key)
+
+
+def _split_options(answer: str) -> List[str]:
+    # ", " joins the chosen options; a typed-in 「其他」 answer often uses 、
+    return [p.strip() for chunk in str(answer).split(", ") for p in chunk.split("、") if p.strip()]
+
+
+def multi_select_counts(series: pd.Series) -> Optional[List[Tuple[str, int]]]:
+    """[(option, respondents who chose it)] for a check-box question exported
+    as one text column ("IG, 小紅書, FB"), most chosen first, or None. Google
+    Forms joins the chosen options with ", "; a column counts when at least
+    15% of answers hold more than one option and the parts also occur on
+    their own. Spellings of one option are merged under its most common one."""
     values = series.dropna().astype(str)
     if values.empty or pd.api.types.is_numeric_dtype(series):
         return None
     joined = values[values.str.contains(", ", regex=False)]
     if len(joined) < max(3, 0.15 * len(values)):
         return None
-    parts = [p.strip() for v in values for p in v.split(", ") if p.strip()]
-    singles = set(values[~values.str.contains(", ", regex=False)].str.strip())
-    if not singles & set(parts):
+    singles = {_option_key(v) for v in values[~values.str.contains(", ", regex=False)]}
+    per_answer = [{_option_key(p): p for p in _split_options(v)} for v in values]
+    if not singles & {k for answer in per_answer for k in answer}:
         return None
-    return sorted(set(parts))
+    counts: Dict[str, int] = {}
+    spellings: Dict[str, Dict[str, int]] = {}
+    for answer in per_answer:
+        for key, spelling in answer.items():
+            counts[key] = counts.get(key, 0) + 1
+            spellings.setdefault(key, {})[spelling] = spellings.setdefault(key, {}).get(spelling, 0) + 1
+    display = {k: max(sp.items(), key=lambda kv: kv[1])[0] for k, sp in spellings.items()}
+    return sorted(((display[k], n) for k, n in counts.items()), key=lambda kv: -kv[1])
+
+
+def multi_select_options(series: pd.Series) -> Optional[List[str]]:
+    counts = multi_select_counts(series)
+    return [o for o, _ in counts] if counts else None
+
+
+_SCALE_LABEL = re.compile(r"^\s*(\d{1,2})\s*([^\d\s\-~～–.、,].*)?$")
+_UNIT_WORDS = re.compile(r"小時|分鐘|次|歲|元|年|個月|天|人|萬")
+
+
+def scale_text_to_number(series: pd.Series) -> Optional[pd.Series]:
+    """Numbers for a rating answered as "number + label" (「1非常不同意」,
+    「3 一般」), or None. Every answer has to look like that, each number
+    has one label, the numbers run 1..k (or 0..k) with at least 3 points,
+    and the labels aren't units (「6小時以上」 is a range, not a rating)."""
+    if pd.api.types.is_numeric_dtype(series):
+        return None
+    values = series.dropna().astype(str)
+    if values.empty:
+        return None
+    parsed = values.str.extract(_SCALE_LABEL)
+    if parsed[0].isna().any():
+        return None
+    labels = parsed[1].fillna("").str.strip()
+    if labels.str.contains(_UNIT_WORDS).any():
+        return None
+    numbers = parsed[0].astype(int)
+    pairs = pd.DataFrame({"n": numbers, "label": labels}).drop_duplicates()
+    if pairs.groupby("n")["label"].nunique().max() > 1 or numbers.nunique() < 3:
+        return None
+    points = sorted(numbers.unique())
+    if points[0] not in (0, 1) or points[-1] > 10:
+        return None
+    out = pd.Series(np.nan, index=series.index)
+    out[values.index] = numbers.values
+    return out
+
+
+_NUMBER_WITH_UNIT = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(歲|岁|years?(?: old)?|yrs?)?\s*$", re.IGNORECASE)
+
+
+def number_with_unit(series: pd.Series) -> Optional[pd.Series]:
+    """Numbers for a text column whose every answer is a number, some with
+    an age unit typed after it (「20歲」), or None."""
+    if pd.api.types.is_numeric_dtype(series):
+        return None
+    values = series.dropna().astype(str)
+    if values.empty:
+        return None
+    parsed = values.str.extract(_NUMBER_WITH_UNIT)
+    if parsed[0].isna().any() or parsed[1].isna().all():
+        return None
+    out = pd.Series(np.nan, index=series.index)
+    out[values.index] = parsed[0].astype(float).values
+    return out
 
 
 def looks_like_rating_item(series: pd.Series, name: str) -> bool:
@@ -160,13 +250,15 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
     # Trim header text to avoid BOM/spaces breaking construct detection
     df.columns = [str(c).strip() for c in df.columns]
 
-    rows_before = len(df)
-    missing_rows = df[df.isna().any(axis=1)]
-    df = df.dropna()
-    rows_dropped_for_missing = rows_before - len(df)
-    # The dropped rows themselves, so the exported "original data" sheet can
-    # still list every uploaded row; callers pop this right away.
-    df.attrs["missing_rows"] = missing_rows
+    # 「1非常不同意」「3 一般」: a rating answered with its label attached;
+    # 「20歲」 next to plain 21, 19...: one typed unit made age a text column
+    # whose sample profile listed every age as its own category.
+    for col in df.columns:
+        converted = scale_text_to_number(df[col])
+        if converted is None:
+            converted = number_with_unit(df[col])
+        if converted is not None:
+            df[col] = converted
 
     # Auto-detect construct dict from "ConstructName - ItemLabel" headers
     construct_dict: Dict[str, List[str]] = {}
@@ -217,8 +309,23 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
         if len(items) < 2:
             # A lone rating item (often a repeated question) is left for the
             # researcher to assign; the upload checks say so.
-            demographic_columns.extend(c for c in items if c not in repeated and not looks_like_rating_item(df[c], c))
+            demographic_columns.extend(c for c in items if c not in repeated and not looks_like_rating_item(df[c], c)
+                                       and df[c].notna().any())
             del construct_dict[construct]
+
+    # Only an empty answer to an item removes the respondent. Every column
+    # used to count: a blank in an optional field (備註, IP) removed the
+    # whole row, and one real survey file came out with 0 rows.
+    analysis_columns = [c for c in df.columns
+                        if c not in timestamps and c not in demographic_columns and df[c].notna().any()]
+    rows_before = len(df)
+    incomplete = df[analysis_columns].isna().any(axis=1) if analysis_columns else pd.Series(False, index=df.index)
+    missing_rows = df[incomplete]
+    df = df[~incomplete]
+    rows_dropped_for_missing = rows_before - len(df)
+    # The dropped rows themselves, so the exported "original data" sheet can
+    # still list every uploaded row; callers pop this right away.
+    df.attrs["missing_rows"] = missing_rows
 
     structural_model = None
     if not filepath.endswith(".csv"):
@@ -1344,14 +1451,11 @@ def describe_sample(df: pd.DataFrame, demographic_columns: List[str],
             # A continuous variable (e.g. age in years): summarize instead of listing every value.
             out[col] = [{"value": "mean_sd", "label": f"{series.mean():.2f} ± {series.std():.2f}", "n": total, "pct": None}]
             continue
-        options = multi_select_options(series)
-        if options:
+        option_counts = multi_select_counts(series)
+        if option_counts:
             # Check-box question: each option counted once per respondent
             # who chose it, so the percentages add up to more than 100%.
-            chosen = series.astype(str).str.split(", ")
-            option_counts = {o: int(chosen.apply(lambda parts: o in [p.strip() for p in parts]).sum()) for o in options}
-            out[f"{col}（複選）"] = [{"value": o, "label": o, "n": n, "pct": round(n / total * 100, 1)}
-                                    for o, n in sorted(option_counts.items(), key=lambda kv: -kv[1])]
+            out[f"{col}（複選）"] = [{"value": o, "label": o, "n": n, "pct": round(n / total * 100, 1)} for o, n in option_counts]
             continue
         numeric = pd.api.types.is_numeric_dtype(series)
         if numeric:

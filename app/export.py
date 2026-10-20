@@ -764,6 +764,7 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                                    ". Criteria: loading ≥ 0.70 (0.40–0.70 kept if the construct meets reliability and validity), item VIF < 5. Values in red miss the criterion.")))
     r_rel = r_full.get("reliability") or {}
     if r_rel:
+        two = [c for c, its in (bundle["model"].get("constructs") or {}).items() if len(its) == 2 and c in r_rel and c not in formative]
         rows, flags = [], set()
         for i, (c, v) in enumerate(r_rel.items()):
             vals = [v.get("cronbach_alpha"), v.get("rho_a"), v.get("composite_reliability"), v.get("ave")]
@@ -773,8 +774,10 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
             rows.append([c, *(_num(x) for x in vals), "—" if c in formative else _rel_verdict(v, lang)])
         b.append(T(t("信度與收斂效度", "Reliability and convergent validity"),
                    [t("構面", "Construct"), "Cronbach's α", "ρA", t("CR（ρC）", "CR (ρC)"), "AVE", t("判定", "Criteria")], rows, flags=flags,
-                   note=t("R/seminr。判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。形成性構面不適用；二階構面的數值描述的是一階構面之間的關係。",
-                          "R/seminr. Criteria: α, ρA, CR ≥ 0.70; AVE ≥ 0.50. Not applicable to formative constructs; for a higher-order construct the values describe its first-order dimensions.")))
+                   note=t("R/seminr。判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。形成性構面不適用；二階構面的數值描述的是一階構面之間的關係。"
+                          + (f"{'、'.join(two)} 只有 2 題：PLS 的 AVE、CR 在 2 題時會偏高（兩題完全不相關也有 AVE 0.50），信度以 α、ρA 為準。" if two else ""),
+                          "R/seminr. Criteria: α, ρA, CR ≥ 0.70; AVE ≥ 0.50. Not applicable to formative constructs; for a higher-order construct the values describe its first-order dimensions."
+                          + (f" {', '.join(two)} have two items: PLS AVE and CR are inflated with two items (uncorrelated items still give AVE 0.50), so judge reliability by α and ρA." if two else ""))))
     else:
         b.append(T(t("信度與收斂效度（快速版）", "Reliability and convergent validity (fast engine)"), [t("構面", "Construct"), "α", "CR", "AVE"],
                    [[c, _num(v.get("alpha")), _num(v.get("CR")), _num(v.get("AVE"))] for c, v in before.items()],
@@ -943,6 +946,12 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                            note=t(f"依重要性排序；以平均重要性 {imp_mean:.3f}、平均表現 {perf_mean:.1f} 分成四個象限。重要性高、表現低的構面最值得優先改善。",
                                   f"Sorted by importance; quadrants split at mean importance {imp_mean:.3f} and mean performance {perf_mean:.1f}. High-importance, low-performance constructs are the first to improve.")))
         b.append(("note", t("進階分析取自本資料最近一次的對應分析紀錄。", "Advanced analyses are taken from the most recent run of each analysis on this data.")))
+    stale = bundle.get("advanced_stale") or []
+    if stale:
+        names = {"mediation": ("中介", "mediation"), "moderation": ("調節", "moderation"), "ipma": ("IPMA", "IPMA"),
+                 "optimization": ("優化搜尋", "optimization search")}
+        b.append(("note", t(f"{'、'.join(names[n][0] for n in stale)} 是在資料、排除樣本或模型設定改變之前做的，與本報告的模型不一致，沒有列入；需要的話請在對話中重新執行。",
+                            f"The {', '.join(names[n][1] for n in stale)} ran before the data, exclusions or model changed and do not match this report's model, so they are left out; rerun them in the chat if needed.")))
 
     # 7. optimization
     b.append(("h1", t("優化搜尋（L4，探索性）", "Optimization search (L4, exploratory)")))
