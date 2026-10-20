@@ -506,7 +506,7 @@ if prompt:
         st.write(fix_cjk_bold(prompt))
     with st.chat_message("assistant"):
         status = st.status("AI 正在理解你的問題…", expanded=False)
-        answer = chat_with_progress(prompt, lambda label, secs: status.update(label=f"{label}…（已等待 {secs} 秒）"))
+        answer = chat_with_progress(prompt, lambda label, secs: status.update(label=f"{label}…"))
         status.update(label="完成", state="complete")
     if is_error(answer):
         st.session_state[turns_key].append({"role": "assistant", "content": f"❌ {answer.get('detail', '後端錯誤')}"})
