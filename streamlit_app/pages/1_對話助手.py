@@ -90,7 +90,8 @@ with st.sidebar:
     with st.expander("📋 檔案格式說明（第一次上傳請先看這裡）"):
         st.markdown(
             "**檔案格式**：CSV 或 Excel（.xlsx），每一列 = 一位受訪者，每一欄 = 一道題目或一個變數。\n\n"
-            "⚠️ 任何一列只要有欄位是空白，那一整列會被自動排除，上傳後請確認筆數符合預期。"
+            "⚠️ 題目作答有空白的受訪者會被自動排除（系統不補值），上傳後請確認筆數符合預期。\n\n"
+            "題目作答要是數字；「5 非常同意」「5.非常同意」這種數字開頭的文字會自動轉成數字。"
         )
         st.markdown("---")
         st.markdown("**① 最低限度：欄位名稱用「字母 + 數字」**")
@@ -128,7 +129,9 @@ with st.sidebar:
                 # higher-order constructs -- and the LLM's chat history are
                 # gone. Mirror that here instead of leaving the old paths on
                 # the diagram and the old turns looking like they still apply.
-                if st.session_state[turns_key]:
+                # Only when data was loaded before: a first upload after a
+                # question or two has nothing to clear.
+                if st.session_state[turns_key] and st.session_state.get("construct_dict"):
                     st.session_state[turns_key].append({
                         "role": "divider",
                         "content": (
@@ -160,7 +163,14 @@ with st.sidebar:
                     # nothing says which construct an item belongs to.
                     lines.append("**沒有偵測到構面**：欄位名稱是題目文字，沒有構面資訊。請告訴我每個構面包含哪些題目"
                                  "（例如「沈浸感：影片具有沈浸感、影片具沈浸感」），或把欄位名稱改成「構面 - 題目」後重新上傳。")
-                if structural and constructs:
+                text_items = result.get("text_scale_items") or []
+                if text_items:
+                    lines.append(f"{len(text_items)} 題的作答是「5.有點同意」這類文字，已自動轉成前面的數字。")
+                blocking = [c for c in (result.get("upload_checks") or [])
+                            if c.get("level") == "required" and c.get("key") != "no_paths"]
+                if blocking and constructs:
+                    lines.append("下方有**必須先處理**的問題，處理好並重新上傳之前，信效度和路徑都還算不出來。")
+                elif structural and constructs:
                     lines.append("檔案附的結構路徑已經生效"
                                  + (f"（已自動建立宣告 #{result.get('declaration_id')}，作為驗證性分析的時間基準點）" if result.get("auto_declared") else "")
                                  + "，可以直接說「開始分析」，或先討論要不要調整。")

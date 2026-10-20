@@ -471,6 +471,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     try:
         df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing = load_data(tmp_path)
         missing_rows = df.attrs.pop("missing_rows", None)
+        text_scale_columns = df.attrs.pop("text_scale_columns", None) or []
         # Only the first sheet (and structural_model) is read; a code book or
         # a second copy of the data in another sheet is not.
         unread_sheets = []
@@ -576,6 +577,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "structural_model": structural_model,
             "all_columns": df.columns.tolist(),
             "dataset_id": dataset_record["id"],
+            # Rating items answered as text (「5.有點同意」) that were read as
+            # their number; the chat page says so in the upload message.
+            "text_scale_items": [c for c in text_scale_columns if any(c in its for its in construct_dict.values())],
             "upload_checks": _safe_upload_checks(df, construct_dict, structural_model, demographic_columns, rows_dropped_for_missing,
                                                  None, None, unread_sheets),
             "message": (
@@ -1780,7 +1784,7 @@ CHAT_SYSTEM_PROMPT = (
     "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料；同樣不能說「排除後信效度、HTMT 會比較好看」來建議排除，"
     "也不要每一則回覆都重提要不要排除——說明過一次後，由使用者自己決定。"
     "(j) 系統狀態裡的「資料檢查待補」是上傳檔案缺少或需要確認的資訊。有【必要】項目時，使用者要求分析或問為什麼某項分析做不了，"
-    "要先用白話說明缺了什麼、會影響哪些分析、怎麼補（重新上傳修正後的檔案，或直接在對話中告訴你，例如說出假設路徑），能做的部分照常做；"
+    "要先用白話說明缺了什麼、會影響哪些分析、怎麼補（重新上傳修正後的檔案，或直接在對話中告訴你，例如說出假設路徑；舉例只能用「信任會影響態度」這種通用例子，見 (p)），能做的部分照常做；"
     "使用者在對話中補齊後（例如呼叫 set_declaration 設定了路徑）要告訴他這一項已補齊。不要每次都貼出整份清單，只講跟當下問題有關的項目；"
     "建議項目只在相關時順帶一提。"
     "(g) 使用者只是說明預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
@@ -1796,6 +1800,20 @@ CHAT_SYSTEM_PROMPT = (
     "HTMT ≥ 0.85 的配對要全部列出，建議複查的筆數照 summary；signals_note、label_mismatch 要轉告使用者。"
     "(n) 說「已記錄／已儲存／已設定／已補齊」之前，這一輪一定要真的呼叫對應的工具（預期結果、構面、路徑用 set_declaration；代碼對照用 describe_sample 帶 value_labels）；"
     "沒有呼叫工具就不能說已經存好。系統狀態裡有「最近一次 R 完整版驗證」時，使用者問剛剛的係數就照它回答。"
+    "(o) 說明檔案怎麼準備時，照這個系統實際的規則講，不要給一般性的建議："
+    "檔案從左側側邊欄的「上傳問卷資料」上傳（不能拖進對話框）；CSV 或 Excel，每一列是一位受訪者、每一欄是一題或一個變數；"
+    "欄位名稱用「構面 - 題目」（例如「信任 - 我相信這個系統」）或「字母＋數字」代碼（例如 TR1、TR2），系統會自動把同一構面的題目分在一起，使用者不用另外定義；"
+    "研究假設可以放在 Excel 的 structural_model 工作表（dependent、independent 兩欄，一列一條路徑），或上傳後直接在對話中說；"
+    "題目作答要是數字，以數字開頭的文字作答（「5 非常同意」「5.非常同意」）系統會自動轉換；"
+    "性別、學歷等人口統計可以直接用文字類別，用數字代碼時再告訴你代碼的意義；"
+    "題目有空白的受訪者會被排除，系統沒有補值功能，不要問使用者想怎麼處理遺漏值；"
+    "反向題要先在檔案中反向計分後重新上傳（系統會偵測可能的反向題，但不會自動轉換）。"
+    "教使用者用 Excel 轉換作答時，要說清楚方法的限制（例如只取第一個字的公式只適用 1–9 分的量表）。"
+    "(p) 舉例說明結構路徑怎麼寫時，只能用跟使用者資料無關的通用例子（例如「信任會影響態度」），"
+    "不能用使用者資料裡的構面名稱編出路徑（例如「RA 會影響 EU」）：那看起來像在建議研究模型，研究假設只能由使用者依理論決定。"
+    "使用者問「我的模型應該怎麼設」時，請他依自己的理論或論文提供，可以說明寫法，但不要替他猜。"
+    "這條在任何情況都適用，包括說明缺少結構路徑、教使用者怎麼寫 structural_model 工作表的時候。"
+    "(q) 上傳檔案後對話開頭那段資料說明是系統自動產生的，不是使用者說的話：不要說「我會遵守您的要求」「依照您的指示」這類話，照著做就好。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -2647,7 +2665,22 @@ def _data_checks(df, construct_dict: Dict[str, List[str]], structural_model: Opt
     if items:
         numeric = df[items].apply(pd.to_numeric, errors="coerce")
         non_numeric = [i for i in items if numeric[i].isna().any()]
-        if non_numeric:
+        # An item answered mostly in text can't be analysed at all (every
+        # answer becomes missing), so that is required, not a suggestion; a
+        # few stray text cells only cost those answers.
+        mostly_text = [i for i in non_numeric
+                       if df[i].notna().sum() and numeric[i].notna().sum() < 0.5 * df[i].notna().sum()]
+        if mostly_text:
+            add("required", "non_numeric_items", "題目作答是文字，無法計算",
+                f"{'、'.join(mostly_text[:5])}{'…' if len(mostly_text) > 5 else ''} 的作答大多是文字（例如「非常同意」），"
+                f"{len(mostly_text)} 題目前都算不出信效度與路徑。",
+                "把作答轉成數字（例如「非常同意」= 5）後重新上傳；「5 非常同意」「5.非常同意」這種數字開頭的作答系統會自動轉換。",
+                mostly_text,
+                en=("Item answers are text", f"{', '.join(mostly_text[:5])}{'…' if len(mostly_text) > 5 else ''} were answered mostly in text "
+                    f"(e.g., \"strongly agree\"), so {len(mostly_text)} item{'s' if len(mostly_text) > 1 else ''} could not be analysed.",
+                    "Convert the answers to numbers (e.g., strongly agree = 5) and re-upload; answers that start with the number "
+                    "(\"5 strongly agree\", \"5.strongly agree\") are converted automatically."))
+        elif non_numeric:
             add("suggested", "non_numeric_items", "題目欄位裡有非數字的值",
                 f"{'、'.join(non_numeric[:5])}{'…' if len(non_numeric) > 5 else ''} 有文字或空值，計算時會被當成缺值。",
                 "把作答轉成數字（例如「非常同意」= 5）後重新上傳。", non_numeric,
@@ -3773,6 +3806,15 @@ def _turn_state_note(session: Dict) -> str:
         parts.append("目前的資料與宣告已經做過快速診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
                      else "目前的資料與宣告還沒做過快速診斷")
         checks = _session_checks(session)
+        if not session.get("chat_structural_model"):
+            # Live, with only RA/COMX/... codes on screen, the model kept
+            # closing with 「例如 RA 影響 EU」 -- a made-up model in the
+            # user's own construct names -- even with the prompt rule.
+            parts.append("還沒有結構路徑：舉例時只能用「信任會影響態度」這種通用例子，"
+                         "不能用這份資料的構面代號組成路徑（例如不能寫「" + "影響".join(list(session.get("construct_dict") or {})[:2] or ["A", "B"])
+                         + "」），研究假設只能由使用者提供")
+        if session.get("demographic_columns") and not any(c["key"] == "coded_demographics" for c in checks):
+            parts.append("人口統計欄位都是文字類別，不需要請使用者說明代碼")
         if checks:
             # With the columns named: live, the title alone (「人口統計欄位只
             # 有數字代碼」) had the model telling users 性別 was coded when
@@ -4092,6 +4134,33 @@ async def chat_progress(request: Request):
 _UNBACKED_SAVE_CLAIM = re.compile(r"已(經)?(幫您|為您|幫你|為你)?(將|把)?[^。\n]{0,30}?(記錄|記下|儲存|保存|補齊|套用|設定好)")
 UNBACKED_SAVE_NOTE = "\n\n（⚠️ 系統提醒：這一輪沒有執行任何設定或分析，上面說已記錄／已儲存的內容其實還沒有生效。請再說一次，例如「把代碼對照存起來」。）"
 
+# The generic examples the prompt asks for; a data set that happens to use
+# these names isn't a made-up model.
+_EXAMPLE_PATH_WORDS = {"信任", "態度", "行為意圖", "使用意向", "A", "B", "C"}
+
+
+def _invented_paths(reply: str, user_message: str, session: Dict) -> List[str]:
+    """Paths in the reply built from the data's own construct names while no
+    structural model is set, e.g. 「例如：RA 影響 EU」 -- it reads as a
+    suggested research model. Names the user wrote this turn don't count."""
+    if session.get("chat_structural_model") or not reply:
+        return []
+    names = [n for n in (session.get("construct_dict") or {})
+             if n not in _EXAMPLE_PATH_WORDS and n not in (user_message or "")]
+    if len(names) < 2:
+        return []
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    name = rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])"
+    pattern = re.compile(rf"{name}\s*[」』]?\s*(?:會)?\s*(?:正向|負向)?\s*(?:影響|→|->)\s*[「『]?\s*{name}")
+    return [m.group(0) for m in pattern.finditer(reply)]
+
+
+INVENTED_PATH_FIX = (
+    "你上一則回覆用這份資料的構面代號組成了路徑當例子（{paths}），使用者會以為這是建議的研究模型。"
+    "請重寫上一則回覆：內容不變，但舉例只能用「信任會影響態度」這種通用例子，"
+    "不要用這份資料的構面代號組成任何路徑；直接給重寫後的回覆，不要呼叫工具，也不要提到這段修正。"
+)
+
 
 @app.post("/chat")
 async def chat(request: Request, body: ChatInput):
@@ -4126,6 +4195,28 @@ async def chat(request: Request, body: ChatInput):
         raise HTTPException(status_code=500, detail=_friendly_llm_error(e))
     finally:
         _set_progress(session, None)
+
+    invented = _invented_paths(reply, body.message, session)
+    if invented:
+        # Live, prompt rules alone still ended 2 of 3 replies with
+        # 「例如：RA 影響 EU」; one rewrite fixes it.
+        _set_progress(session, "AI 正在整理回覆")
+        try:
+            fixed, _ = await _call_llm_chat(
+                provider=provider, api_key=api_key, model=model,
+                messages=_build_llm_messages(history, session, state_note=True) + [
+                    {"role": "assistant", "content": reply},
+                    {"role": "user", "content": INVENTED_PATH_FIX.format(paths="、".join(dict.fromkeys(invented)))},
+                ],
+                temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
+                base_url=base_url, session=session, request=request,
+            )
+            if fixed and fixed.strip():
+                reply = fixed
+        except Exception:
+            logger.warning("Rewriting a reply with invented paths failed; keeping the original", exc_info=True)
+        finally:
+            _set_progress(session, None)
 
     if not tool_results and _UNBACKED_SAVE_CLAIM.search(reply or ""):
         reply += UNBACKED_SAVE_NOTE

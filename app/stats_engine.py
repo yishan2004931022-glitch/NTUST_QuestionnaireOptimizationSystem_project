@@ -110,15 +110,22 @@ def multi_select_options(series: pd.Series) -> Optional[List[str]]:
     return [o for o, _ in counts] if counts else None
 
 
-_SCALE_LABEL = re.compile(r"^\s*(\d{1,2})\s*([^\d\s\-~～–.、,].*)?$")
+# The number may be followed by a separator before its label: 「5.有點同意」
+# (a Google Forms / SurveyCake export), 「5、有點同意」, 「5) 有點同意」.
+# The label still can't start with a digit, so 3.5 and 1-3 stay numbers/ranges.
+_SCALE_LABEL = re.compile(r"^\s*(\d{1,2})\s*(?:[.．、:：)）\-－]\s*)?([^\d\s\-~～–.、,].*)?$")
 _UNIT_WORDS = re.compile(r"小時|分鐘|次|歲|元|年|個月|天|人|萬")
 
 
-def scale_text_to_number(series: pd.Series) -> Optional[pd.Series]:
+def scale_text_to_number(series: pd.Series, known_labels: Optional[Dict[int, set]] = None) -> Optional[pd.Series]:
     """Numbers for a rating answered as "number + label" (「1非常不同意」,
     「3 一般」), or None. Every answer has to look like that, each number
     has one label, the numbers run 1..k (or 0..k) with at least 3 points,
-    and the labels aren't units (「6小時以上」 is a range, not a rating)."""
+    and the labels aren't units (「6小時以上」 is a range, not a rating).
+
+    known_labels: number -> labels already seen in other columns of the same
+    file. An item nobody answered 1 on (「2.不同意」…「7.非常同意」) uses the
+    same scale as its neighbours, so matching labels are enough there."""
     if pd.api.types.is_numeric_dtype(series):
         return None
     values = series.dropna().astype(str)
@@ -132,10 +139,12 @@ def scale_text_to_number(series: pd.Series) -> Optional[pd.Series]:
         return None
     numbers = parsed[0].astype(int)
     pairs = pd.DataFrame({"n": numbers, "label": labels}).drop_duplicates()
-    if pairs.groupby("n")["label"].nunique().max() > 1 or numbers.nunique() < 3:
+    if pairs.groupby("n")["label"].nunique().max() > 1:
         return None
+    same_scale = bool(known_labels) and all(lab and lab in known_labels.get(n, set())
+                                            for n, lab in zip(pairs["n"], pairs["label"]))
     points = sorted(numbers.unique())
-    if points[0] not in (0, 1) or points[-1] > 10:
+    if not same_scale and (numbers.nunique() < 3 or points[0] not in (0, 1) or points[-1] > 10):
         return None
     out = pd.Series(np.nan, index=series.index)
     out[values.index] = numbers.values
@@ -253,12 +262,28 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
     # 「1非常不同意」「3 一般」: a rating answered with its label attached;
     # 「20歲」 next to plain 21, 19...: one typed unit made age a text column
     # whose sample profile listed every age as its own category.
+    text_scale_columns, scale_labels, unconverted = [], {}, []
     for col in df.columns:
         converted = scale_text_to_number(df[col])
-        if converted is None:
+        if converted is not None:
+            text_scale_columns.append(col)
+            parsed = df[col].dropna().astype(str).str.extract(_SCALE_LABEL)
+            for n, lab in zip(parsed[0].astype(int), parsed[1].fillna("").str.strip()):
+                scale_labels.setdefault(n, set()).add(lab)
+        else:
             converted = number_with_unit(df[col])
+            if converted is None:
+                unconverted.append(col)
         if converted is not None:
             df[col] = converted
+    # Second pass: an item that skips the bottom of the scale (nobody chose
+    # 「1.非常不同意」) but uses the labels the other items use.
+    for col in unconverted if scale_labels else []:
+        converted = scale_text_to_number(df[col], known_labels=scale_labels)
+        if converted is not None:
+            df[col] = converted
+            text_scale_columns.append(col)
+    text_scale_columns.sort(key=list(df.columns).index)
 
     # Auto-detect construct dict from "ConstructName - ItemLabel" headers
     construct_dict: Dict[str, List[str]] = {}
@@ -326,6 +351,9 @@ def load_data(filepath: str) -> Tuple[pd.DataFrame, Dict[str, List[str]], Option
     # The dropped rows themselves, so the exported "original data" sheet can
     # still list every uploaded row; callers pop this right away.
     df.attrs["missing_rows"] = missing_rows
+    # Ratings that were text (「5.有點同意」) and were read as their number,
+    # so the upload message can say so; callers pop this too.
+    df.attrs["text_scale_columns"] = text_scale_columns
 
     structural_model = None
     if not filepath.endswith(".csv"):

@@ -3309,6 +3309,48 @@ class TestRawExportHandling:
         assert list(s.dropna()) == [1, 3, 5, 2]
         assert scale_text_to_number(pd.Series(["1-3小時", "3-6小時", "6小時以上", "一小時內"])) is None
 
+    def test_text_ratings_with_a_separator_become_numbers(self):
+        from app.stats_engine import scale_text_to_number
+        s = scale_text_to_number(pd.Series(["5.有點同意", "1.非常不同意", "7.非常同意", "4.普通"]))
+        assert list(s) == [5, 1, 7, 4]
+        assert list(scale_text_to_number(pd.Series(["1、不同意", "2、普通", "3、同意"]))) == [1, 2, 3]
+        assert scale_text_to_number(pd.Series(["3.5", "4.5", "2.5"])) is None  # decimals, not ratings
+
+    def test_item_that_skips_the_bottom_of_a_shared_scale_is_converted(self):
+        labels = ["1.非常不同意", "2.不同意", "3.普通", "4.同意", "5.非常同意"]
+        df = pd.DataFrame({"A1": labels * 4, "A2": labels[::-1] * 4, "A3": labels[1:] * 5})  # nobody chose 1 on A3
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            df.to_excel(tmp.name, index=False)
+            out, constructs, _, _, _ = load_data(tmp.name)
+        assert out.attrs["text_scale_columns"] == ["A1", "A2", "A3"]
+        assert sorted(out["A3"].unique()) == [2, 3, 4, 5]
+
+    def test_upload_reads_text_ratings_and_says_so(self):
+        rng = np.random.default_rng(3)
+        labels = {1: "1.非常不同意", 2: "2.不同意", 3: "3.普通", 4: "4.同意", 5: "5.非常同意"}
+        df = pd.DataFrame({f"A{i}": [labels[v] for v in rng.integers(1, 6, 40)] for i in (1, 2, 3)})
+        client = _make_client()
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            df.to_excel(tmp.name, index=False)
+            body = client.post("/upload", files={"file": ("ratings.xlsx", open(tmp.name, "rb"))}).json()
+        assert body["text_scale_items"] == ["A1", "A2", "A3"]
+        assert "non_numeric_items" not in {c["key"] for c in body["upload_checks"]}
+
+    def test_example_paths_from_the_users_own_constructs_are_caught(self):
+        session = {"construct_dict": {"RA": [], "EU": [], "AU": [], "信任": []}}
+        found = main_module._invented_paths("例如：「我的模型是 RA 影響 EU，EU 影響 AU」", "怎麼寫假設？", session)
+        assert found == ["RA 影響 EU", "EU 影響 AU"]
+        assert main_module._invented_paths("例如「信任會影響態度」", "怎麼寫假設？", session) == []
+        assert main_module._invented_paths("RA 影響 EU 嗎？要看結果", "RA 會影響 EU 嗎？", session) == []  # the user's own words
+        assert main_module._invented_paths("RA 影響 EU", "", {**session, "chat_structural_model": {"EU": ["RA"]}}) == []
+
+    def test_items_answered_in_text_are_required_to_fix(self):
+        df = pd.DataFrame({"A1": ["非常同意", "同意"] * 10, "A2": ["同意", "普通"] * 10, "B1": list(range(1, 6)) * 4,
+                           "B2": [1, 2, 3, 4, "x"] * 4})
+        checks = {c["key"]: c for c in main_module._data_checks(df, {"A": ["A1", "A2"], "B": ["B1", "B2"]}, None, [], 0, None, None)}
+        assert checks["non_numeric_items"]["level"] == "required"
+        assert checks["non_numeric_items"]["items"] == ["A1", "A2"]  # B2 has only a few stray text answers
+
     def test_multi_select_merges_spellings_and_rare_answers_are_flagged(self):
         from app.stats_engine import multi_select_counts
         counts = dict(multi_select_counts(pd.Series(["IG, YouTube", "IG, Youtube", "youtube", "IG", "YT, IG", "IG, FB"] * 2)))
