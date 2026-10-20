@@ -1113,6 +1113,18 @@ def _check_l2_gate(df, construct_dict: Dict[str, List[str]], formative_construct
     return len(blocked) == 0, blocked
 
 
+def _constructs_in_model(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]],
+                         higher_order: Optional[Dict] = None) -> Dict[str, List[str]]:
+    """The constructs the structural model uses (a higher-order construct's
+    dimensions included). Live, SEC -- in no hypothesis -- failed the L2 gate
+    and held back every structural result of the 對話助手."""
+    if not structural_model:
+        return construct_dict
+    used = {c for dep, ivs in structural_model.items() for c in [dep, *ivs]}
+    used |= {d for spec in (higher_order or {}).values() for d in (spec.get("dimensions") or [])}
+    return {c: items for c, items in construct_dict.items() if c in used}
+
+
 L2_OVERRIDE_HINT = ("要告訴使用者兩個選擇：先處理這些構面（檢視題項、或移除這個構面），或說明理由後仍繼續看結構結果"
                     "（會標記為探索性，結構結果要保守解讀）。使用者給了理由才帶 override_l2_reason 再呼叫一次，不要自己填理由。")
 
@@ -1784,6 +1796,8 @@ CHAT_SYSTEM_PROMPT = (
     "以及可以怎麼處理（說出列號與理由就能排除並重跑分析；論文中寫明判斷標準與排除筆數；也可以保留並說明理由）。"
     "不要提到工具或欄位名稱（例如 check_data_quality、flagged_details、irv、all_identical、straight_lining）。"
     "使用者明確說要排除哪幾列、並給了理由時，才呼叫 exclude_respondents；看完品質檢查後不要主動提議用優化搜尋看排除後的影響。"
+    "使用者問「還有沒有其他可疑的樣本」時，除了建議複查的筆數，也要照訊號人數說明有幾筆只符合單一訊號（例如只有直線作答、或只有多變量離群），"
+    "說明單一訊號不足以判定隨意作答所以沒有建議複查，要不要逐筆看由使用者決定。"
     "(h) 品質可疑的樣本要不要複查，只能依作答品質本身決定；不能說「如果路徑不顯著，可以檢查／排除這些樣本」，"
     "也不能把結果顯不顯著當成排除樣本的理由，那等於為了顯著而刪資料；同樣不能說「排除後信效度、HTMT 會比較好看」來建議排除，"
     "也不要每一則回覆都重提要不要排除——說明過一次後，由使用者自己決定。"
@@ -2261,6 +2275,16 @@ def _items_in_several_constructs(construct_dict: Dict[str, List[str]]) -> Dict[s
     return {item: cs for item, cs in owners.items() if len(cs) > 1}
 
 
+def _order_as_written(sm: Dict[str, List[str]], message: str) -> Dict[str, List[str]]:
+    """Predictors in the order the user wrote them. Live, 「COMP、COMX、FC、FS、
+    CP…都會影響 IA」 came back alphabetised (CP became H3, not H5). Names the
+    message doesn't contain keep their place after the ones it does."""
+    def pos(name):
+        m = re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", message or "")
+        return m.start() if m else float("inf")
+    return {dep: sorted(ivs, key=lambda c: (pos(c), ivs.index(c))) for dep, ivs in sm.items()}
+
+
 def _causal_order(sm: Dict[str, List[str]]) -> Dict[str, List[str]]:
     """Endogenous constructs earliest in the causal chain first (IA before
     AU when IA predicts AU), each keeping its predictors' order. H1, H2...
@@ -2427,7 +2451,9 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     if new_sm or removed.get("paths") or removed.get("constructs") or removed.get("higher_order_constructs"):
         session["chat_structural_model"] = _merge_dict_of_lists({} if replace_sm else sm, new_sm)
         if _chat_assistant_request(request):
-            session["chat_structural_model"] = _causal_order(session["chat_structural_model"])
+            last_user = next((m["content"] for m in reversed(session.get("chat_history") or [])
+                              if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+            session["chat_structural_model"] = _causal_order(_order_as_written(session["chat_structural_model"], last_user))
         updated["structural_model"] = session["chat_structural_model"]
         updated["structural_model_changed"] = _as_sets(session["chat_structural_model"]) != _as_sets(sm_before)
     if removed.get("higher_order_constructs") or removed.get("constructs"):
@@ -2894,7 +2920,9 @@ def _compute_measurement_structural(session: Dict, request: Optional[Request] = 
         "summary": {"latent_constructs": total_latent, "ave_passed": ave_passed, "alpha_passed": alpha_passed},
     }
 
-    l2_passed, l2_blocked = _check_l2_gate(df, construct_dict, set(session.get("formative_constructs") or []))
+    gate_constructs = (_constructs_in_model(construct_dict, session.get("chat_structural_model"), session.get("higher_order_constructs"))
+                       if _chat_assistant_request(request) else construct_dict)
+    l2_passed, l2_blocked = _check_l2_gate(df, gate_constructs, set(session.get("formative_constructs") or []))
 
     structural = None
     if not structural_model:
@@ -2979,11 +3007,15 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
     # Same data and declarations as the previous quick diagnosis: the numbers
     # are identical (seeded bootstrap), so tell the model not to retell them.
     key = _analysis_state_key(session)
-    if session.get("last_full_pipeline_key") == key:
+    # Only a run from an earlier message counts: live, the model called this
+    # twice in one turn and the very first diagnosis said "same as last time".
+    turn = session.get("chat_turn")
+    if session.get("last_full_pipeline_key") == key and (turn is None or session.get("last_full_pipeline_turn") != turn):
         result["repeat_note"] = ("資料與宣告和上一次快速診斷完全相同，結果也完全相同。不要重複整段報告：用一兩句說明結果跟上次一樣，"
                                  "再問使用者想深入哪一部分（例如 R 完整版驗證、負向路徑、共線性）。")
     session["last_full_pipeline_key"] = key
     session["last_pipeline_result"] = result
+    session["last_full_pipeline_turn"] = turn
 
     audit_db.log_action(
         _resolve_user_id(request), "chat_run_full_pipeline",
@@ -3322,7 +3354,9 @@ def _tool_exec_run_seminr_validation(
                 "R 不會估計它。請先說明它要影響哪個構面（或被哪些構面影響），再驗證。"
             )}
 
-    l2_passed, l2_blocked = _check_l2_gate(df, latent_constructs, formative_constructs)
+    gate_constructs = (_constructs_in_model(latent_constructs, session.get("chat_structural_model"), higher_order)
+                       if _chat_assistant_request(request) else latent_constructs)
+    l2_passed, l2_blocked = _check_l2_gate(df, gate_constructs, formative_constructs)
     l2_override = None
     if not l2_passed:
         l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
@@ -4219,6 +4253,10 @@ async def chat_progress(request: Request):
 # the turn. Live, 「代碼 1=是 2=否」 got 「已補齊這部分的對照記錄」 and the
 # expected outcome got 「已經記錄下來了」 with no tool call: nothing was saved.
 _UNBACKED_SAVE_CLAIM = re.compile(r"已(經)?(幫您|為您|幫你|為你)?(將|把)?[^。\n]{0,30}?(記錄|記下|儲存|保存|補齊|套用|設定好)")
+UNBACKED_SAVE_RETRY = (
+    "你上一則回覆說已經記錄或設定了，但這一輪沒有呼叫任何工具，所以其實沒有生效。"
+    "請現在呼叫對應的工具完成使用者這一則訊息要的設定（研究假設、預期結果、構面用 set_declaration；代碼對照用 describe_sample 帶 value_labels），"
+    "完成後再重寫回覆；不要執行使用者沒有要求的分析，也不要提到這段修正。")
 UNBACKED_SAVE_NOTE = "\n\n（⚠️ 系統提醒：這一輪沒有執行任何設定或分析，上面說已記錄／已儲存的內容其實還沒有生效。請再說一次，例如「把代碼對照存起來」。）"
 
 # The generic examples the prompt asks for; a data set that happens to use
@@ -4288,6 +4326,7 @@ async def chat(request: Request, body: ChatInput):
         raise HTTPException(status_code=400, detail="請提供有效的 LLM provider 與 api_key（或在後端環境變數設定 LLM_PROVIDER / LLM_API_KEY）")
 
     history.append({"role": "user", "content": body.message})
+    session["chat_turn"] = session.get("chat_turn", 0) + 1
     _set_progress(session, "AI 正在理解你的問題")
 
     try:
@@ -4304,6 +4343,28 @@ async def chat(request: Request, body: ChatInput):
         raise HTTPException(status_code=500, detail=_friendly_llm_error(e))
     finally:
         _set_progress(session, None)
+
+    if not tool_results and _UNBACKED_SAVE_CLAIM.search(reply or ""):
+        # Live, twice: 「已記錄您的研究假設」 with no tool call, so nothing was
+        # saved and the user had to say it again. One retry with the tools
+        # usually does it; the warning note stays for when it doesn't.
+        _set_progress(session, "AI 正在完成設定")
+        try:
+            retry_reply, retry_tools = await _call_llm_chat(
+                provider=provider, api_key=api_key, model=model,
+                messages=_build_llm_messages(history, session, state_note=True) + [
+                    {"role": "assistant", "content": reply},
+                    {"role": "user", "content": UNBACKED_SAVE_RETRY},
+                ],
+                temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
+                base_url=base_url, session=session, request=request,
+            )
+            if retry_tools and (retry_reply or "").strip():
+                reply, tool_results = retry_reply, retry_tools
+        except Exception:
+            logger.warning("Retrying an unbacked save claim failed; keeping the warning", exc_info=True)
+        finally:
+            _set_progress(session, None)
 
     invented = _invented_paths(reply, body.message, session)
     if invented:

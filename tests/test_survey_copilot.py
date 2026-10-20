@@ -3455,3 +3455,39 @@ class TestChatAssistantStageTwoFixes:
         df = pd.concat([df, pd.DataFrame({c: [4.0] * 8 + [1.0] * 8 for c in df.columns})], ignore_index=True)
         flagged = [x["item"] for x in calc_reverse_item_flags(df, {"US": ["US1", "US2", "US3"]}, corrected=True)]
         assert flagged == ["US2"]
+
+    def test_chat_gate_ignores_constructs_outside_the_paths(self, synthetic_df, construct_dict):
+        df = synthetic_df.copy()
+        rng = np.random.default_rng(1)
+        for i in (1, 2, 3):
+            df[f"BAD{i}"] = rng.normal(size=len(df))  # a construct that can't pass, in no hypothesis
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"] = {**construct_dict, "BAD": ["BAD1", "BAD2", "BAD3"]}
+        session["chat_structural_model"] = {"PE": ["TR"]}
+        chat = main_module._compute_measurement_structural(session, self._chat_request(client), {})
+        assert not (chat["structural"] or {}).get("blocked_by_l2_gate")
+        other = main_module._compute_measurement_structural(session, None, {})
+        assert other["structural"].get("blocked_by_l2_gate") and other["structural"]["blocked_constructs"] == ["BAD"]
+
+    def test_predictors_keep_the_order_the_user_wrote(self):
+        sm = {"AU": ["IA"], "IA": ["CP", "COMP", "FC"]}
+        out = main_module._causal_order(main_module._order_as_written(sm, "COMP、FC、CP 都會影響 IA，IA 會影響 AU"))
+        assert out == {"IA": ["COMP", "FC", "CP"], "AU": ["IA"]}
+
+    def test_claimed_save_without_tool_is_retried(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        calls = []
+
+        async def fake_llm(**kwargs):
+            calls.append(kwargs["messages"][-1]["content"])
+            if len(calls) == 1:
+                return "我已記錄您的研究假設。", []
+            return "已設定 1 條路徑。", [{"name": "set_declaration", "args": {}, "result": {"success": True}}]
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", fake_llm)
+        r = client.post("/chat", json={"message": "TR 會影響 PE", "provider": "openai", "api_key": "x"}).json()
+        assert r["reply"] == "已設定 1 條路徑。" and [t["name"] for t in r["tool_calls"]] == ["set_declaration"]
+        assert calls[1] == main_module.UNBACKED_SAVE_RETRY
