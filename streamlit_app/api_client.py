@@ -222,7 +222,8 @@ def show_error(data: Dict[str, Any]) -> None:
     st.error(data.get("detail") or data.get("message") or "後端回傳錯誤，請檢查伺服器狀態。")
 
 
-def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]] = None, key: str = "diagram") -> None:
+def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]] = None, key: str = "diagram",
+                 annotate: bool = False, version: int = 0) -> None:
     """Render the construct/structural diagram plus a PNG download button.
 
     Two performance fixes on top of the plain "call the API and draw
@@ -247,13 +248,17 @@ def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optiona
     import json as _json
 
     cache_key_src = _json.dumps(
-        {"c": construct_dict, "s": structural_model or None}, sort_keys=True, ensure_ascii=False,
+        # annotate/version: the chat page's diagram also shows the latest
+        # results, so a new analysis has to redraw it.
+        {"c": construct_dict, "s": structural_model or None, "a": annotate, "v": version}, sort_keys=True, ensure_ascii=False,
     )
     cache_key = f"_diagram_cache_{hashlib.sha256(cache_key_src.encode('utf-8')).hexdigest()}"
 
     diagram = st.session_state.get(cache_key)
     if diagram is None:
         payload = {"construct_dict": construct_dict, "structural_model": structural_model or None, "include_png": True}
+        if annotate:
+            payload["annotate"] = True
         diagram = post_json("/diagram", payload)
         if is_error(diagram):
             show_error(diagram)
@@ -411,6 +416,11 @@ def render_measurement(measurement: Dict, compact: bool = False) -> None:
     if flags:
         items = [it.split(" - ", 1)[-1] for f in flags for it in f["items"]]
         st.caption(f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：" + "；".join(items))
+    # Only the chat assistant's run_full_pipeline result carries this.
+    reverse = measurement.get("reverse_item_flags") or []
+    if reverse:
+        st.warning("🔁 可能是反向題（和同構面其他題方向相反，請對照問卷原題確認）："
+                   + "、".join(f"{f['item'].split(' - ', 1)[-1]}（{f['construct']}）" for f in reverse))
 
 
 def render_structural(structural: Optional[Dict], compact: bool = False) -> None:

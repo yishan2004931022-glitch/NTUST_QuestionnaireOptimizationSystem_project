@@ -196,7 +196,8 @@ with st.sidebar:
     st.subheader("構面／結構路徑圖")
     current_constructs = st.session_state.get("construct_dict")
     if current_constructs:
-        show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat")
+        show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat",
+                     annotate=True, version=st.session_state.get("diagram_version", 0))
     else:
         st.caption("上傳資料後會顯示在這裡。")
 
@@ -488,6 +489,9 @@ for turn in st.session_state[turns_key]:
 _save_turns()  # every change above is followed by st.rerun(), so this run sees it
 # Quick actions above the input: a new user otherwise faces an empty box
 # with no idea what to ask. Each one sends a ready-made message.
+# Analyses whose results the sidebar diagram shows (β on the arrows).
+DIAGRAM_RESULT_TOOLS = {"run_full_pipeline", "run_seminr_validation", "exclude_respondents", "set_declaration"}
+
 QUICK_ACTIONS_START = [("這個系統能做什麼？", "這個系統能做什麼？可以怎麼開始？"),
                        ("資料檔案要怎麼準備？", "我的問卷資料檔案要怎麼準備才能上傳？")]
 QUICK_ACTIONS = [("開始分析", "開始分析"),
@@ -524,6 +528,8 @@ if prompt:
         st.session_state[turns_key].append({
             "role": "assistant", "content": answer.get("reply", ""), "tool_calls": answer.get("tool_calls", []),
         })
+        if any(t.get("name") in DIAGRAM_RESULT_TOOLS for t in answer.get("tool_calls") or []):
+            st.session_state["diagram_version"] = st.session_state.get("diagram_version", 0) + 1
         if answer.get("construct_dict"):
             st.session_state["construct_dict"] = answer["construct_dict"]
         if answer.get("structural_model"):

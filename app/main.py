@@ -58,6 +58,7 @@ from app.stats_engine import (
     calc_total_effects,
     calc_ipma,
     build_model_diagram_dot,
+    path_key,
     render_diagram_png,
 )
 from app.r_bridge import run_efa, run_seminr, RBridgeError
@@ -455,6 +456,9 @@ class DiagramInput(BaseModel):
     construct_dict: Optional[Dict[str, List[str]]] = None
     structural_model: Optional[Dict[str, List[str]]] = None
     include_png: Optional[bool] = False
+    # The 對話助手: H-numbered arrows, results of the latest analysis on the
+    # current data, constructs outside the hypotheses set apart.
+    annotate: Optional[bool] = False
 
 
 # ─── Upload ──────────────────────────────────────────────────────
@@ -1787,7 +1791,7 @@ CHAT_SYSTEM_PROMPT = (
     "要先用白話說明缺了什麼、會影響哪些分析、怎麼補（重新上傳修正後的檔案，或直接在對話中告訴你，例如說出假設路徑；舉例只能用「信任會影響態度」這種通用例子，見 (p)），能做的部分照常做；"
     "使用者在對話中補齊後（例如呼叫 set_declaration 設定了路徑）要告訴他這一項已補齊。不要每次都貼出整份清單，只講跟當下問題有關的項目；"
     "建議項目只在相關時順帶一提。"
-    "(g) 使用者只是說明預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
+    "(g) 使用者只是說明研究假設（結構路徑）、預期結果、構面意義或研究背景時，呼叫 set_declaration 記下來就好，不要順便執行 run_full_pipeline 等分析；"
     "要分析時（例如使用者說「開始分析」）才執行。工具結果有 repeat_note 時照它的說明簡短回覆，不要重寫一次完整報告。"
     "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
     "說明區別效度時以 HTMT 為主，Fornell-Larcker 是較舊、較寬鬆的補充判準。"
@@ -1814,6 +1818,17 @@ CHAT_SYSTEM_PROMPT = (
     "使用者問「我的模型應該怎麼設」時，請他依自己的理論或論文提供，可以說明寫法，但不要替他猜。"
     "這條在任何情況都適用，包括說明缺少結構路徑、教使用者怎麼寫 structural_model 工作表的時候。"
     "(q) 上傳檔案後對話開頭那段資料說明是系統自動產生的，不是使用者說的話：不要說「我會遵守您的要求」「依照您的指示」這類話，照著做就好。"
+    "(r) 有構面沒有出現在結構路徑時：說明它們不進入結構模型，但仍然會做信效度（已經診斷過就照結果說它們的信效度狀況）；"
+    "它們是有多題的構面，不要說成背景資料。不要主動建議把它們加進路徑或當控制變數：看過結果才加路徑屬於探索性分析，"
+    "使用者自己想加時，提醒要有理論依據、並會標記為探索性。"
+    "(s) 對照預期結果或回報假設檢定時，用工具結果的 hypotheses（H1、H2…的編號和報告一致）列成表格：假設、路徑、β、p、是否成立"
+    "（有預期方向時加一欄是否符合預期，係數方向與預期相反時要指出）；只講跟預期或假設有關的內容，不要混進構面題數之類的提醒。"
+    "工具結果有 expectation_after_results 時要照它提醒使用者；有 next_step 時照它做。"
+    "(t) 回覆中不要出現任何工具、函式或欄位名稱（例如 set_declaration、run_full_pipeline、hypotheses、flagged_details），用一般說法描述做了什麼。"
+    "(u) 不要用 LaTeX 或 $ 符號寫數學式，直接寫一般文字：β = 0.748、p < .001、R² = 0.66、α = 0.82。"
+    "(v) 同一段對話中已經提醒過的建議項目（例如某些構面只有 2 題），之後不要再重複提，除非使用者問到或跟當下的問題直接相關；"
+    "不要在回覆最後另外列一段「系統狀態提醒」重述這些項目。"
+    "(w) 不要主動建議用優化搜尋處理不顯著的路徑（那是為了顯著而調整資料），也不要把它列成下一步選項；只有使用者自己要求時才執行，並說明這是探索性分析。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -2246,6 +2261,29 @@ def _items_in_several_constructs(construct_dict: Dict[str, List[str]]) -> Dict[s
     return {item: cs for item, cs in owners.items() if len(cs) > 1}
 
 
+def _causal_order(sm: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Endogenous constructs earliest in the causal chain first (IA before
+    AU when IA predicts AU), each keeping its predictors' order. H1, H2...
+    follow this order; live, the model stored AU first and the user's last
+    hypothesis (IA → AU) became H1."""
+    depth: Dict[str, int] = {}
+
+    def d(c, seen=()):
+        if c not in sm or c in seen:
+            return 0
+        if c not in depth:
+            depth[c] = 1 + max((d(p, seen + (c,)) for p in sm[c]), default=0)
+        return depth[c]
+    order = sorted(sm, key=lambda c: (d(c), list(sm).index(c)))
+    return {c: sm[c] for c in order}
+
+
+def _as_sets(d: Optional[Dict]) -> Dict[str, frozenset]:
+    """A declaration compared without regard to order: live, the model re-sent
+    the same 11 paths in another order and the page announced them as new."""
+    return {k: frozenset(v) for k, v in (d or {}).items() if v}
+
+
 def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     new_cd = args.get("construct_dict") or {}
@@ -2385,11 +2423,13 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     if new_cd or "constructs" in removed:
         session["construct_dict"] = _merge_dict_of_lists(cd, new_cd)
         updated["construct_dict"] = session["construct_dict"]
-        updated["construct_dict_changed"] = session["construct_dict"] != cd_before
+        updated["construct_dict_changed"] = _as_sets(session["construct_dict"]) != _as_sets(cd_before)
     if new_sm or removed.get("paths") or removed.get("constructs") or removed.get("higher_order_constructs"):
         session["chat_structural_model"] = _merge_dict_of_lists({} if replace_sm else sm, new_sm)
+        if _chat_assistant_request(request):
+            session["chat_structural_model"] = _causal_order(session["chat_structural_model"])
         updated["structural_model"] = session["chat_structural_model"]
-        updated["structural_model_changed"] = session["chat_structural_model"] != sm_before
+        updated["structural_model_changed"] = _as_sets(session["chat_structural_model"]) != _as_sets(sm_before)
     if removed.get("higher_order_constructs") or removed.get("constructs"):
         session["higher_order_constructs"] = ho
         updated["higher_order_constructs"] = ho
@@ -2441,7 +2481,35 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         session["declaration_id"] = declaration["id"]
         updated["declaration_id"] = declaration["id"]
         updated["declaration_created_at"] = declaration["created_at"]
+    if _chat_assistant_request(request):
+        _declaration_guidance(session, request, updated)
     return {"success": True, **updated}
+
+
+def _declaration_guidance(session: Dict, request: Request, updated: Dict) -> None:
+    """The 對話助手 only. Live, stating the hypotheses ran the whole quick
+    diagnosis in the same turn, and the expected directions were then given
+    after the results were on screen -- an expectation formed from results,
+    recorded as if it came first."""
+    if updated.get("structural_model_changed") or updated.get("construct_dict_changed"):
+        updated["next_step"] = (
+            "已記錄。使用者這一輪沒有明確說要分析時，不要接著呼叫 run_full_pipeline 或其他分析："
+            "確認記下了什麼，再問要不要開始分析；還沒說明預期方向時，建議先說明（例如預期哪些路徑是正向），"
+            "看結果前先說好，之後才能對照。")
+    analysed = session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None
+    if updated.get("expected_outcome"):
+        session["expected_after_results"] = analysed
+    if updated.get("expected_outcome") and analysed:
+        updated["expectation_after_results"] = (
+            "這個預期是在看過分析結果之後才記錄的。回覆時要提醒使用者：論文中不能把它寫成事前提出的假設方向"
+            "（看了結果才訂預期屬於 HARKing），應以宣告時的假設為準；稽核紀錄已註明。")
+        audit_db.log_action(
+            _resolve_user_id(request), "chat_set_declaration",
+            dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+            request_params={"expected_outcome": updated["expected_outcome"], "stated_after_results": True},
+            result_summary={"note": "預期結果在看過分析結果後才記錄"},
+            is_exploratory=False,
+        )
 
 
 def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
@@ -2889,6 +2957,25 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
 
     result = {"data_quality": _compute_data_quality(session, chat=True), **_compute_measurement_structural(session, request, args)}
+    # Reverse-worded items that were never reverse-scored: live, US came back
+    # with α .17 and the reply only said "some low loadings", never that US2
+    # runs the other way -- the first thing a researcher needs to fix.
+    # Hypotheses numbered in the declared order -- the numbering the report
+    # uses -- so "H3" in the reply is H3 in the report.
+    paths = {r["path"]: r for r in ((result.get("structural") or {}).get("bootstrapping") or [])}
+    declared = [f"{iv} → {dv}" for dv, ivs in (session.get("chat_structural_model") or {}).items() for iv in ivs]
+    if paths and declared:
+        result["hypotheses"] = [
+            {"H": f"H{i}", "path": p, **({k: paths[p][k] for k in ("beta", "p_value", "significant")} if p in paths else {"not_estimated": True})}
+            for i, p in enumerate(declared, 1)]
+    reverse = calc_reverse_item_flags(session["df"], {k: v for k, v in construct_dict.items() if len(v) >= 2}, corrected=True)
+    if reverse:
+        result["measurement"]["reverse_item_flags"] = reverse
+        result["measurement"]["reverse_item_note"] = (
+            "這些題目和同構面其他題方向相反，很可能是反向題沒有反向計分（這會讓該構面的 α 異常低、甚至是負的）。"
+            "回覆時要主動點出題目與構面，請使用者對照問卷原題確認是不是反向題；系統不會自動反向計分，"
+            "確認後要在檔案中把這題改成「量表最高分＋最低分－原值」（例如 1–7 分就是 8－原值）再重新上傳。"
+            "在處理反向題之前，不要建議刪除這一題或這個構面。")
     # Same data and declarations as the previous quick diagnosis: the numbers
     # are identical (seeded bootstrap), so tell the model not to retell them.
     key = _analysis_state_key(session)
@@ -4155,6 +4242,28 @@ def _invented_paths(reply: str, user_message: str, session: Dict) -> List[str]:
     return [m.group(0) for m in pattern.finditer(reply)]
 
 
+_MATH_SPAN = re.compile(r"\$\$?([^$\n]{1,80}?)\$\$?")
+_MATH_WORDS = [(r"\\beta", "β"), (r"\\alpha", "α"), (r"\\rho", "ρ"), (r"\\chi", "χ"), (r"\\Delta", "Δ"),
+               (r"\\geq?", "≥"), (r"\\leq?", "≤"), (r"\\neq", "≠"), (r"\\approx", "≈"), (r"\\times", "×"), (r"\\pm", "±"),
+               (r"\^\{?2\}?", "²"), (r"\\text\{([^}]*)\}", r"\1"), (r"\\mathrm\{([^}]*)\}", r"\1")]
+
+
+def _plain_math(reply: str) -> str:
+    """$\\beta=0.748$ as plain β = 0.748: Streamlit renders it as math, and
+    copied out it came apart one symbol per line. Only spans that look like
+    math (a backslash, ^, =, < or >) are touched, so a price like $100 stays."""
+    def fix(m):
+        inner = m.group(1)
+        if not re.search(r"[\\^=<>]", inner):
+            return m.group(0)
+        for pat, rep in _MATH_WORDS:
+            inner = re.sub(pat, rep, inner)
+        inner = inner.replace("{", "").replace("}", "").replace("\\", "")
+        inner = re.sub(r"\s*([=<>≥≤≈])\s*", r" \1 ", inner)
+        return re.sub(r"\s+", " ", inner).strip()
+    return _MATH_SPAN.sub(fix, reply or "")
+
+
 INVENTED_PATH_FIX = (
     "你上一則回覆用這份資料的構面代號組成了路徑當例子（{paths}），使用者會以為這是建議的研究模型。"
     "請重寫上一則回覆：內容不變，但舉例只能用「信任會影響態度」這種通用例子，"
@@ -4218,6 +4327,7 @@ async def chat(request: Request, body: ChatInput):
         finally:
             _set_progress(session, None)
 
+    reply = _plain_math(reply)
     if not tool_results and _UNBACKED_SAVE_CLAIM.search(reply or ""):
         reply += UNBACKED_SAVE_NOTE
 
@@ -4519,10 +4629,29 @@ def _resolve_diagram_inputs(request: Request, body: "DiagramInput"):
     return construct_dict, structural_model
 
 
+def _diagram_path_results(session: Dict) -> tuple:
+    """Path results for the diagram, only from an analysis of the current data
+    and declarations: the R validation if there is one, else the quick
+    diagnosis. ({}, None) when neither matches what is on screen."""
+    key = _analysis_state_key(session) if session.get("df") is not None else None
+    last_r = session.get("last_r_validation")
+    if key and last_r and last_r.get("key") == key and last_r.get("paths"):
+        return {path_key(p): v for p, v in last_r["paths"].items()}, "R 完整版驗證"
+    if key and session.get("last_full_pipeline_key") == key:
+        boot = ((session.get("last_pipeline_result") or {}).get("structural") or {}).get("bootstrapping") or []
+        if boot:
+            return {path_key(r["path"]): r for r in boot}, "快速診斷（論文數字以 R 完整版為準）"
+    return {}, None
+
+
 @app.post("/diagram")
 async def diagram(request: Request, body: DiagramInput):
     construct_dict, structural_model = _resolve_diagram_inputs(request, body)
-    dot = build_model_diagram_dot(construct_dict, structural_model)
+    if body.annotate:
+        results, source = _diagram_path_results(_get_user_session(request))
+        dot = build_model_diagram_dot(construct_dict, structural_model, annotate=True, path_results=results, results_source=source)
+    else:
+        dot = build_model_diagram_dot(construct_dict, structural_model)
     result = {"dot": dot, "constructs": len(construct_dict), "has_structural": bool(structural_model)}
     if body.include_png:
         # Lets a caller that wants both the inline chart (from `dot`) and a
@@ -4717,6 +4846,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             "higher_order": session.get("higher_order_constructs") or {},
             "demographics": session.get("demographic_columns") or [],
             "expected_outcome": session.get("expected_outcome"),
+            "expected_after_results": bool(session.get("expected_after_results")),
         },
         "data_quality": _compute_data_quality(session, chat=True),
         "measurement_before": measurement_before,

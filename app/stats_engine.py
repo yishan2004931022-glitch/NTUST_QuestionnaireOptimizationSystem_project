@@ -13,7 +13,7 @@ import scipy.stats as stats
 import pingouin as pg
 from factor_analyzer import FactorAnalyzer
 from statsmodels.stats.outliers_influence import variance_inflation_factor
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 
 
 # ─────────────────────────────────────────────
@@ -473,7 +473,7 @@ def calc_cross_loadings(df: pd.DataFrame, construct_dict: Dict[str, List[str]]) 
     return {"matrix": matrix, "diagnosis": diagnosis}
 
 
-def calc_reverse_item_flags(df: pd.DataFrame, construct_dict: Dict[str, List[str]]) -> List[dict]:
+def calc_reverse_item_flags(df: pd.DataFrame, construct_dict: Dict[str, List[str]], corrected: bool = False) -> List[dict]:
     """Flag items whose loading/item-total direction opposes construct mean.
     
     Uses:
@@ -489,7 +489,11 @@ def calc_reverse_item_flags(df: pd.DataFrame, construct_dict: Dict[str, List[str
             means = pd.DataFrame({"construct_mean": df[items].mean(axis=1)})
             item_flags = []
             for item in items:
-                r = df[item].corr(means["construct_mean"])
+                # corrected (the chat assistant): against the mean of the
+                # *other* items. Including the item itself pulled US2 (rest
+                # r = -.33) up to +.18 with straight-liners in the data.
+                rest = [i for i in items if i != item]
+                r = df[item].corr(df[rest].mean(axis=1) if corrected else means["construct_mean"])
                 r = 0.0 if pd.isna(r) else float(r)
                 if r < 0:
                     item_flags.append({
@@ -1382,6 +1386,9 @@ def calc_composite_score(df, construct_dict, weighting="loading"):
 def build_model_diagram_dot(
     construct_dict: Dict[str, List[str]],
     structural_model: Optional[Dict[str, List[str]]] = None,
+    annotate: bool = False,
+    path_results: Optional[Dict[str, Dict[str, Any]]] = None,
+    results_source: Optional[str] = None,
 ) -> str:
     """
     Build a Graphviz DOT diagram of the declared model spec: constructs with
@@ -1437,7 +1444,7 @@ def build_model_diagram_dot(
         label = "\n".join([construct] + item_lines)
         g.node(construct, shape="box", style="rounded,filled", fillcolor="#dbe9ff", fontsize="11", label=label)
 
-    if structural_model:
+    if structural_model and not annotate:
         for dep, indeps in structural_model.items():
             if dep not in latent:
                 continue
@@ -1446,7 +1453,50 @@ def build_model_diagram_dot(
                     continue
                 g.edge(indep, dep, color="#1a56db", penwidth="2")
 
+    if annotate:
+        _annotate_diagram(g, latent, structural_model or {}, path_results or {}, results_source)
+
     return g.source
+
+
+def path_key(path: str) -> str:
+    """「COMP  ->  IA」 / 「COMP → IA」 -> 「COMP→IA」."""
+    return "→".join(p.strip() for p in re.split(r"->|→", str(path)))
+
+
+def _annotate_diagram(g, latent: Dict[str, List[str]], structural_model: Dict[str, List[str]],
+                      path_results: Dict[str, Dict[str, Any]], results_source: Optional[str]) -> None:
+    """The chat assistant's diagram: arrows numbered H1, H2... in the declared
+    order (the report's numbering), with β and significance once an analysis
+    on the current data exists; constructs outside the hypotheses set apart
+    so they don't look like forgotten arrows."""
+    in_paths = {c for dep, ivs in structural_model.items() for c in [dep, *ivs]}
+    outside = [c for c in latent if c not in in_paths]
+    if structural_model and outside:
+        with g.subgraph(name="cluster_outside") as sub:
+            sub.attr(label="未在假設中（只做信效度）", style="rounded,dashed", color="#9ca3af", fontcolor="#6b7280", fontsize="11")
+            for c in outside:
+                sub.node(c, fillcolor="#f3f4f6", color="#9ca3af", fontcolor="#6b7280")
+    n = 0
+    for dep, indeps in structural_model.items():
+        for indep in indeps:
+            if dep not in latent or indep not in latent or indep == dep:
+                continue
+            n += 1
+            res = path_results.get(f"{indep}→{dep}")
+            if res is None or res.get("beta") is None or res.get("p_value") is None:
+                g.edge(indep, dep, color="#1a56db", penwidth="2", label=f"H{n}", fontsize="10", fontcolor="#1a56db")
+                continue
+            p = float(res["p_value"])
+            stars = "***" if p < .001 else "**" if p < .01 else "*" if p < .05 else " n.s."
+            label = f"H{n}  β={float(res['beta']):.2f}{stars}"
+            if p < .05:
+                g.edge(indep, dep, color="#1a56db", penwidth="2.4", label=label, fontsize="10", fontcolor="#1a56db")
+            else:
+                g.edge(indep, dep, color="#9ca3af", penwidth="1.4", style="dashed", label=label, fontsize="10", fontcolor="#6b7280")
+    if path_results and n:
+        g.attr(label=f"實線：顯著（* p<.05，** p<.01，*** p<.001）　虛線：不顯著　數字來源：{results_source or '最近一次分析'}",
+               labelloc="b", fontsize="10", fontcolor="#6b7280")
 
 
 def render_diagram_png(dot_source: str) -> bytes:

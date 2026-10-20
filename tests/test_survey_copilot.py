@@ -3389,3 +3389,69 @@ class TestRawExportHandling:
         client = type("C", (), {"chat": type("Ch", (), {"completions": Completions()})()})()
         assert asyncio.run(main_module._openai_create_with_fallback(client, ["a", "b"])) == ("ok", "a")
         assert calls == ["a", "b", "a"]
+
+
+class TestChatAssistantStageTwoFixes:
+    """From the second stage of the new-questionnaire test: stating the
+    hypotheses ran the analysis, US2 (reverse-worded) went unmentioned, the
+    same paths were announced twice, and the replies used LaTeX."""
+
+    @staticmethod
+    def _chat_request(client):
+        url = type("U", (), {"path": "/chat"})()
+        return type("R", (), {"url": url, "headers": client.headers, "state": None})()
+
+    def test_paths_recorded_without_analysis_and_late_expectation_flagged(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        req = self._chat_request(client)
+        first = main_module._tool_exec_set_declaration(session, req, {"structural_model": structural_model})
+        assert "next_step" in first and "run_full_pipeline" in first["next_step"]
+        again = main_module._tool_exec_set_declaration(session, req, {"structural_model": {"EE": ["PE", "TR"], "PE": ["TR"]}})
+        assert again["structural_model_changed"] is False  # same paths, another order
+        session["last_pipeline_result"] = {"structural": {}}
+        late = main_module._tool_exec_set_declaration(session, req, {"expected_outcome": "全部正向"})
+        assert "expectation_after_results" in late and session["expected_after_results"] is True
+        assert main_module._tool_exec_set_declaration(session, None, {"expected_outcome": "全部正向"}).get("expectation_after_results") is None
+
+    def test_quick_diagnosis_numbers_hypotheses_and_flags_reverse_items(self, synthetic_df, construct_dict, structural_model):
+        df = synthetic_df.copy()
+        df["EE2"] = -df["EE2"]  # a reverse-worded item never reverse-scored
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = construct_dict, structural_model
+        result = main_module._tool_exec_run_full_pipeline(session, self._chat_request(client), {"override_l2_reason": "test"})
+        assert [h["H"] for h in result.get("hypotheses", [])] == ["H1", "H2", "H3"]
+        assert result["hypotheses"][0]["path"] == "TR → PE"
+        assert any(f["item"] == "EE2" for f in result["measurement"]["reverse_item_flags"])
+
+    def test_latex_in_replies_becomes_plain_text(self):
+        assert main_module._plain_math("$\\beta=0.748$，$p<0.001$") == "β = 0.748，p < 0.001"
+        assert main_module._plain_math("$R^2=0.66$") == "R² = 0.66"
+        assert main_module._plain_math("花了 $100 和 $200") == "花了 $100 和 $200"
+
+    def test_annotated_diagram_numbers_paths_and_sets_apart_unused_constructs(self, construct_dict):
+        from app.stats_engine import build_model_diagram_dot
+        dot = build_model_diagram_dot(construct_dict, {"PE": ["TR"]}, annotate=True,
+                                      path_results={"TR→PE": {"beta": 0.5, "p_value": 0.001}}, results_source="R 完整版驗證")
+        assert "H1" in dot and "β=0.50**" in dot and "cluster_outside" in dot and "未在假設中" in dot
+        plain = build_model_diagram_dot(construct_dict, {"PE": ["TR"]})
+        assert "H1" not in plain and "cluster_outside" not in plain
+
+    def test_chat_stores_paths_in_causal_order(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        main_module._tool_exec_set_declaration(session, self._chat_request(client), {"structural_model": {"EE": ["PE"], "PE": ["TR"]}})
+        assert list(session["chat_structural_model"]) == ["PE", "EE"]
+
+    def test_reverse_item_found_even_with_straight_liners(self):
+        from app.stats_engine import calc_reverse_item_flags
+        rng = np.random.default_rng(0)
+        f = rng.normal(size=200)
+        df = pd.DataFrame({"US1": f + rng.normal(0, .5, 200), "US2": -f + rng.normal(0, .5, 200), "US3": f + rng.normal(0, .5, 200)})
+        df = pd.concat([df, pd.DataFrame({c: [4.0] * 8 + [1.0] * 8 for c in df.columns})], ignore_index=True)
+        flagged = [x["item"] for x in calc_reverse_item_flags(df, {"US": ["US1", "US2", "US3"]}, corrected=True)]
+        assert flagged == ["US2"]

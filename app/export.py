@@ -659,7 +659,9 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
     if model.get("demographics"):
         extras.append([t("人口統計／控制變數", "Demographic / control variables"), sep.join(model["demographics"])])
     if model.get("expected_outcome"):
-        extras.append([t("研究者的預期結果（僅供對照，不影響計算）", "Researcher's expected outcome (for reference only)"), model["expected_outcome"]])
+        extras.append([t("研究者的預期結果（僅供對照，不影響計算）", "Researcher's expected outcome (for reference only)"),
+                       model["expected_outcome"] + (t("（看過分析結果後才記錄，不能當作事前假設）", " (recorded after seeing the results; not an a-priori hypothesis)")
+                                                    if model.get("expected_after_results") else "")])
     if extras:
         b.append(T(t("其他模型設定", "Other model settings"), [t("設定", "Setting"), t("內容", "Value")], extras))
 
@@ -1276,12 +1278,14 @@ ACTION_LABELS_EN = {
     "chat_check_data_quality": "Data quality check (L1)", "chat_exclude_respondents": "Quality-based exclusion / restore",
 }
 PARAM_LABELS = {
+    "expected_outcome": "預期結果", "stated_after_results": "看過分析結果後才記錄",
     "filename": "檔名", "max_drop_ratio": "樣本排除上限", "boot_iterations": "bootstrap 次數",
     "require_data_quality_flag": "只排除 L1 標記的樣本", "target_construct": "目標構面", "min_signals": "最少訊號數",
     "time_column": "作答時間欄位", "user_note": "備註", "triggered_by": "觸發來源", "reason": "理由",
     "rows": "列號", "action": "動作",
 }
 PARAM_LABELS_EN = {
+    "expected_outcome": "expected outcome", "stated_after_results": "recorded after seeing results",
     "filename": "file", "max_drop_ratio": "removal cap", "boot_iterations": "bootstrap samples",
     "require_data_quality_flag": "only L1-flagged respondents", "target_construct": "target construct", "min_signals": "minimum signals",
     "time_column": "time column", "user_note": "note", "triggered_by": "triggered by", "reason": "reason",
