@@ -516,14 +516,25 @@ for col, (i, (label, message)) in zip(st.columns(len(actions)), enumerate(action
 
 prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt") or st.session_state.pop("quick_prompt", None)
 if prompt:
-    st.session_state[turns_key].append({"role": "user", "content": prompt})
+    # A rerun while the answer is still coming (e.g. a file picked in the
+    # sidebar) can hand this run the same submission again: reuse its id so
+    # the backend returns the first answer, and don't add the bubble twice.
+    pending = st.session_state.get("pending_prompt")
+    if pending and pending["text"] == prompt and not pending.get("done"):
+        msg_id = pending["id"]
+    else:
+        import uuid
+        msg_id = uuid.uuid4().hex
+        st.session_state["pending_prompt"] = {"text": prompt, "id": msg_id}
+        st.session_state[turns_key].append({"role": "user", "content": prompt})
     # Show the question right away; it used to appear only with the reply.
     with st.chat_message("user"):
         st.write(fix_cjk_bold(prompt))
     with st.chat_message("assistant"):
         status = st.status("AI 正在理解你的問題…", expanded=False)
-        answer = chat_with_progress(prompt, lambda label, secs: status.update(label=f"{label}…"))
+        answer = chat_with_progress(prompt, lambda label, secs: status.update(label=f"{label}…"), msg_id=msg_id)
         status.update(label="完成", state="complete")
+    st.session_state["pending_prompt"]["done"] = True
     if is_error(answer):
         st.session_state[turns_key].append({"role": "assistant", "content": f"❌ {answer.get('detail', '後端錯誤')}"})
     else:

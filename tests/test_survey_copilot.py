@@ -3534,3 +3534,19 @@ class TestChatAssistantStageTwoFixes:
         assert main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
         session["chat_history"] = [{"role": "user", "content": "我預期都是正向，開始分析"}]
         assert not main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
+
+    def test_same_message_id_is_answered_once(self, synthetic_df, monkeypatch):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        calls = []
+
+        async def fake_llm(**kwargs):
+            calls.append(1)
+            return "好的。", []
+
+        monkeypatch.setattr(main_module, "_call_llm_chat", fake_llm)
+        body = {"message": "你好", "provider": "openai", "api_key": "x", "client_msg_id": "abc"}
+        first, second = client.post("/chat", json=body).json(), client.post("/chat", json=body).json()
+        assert first == second and len(calls) == 1
+        session = next(iter(main_module._inprocess_sessions.values()))
+        assert [m["content"] for m in session["chat_history"] if m["role"] == "user"].count("你好") == 1

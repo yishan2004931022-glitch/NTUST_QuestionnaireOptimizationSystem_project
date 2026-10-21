@@ -823,7 +823,7 @@ def render_exclusion(result: Dict) -> None:
                          "品質檢查是否標記": "是" if e.get("flagged_by_quality_check") else "⚠️ 否"} for e in excluded])
 
 
-def chat_with_progress(message: str, on_progress) -> Dict[str, Any]:
+def chat_with_progress(message: str, on_progress, msg_id: Optional[str] = None) -> Dict[str, Any]:
     """POST /chat while polling /chat/progress about once a second, calling
     on_progress(label, seconds_waited) so the page can say which step the
     request is on (R validation, optimization search, ...). The request runs
@@ -838,7 +838,8 @@ def chat_with_progress(message: str, on_progress) -> Dict[str, Any]:
 
     def worker() -> None:
         try:
-            resp = requests.post(f"{BACKEND_URL}/chat", headers=post_headers, json={"message": message}, timeout=300)
+            body = {"message": message, **({"client_msg_id": msg_id} if msg_id else {})}
+            resp = requests.post(f"{BACKEND_URL}/chat", headers=post_headers, json=body, timeout=300)
             holder["answer"] = _handle(resp)
         except requests.RequestException as e:
             holder["answer"] = {"__error__": True, "detail": f"連不到後端服務：{e}"}

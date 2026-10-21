@@ -435,6 +435,9 @@ class ChatInput(BaseModel):
     base_url: Optional[str] = None
     temperature: Optional[float] = 0.3
     max_tokens: Optional[int] = CHAT_MAX_TOKENS
+    # The chat page's id for one submitted message; the same id again gets
+    # the first request's answer instead of a second run (see /chat).
+    client_msg_id: Optional[str] = None
 
 
 class OptimizationDiscussionInput(ChatInput):
@@ -3039,6 +3042,13 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
     reverse = calc_reverse_item_flags(session["df"], {k: v for k, v in construct_dict.items() if len(v) >= 2}, corrected=True)
     if reverse:
         result["measurement"]["reverse_item_flags"] = reverse
+        # The real scale: live, a 7-point item was explained as 「1 變 5、2 變 4」.
+        flagged_items = [f["item"] for f in reverse]
+        values = session["df"][flagged_items].apply(pd.to_numeric, errors="coerce").stack()
+        if len(values):
+            lo, hi = int(values.min()), int(values.max())
+            result["measurement"]["reverse_scale"] = (f"這份資料的作答範圍是 {lo}–{hi} 分，反向計分就是 {lo + hi}－原值"
+                                                      f"（{lo} 變 {hi}、{hi} 變 {lo}）；說明時用這個範圍，不要假設是 5 分量表。")
         result["measurement"]["reverse_item_note"] = (
             "這些題目和同構面其他題方向相反，很可能是反向題沒有反向計分（這會讓該構面的 α 異常低、甚至是負的）。"
             "回覆時要主動點出題目與構面，請使用者對照問卷原題確認是不是反向題；系統不會自動反向計分，"
@@ -4360,6 +4370,39 @@ INVENTED_PATH_FIX = (
 
 @app.post("/chat")
 async def chat(request: Request, body: ChatInput):
+    """One message, answered once. Live, twice: a message reached here a
+    second time seconds after the first (the page reran while waiting and
+    submitted the chat box again), was answered twice, and only one answer
+    reached the screen. With the page's client_msg_id, a repeat waits for and
+    returns the first answer."""
+    cid = (body.client_msg_id or "").strip()
+    if not cid:
+        return await _chat_turn(request, body)
+    session = _get_user_session(request)
+    done = session.setdefault("chat_client_results", {})
+    if cid in done:
+        return done[cid]
+    if session.get("chat_inflight") == cid:
+        for _ in range(int(LLM_REQUEST_TIMEOUT * 8)):
+            await asyncio.sleep(0.5)
+            if cid in done:
+                return done[cid]
+            if session.get("chat_inflight") != cid:
+                break
+        raise HTTPException(status_code=504, detail="上一次送出的同一則訊息還沒有回覆，請稍後重新整理頁面查看。")
+    session["chat_inflight"] = cid
+    try:
+        result = await _chat_turn(request, body)
+        done[cid] = result
+        for old in list(done)[:-10]:
+            done.pop(old, None)
+        return result
+    finally:
+        if session.get("chat_inflight") == cid:
+            session["chat_inflight"] = None
+
+
+async def _chat_turn(request: Request, body: ChatInput):
     session = _get_user_session(request)
     history = session.setdefault("chat_history", [])
 
