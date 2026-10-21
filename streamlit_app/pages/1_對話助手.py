@@ -421,6 +421,8 @@ def _render_tool_call(name: str, result: dict) -> None:
                 st.info(f"已建立宣告 #{result['declaration_id']}（{result.get('declaration_created_at', '')}），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告。")
         return
 
+    if name == "run_full_pipeline" and result.get("not_run"):
+        return  # only settings this turn; the reply asks before analysing
     with st.container(border=True):
         if result.get("fast_engine_note"):
             st.info(f"ℹ️ {result['fast_engine_note']}")

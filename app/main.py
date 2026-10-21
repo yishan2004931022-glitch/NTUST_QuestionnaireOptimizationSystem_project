@@ -1842,6 +1842,7 @@ CHAT_SYSTEM_PROMPT = (
     "(u) 不要用 LaTeX 或 $ 符號寫數學式，直接寫一般文字：β = 0.748、p < .001、R² = 0.66、α = 0.82。"
     "(v) 同一段對話中已經提醒過的建議項目（例如某些構面只有 2 題），之後不要再重複提，除非使用者問到或跟當下的問題直接相關；"
     "不要在回覆最後另外列一段「系統狀態提醒」重述這些項目。"
+    "(x) 不要推測修正測量問題（反向題、刪題、排除樣本）後某條路徑就會變顯著，或說測量問題是路徑不顯著的「主因」：結果要重新分析才知道，只能說修正後要重新檢查。"
     "(w) 不要主動建議用優化搜尋處理不顯著的路徑（那是為了顯著而調整資料），也不要把它列成下一步選項；只有使用者自己要求時才執行，並說明這是探索性分析。"
 )
 
@@ -2467,8 +2468,17 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     if new_expected and isinstance(new_expected, str) and new_expected.strip():
         # Narrative-only, by design -- see create_declaration's docstring.
         # Never read this key anywhere that decides what to compute.
-        session["expected_outcome"] = new_expected.strip()
-        updated["expected_outcome"] = session["expected_outcome"]
+        last_user = next((m["content"] for m in reversed(session.get("chat_history") or [])
+                          if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+        restated = (_chat_assistant_request(request) and session.get("expected_outcome")
+                    and not re.search(r"預期|期待|假設方向|expect", last_user, re.IGNORECASE))
+        if restated or new_expected.strip() == (session.get("expected_outcome") or "").strip():
+            # Re-sent unchanged (live, alongside 「開始分析」): nothing to
+            # announce, and not a new expectation formed after the results.
+            updated["expected_outcome_unchanged"] = True
+        else:
+            session["expected_outcome"] = new_expected.strip()
+            updated["expected_outcome"] = session["expected_outcome"]
     if new_formative and isinstance(new_formative, list):
         merged_formative = sorted(set(session.get("formative_constructs") or []) | {str(c) for c in new_formative})
         session["formative_constructs"] = merged_formative
@@ -2571,6 +2581,18 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     # flagged_count 4, and accepted 「至少 3 個訊號」 with only 2 available.
     result["summary"] = (f"{result['flagged_count']} / {result['total_respondents']} 筆建議複查"
                          + (f"（其中 {result['all_identical_count']} 筆整份答案完全相同，不論門檻都會列出）" if result.get("all_identical_count") else ""))
+    # Respondents with exactly one signal, not recommended for review. Live,
+    # with 15 outliers and 15 straight-liners on screen, a reply said there
+    # were no other respondents with a single signal.
+    single = [r for r in result["respondents"] if r["signal_count"] == 1 and not r["recommend_review"]]
+    by_signal: Dict[str, int] = {}
+    for r in single:
+        for sig in r["signals_triggered"]:
+            by_signal[sig] = by_signal.get(sig, 0) + 1
+    result["single_signal_only"] = {"count": len(single), "by_signal": by_signal,
+                                    "note": "只符合單一訊號、沒有建議複查的筆數；說「有沒有其他可疑樣本」時照這裡的數字講，不能說沒有。"}
+    result["interpretation_note"] = ("說明為什麼要在意可疑樣本時，只講它們會人為拉高題目間的相關、讓信效度看起來比實際好；"
+                                     "不要說它們會讓路徑變得不顯著、或排除後結果會比較好，排除與否只看作答品質本身。")
     n_signals = len(result.get("signals_used") or [])
     if result.get("min_signals_required", 0) > n_signals:
         result["signals_note"] = (f"這份資料只有 {n_signals} 種訊號可用（{'、'.join(result.get('signals_used') or [])}），"
@@ -2975,10 +2997,28 @@ def _compute_measurement_structural(session: Dict, request: Optional[Request] = 
     return result
 
 
+_ANALYSIS_REQUEST = re.compile(r"分析|診斷|跑|執行|驗證|開始|看結果|檢定|算|重新|analy|run", re.IGNORECASE)
+
+
+def _settings_only_turn(session: Dict) -> bool:
+    """This message only stated settings: set_declaration already ran this
+    turn and the user's words don't ask for any analysis."""
+    if "set_declaration" not in (session.get("turn_tools_called") or [])[:-1]:
+        return False
+    last_user = next((m["content"] for m in reversed(session.get("chat_history") or [])
+                      if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+    return not _ANALYSIS_REQUEST.search(last_user)
+
+
 def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     if df is None:
         return {"error": "使用者還沒有上傳資料檔案，請先請使用者上傳。"}
+    if _chat_assistant_request(request) and _settings_only_turn(session):
+        # Live, 2 of 3 times: 「我預期所有路徑都是正向的」 recorded the
+        # expectation and then ran the whole diagnosis unasked.
+        return {"not_run": True, "note": "使用者這一則訊息只是說明設定（假設、預期或構面），沒有要求分析，所以沒有執行。"
+                                         "回覆時確認記下了什麼，再問要不要開始分析。"}
 
     construct_dict = session.get("construct_dict") or {}
     if not construct_dict:
@@ -3003,7 +3043,8 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
             "這些題目和同構面其他題方向相反，很可能是反向題沒有反向計分（這會讓該構面的 α 異常低、甚至是負的）。"
             "回覆時要主動點出題目與構面，請使用者對照問卷原題確認是不是反向題；系統不會自動反向計分，"
             "確認後要在檔案中把這題改成「量表最高分＋最低分－原值」（例如 1–7 分就是 8－原值）再重新上傳。"
-            "在處理反向題之前，不要建議刪除這一題或這個構面。")
+            "在處理反向題之前，不要建議刪除這一題或這個構面。"
+            "也不要說反向題是某條路徑不顯著的主因、或預測處理後路徑會變顯著：要重新分析才知道。")
     # Same data and declarations as the previous quick diagnosis: the numbers
     # are identical (seeded bootstrap), so tell the model not to retell them.
     key = _analysis_state_key(session)
@@ -3789,6 +3830,7 @@ async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> d
     ~40 s) or Python bootstraps; called inline they froze the whole server,
     so every other user's page hung until one person's analysis finished."""
     _set_progress(session, _tool_progress_label(name, args or {}))
+    session.setdefault("turn_tools_called", []).append(name)
     try:
         return await asyncio.to_thread(_execute_chat_tool, name, args, session, request)
     finally:
@@ -3936,6 +3978,13 @@ def _turn_state_note(session: Dict) -> str:
                          + "」），研究假設只能由使用者提供")
         if session.get("demographic_columns") and not any(c["key"] == "coded_demographics" for c in checks):
             parts.append("人口統計欄位都是文字類別，不需要請使用者說明代碼")
+        # Suggestions go in once per data set; required items every turn.
+        # Live, 「FC、TC 只有 2 題」 was repeated in four replies in a row.
+        shown = session.setdefault("state_suggestions_shown", {})
+        seen = set(shown.get(str(session.get("dataset_id")), []))
+        new_suggested = [c for c in checks if c["level"] != "required" and c["key"] not in seen]
+        checks = [c for c in checks if c["level"] == "required"] + new_suggested
+        shown[str(session.get("dataset_id"))] = sorted(seen | {c["key"] for c in new_suggested})
         if checks:
             # With the columns named: live, the title alone (「人口統計欄位只
             # 有數字代碼」) had the model telling users 性別 was coded when
@@ -4327,6 +4376,7 @@ async def chat(request: Request, body: ChatInput):
 
     history.append({"role": "user", "content": body.message})
     session["chat_turn"] = session.get("chat_turn", 0) + 1
+    session["turn_tools_called"] = []
     _set_progress(session, "AI 正在理解你的問題")
 
     try:

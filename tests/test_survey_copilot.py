@@ -3491,3 +3491,46 @@ class TestChatAssistantStageTwoFixes:
         r = client.post("/chat", json={"message": "TR 會影響 PE", "provider": "openai", "api_key": "x"}).json()
         assert r["reply"] == "已設定 1 條路徑。" and [t["name"] for t in r["tool_calls"]] == ["set_declaration"]
         assert calls[1] == main_module.UNBACKED_SAVE_RETRY
+
+    def test_unchanged_expectation_is_not_announced_or_flagged(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        req = self._chat_request(client)
+        main_module._tool_exec_set_declaration(session, req, {"structural_model": structural_model, "expected_outcome": "全部正向"})
+        session["last_pipeline_result"] = {"structural": {}}
+        again = main_module._tool_exec_set_declaration(session, req, {"expected_outcome": "全部正向"})
+        assert "expected_outcome" not in again and "expectation_after_results" not in again
+
+    def test_suggestions_reach_the_model_once_required_items_every_turn(self, synthetic_df):
+        df = synthetic_df.drop(columns=["EE4"])  # leaves EE with three items; no paths -> required check
+        df["X1"], df["X2"] = df["TR1"], df["TR2"]  # a two-item construct -> suggestion
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        first, second = main_module._turn_state_note(session), main_module._turn_state_note(session)
+        assert "只有 2 題" in first and "只有 2 題" not in second
+        assert "沒有結構路徑" in first and "沒有結構路徑" in second
+
+    def test_single_signal_respondents_are_counted(self, synthetic_df):
+        df = synthetic_df.copy()
+        df.loc[0, df.columns] = 3.0  # identical answers -> recommended
+        df.loc[1, df.columns] = df.loc[1, df.columns] * 6  # far from everyone -> one signal at most
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        dq = main_module._compute_data_quality(session, chat=True)
+        single = dq["single_signal_only"]
+        assert single["count"] == sum(single["by_signal"].values()) or single["count"] <= sum(single["by_signal"].values())
+        assert single["count"] == sum(1 for r in dq["respondents"] if r["signal_count"] == 1 and not r["recommend_review"])
+
+    def test_analysis_after_only_settings_is_not_run(self, synthetic_df, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        req = self._chat_request(client)
+        session["chat_history"] = [{"role": "user", "content": "我預期所有路徑都是正向的"}]
+        session["turn_tools_called"] = ["set_declaration", "run_full_pipeline"]
+        assert main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
+        session["chat_history"] = [{"role": "user", "content": "我預期都是正向，開始分析"}]
+        assert not main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
