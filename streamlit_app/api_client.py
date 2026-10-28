@@ -789,7 +789,8 @@ def render_data_quality(dq: Optional[Dict]) -> None:
     crit = dq.get("criteria") or {}
     if crit:
         st.caption(
-            f"建議複查＝同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份答案完全相同（{dq.get('all_identical_count', 0)} 筆）。"
+            f"建議複查的條件：同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份／幾乎整份（90% 以上題目）答案相同"
+            f"（{dq.get('flagged_count', 0)} 筆中有 {dq.get('all_identical_count', 0) + dq.get('nearly_identical_count', 0)} 筆屬於後者）。"
             f"多變量離群：D² > {crit.get('mahalanobis_threshold')}；直線作答：連續 {crit.get('long_string_threshold')} 題以上相同"
             + (f"；作答過快：「{crit.get('time_column')}」最快 5%" if crit.get("time_column") else "；未指定作答時間欄位")
         )
@@ -799,6 +800,7 @@ def render_data_quality(dq: Optional[Dict]) -> None:
             show_table([{
                 "原始檔案列號": d["file_row"],
                 "原因": "、".join((["整份答案完全相同"] if d.get("all_identical") else [])
+                                  + (["幾乎整份答案相同"] if d.get("nearly_identical") else [])
                                   + [_DQ_SIGNAL_NAMES.get(x, x) for x in d.get("signals") or []]),
                 "離群距離 D²": (d.get("values") or {}).get("mahalanobis_d2"),
                 "最長連續相同題數": (d.get("values") or {}).get("longest_run"),

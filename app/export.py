@@ -424,6 +424,8 @@ def _flagged_rows(dq: Dict[str, Any], lang: str = "zh") -> List[List[Any]]:
         sig = [short.get(x, x) for x in r.get("signals_triggered") or []]
         if r.get("all_identical"):
             sig.insert(0, "All answers identical" if lang == "en" else "整份答案完全相同")
+        elif r.get("nearly_identical"):
+            sig.insert(0, "Nearly all answers identical (90%+ of items)" if lang == "en" else "幾乎整份答案相同（90% 以上題目）")
         rows.append([_file_row(r["index"]), (", " if lang == "en" else "、").join(dict.fromkeys(sig)),
                      _num(v.get("mahalanobis_d2"), 1), v.get("longest_run", "—"), _num(v.get("irv"), 2)])
     return rows
@@ -2279,7 +2281,7 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
                      key=lambda r: (-r.get("signal_count", 0), _file_row(r["index"]) or 0))
     sheets.append(("樣本品質", pd.DataFrame([{
         "原始檔案列號": _file_row(r["index"]), "建議複查": "是" if r.get("recommend_review") else "",
-        "整份答案相同": "✓" if r.get("all_identical") else "",
+        "整份答案相同": "✓" if r.get("all_identical") else "≈（90% 以上）" if r.get("nearly_identical") else "",
         "訊號數": r.get("signal_count"),
         **{SIGNAL_SHORT.get(s, s): ("✓" if s in (r.get("signals_triggered") or []) else "") for s in signals},
         "離群距離D²": (r.get("values") or {}).get("mahalanobis_d2"),

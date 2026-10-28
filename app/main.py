@@ -1790,7 +1790,8 @@ CHAT_SYSTEM_PROMPT = (
     "完全共線性 VIF ≥ 3.3 的構面要照實說可能受共同方法變異或構面之間高度相關影響，並說明可以在論文中如何處理（例如事前程序控制、討論限制），不要說成資料無效。"
     "(i) 講作答品質時只能用工具結果裡的 flagged_details：每筆樣本一律稱為「原始檔案第 N 列」（file_row），"
     "被標記的原因只能照 signals、all_identical 與 values 說，沒有逐筆資料時不能自己推論某一筆為什麼被標記；"
-    "直線作答（straight_lining）已經把「連續相同答案」和「作答變異過低」合併成一個訊號，整份答案完全相同（all_identical）單獨就建議複查。"
+    "直線作答（straight_lining）已經把「連續相同答案」和「作答變異過低」合併成一個訊號，整份答案完全相同（all_identical）"
+    "或幾乎整份答案相同（nearly_identical：90% 以上的題目選同一個答案，例如有一題反向計分後就不再完全相同）單獨就建議複查。"
     "說明時用中文名稱（直線作答、多變量離群、整份答案完全相同、離群距離 D²、作答標準差、最長連續相同題數），不要寫 straight_lining、irv、all_identical 這類欄位名稱；"
     "離群距離要跟門檻（criteria.mahalanobis_threshold）比較，沒有超過門檻就不能說「偏高」「較高」。"
     "回覆作答品質結果時，畫面上已經有每一筆的明細表：不要逐筆列出數值，改成依原因分組摘要（例如「18 筆整份答案完全相同（第 34、46…列）；1 筆整體作答型態異常且多題連續相同（第 251 列）」），"
@@ -1845,6 +1846,8 @@ CHAT_SYSTEM_PROMPT = (
     "(u) 不要用 LaTeX 或 $ 符號寫數學式，直接寫一般文字：β = 0.748、p < .001、R² = 0.66、α = 0.82。"
     "(v) 同一段對話中已經提醒過的建議項目（例如某些構面只有 2 題），之後不要再重複提，除非使用者問到或跟當下的問題直接相關；"
     "不要在回覆最後另外列一段「系統狀態提醒」重述這些項目。"
+    "(y) 引用文獻講題數時，要分清楚是原始量表的題數，還是那篇研究刪題後最後保留的題數（研究結果的構面表通常是後者）；"
+    "不能用研究結果的題數說使用者的資料「多了一題」或「原本應該是幾題」，除非文獻明確寫那是原始量表。"
     "(x) 不要推測修正測量問題（反向題、刪題、排除樣本）後某條路徑就會變顯著，或說測量問題是路徑不顯著的「主因」：結果要重新分析才知道，只能說修正後要重新檢查。"
     "(w) 不要主動建議用優化搜尋處理不顯著的路徑（那是為了顯著而調整資料），也不要把它列成下一步選項；只有使用者自己要求時才執行，並說明這是探索性分析。"
 )
@@ -2058,7 +2061,7 @@ CHAT_TOOLS_OPENAI += [
             "description": "檢查作答品質（L1），回傳建議複查的樣本、每筆在原始檔案的列號、觸發的訊號與實際數值，以及判斷標準。"
                            "使用者問哪些樣本可疑、為什麼被標記、想調整「幾個訊號同時成立才建議複查」或指定作答時間欄位時呼叫。"
                            "訊號：mahalanobis（整體作答型態與多數人差異極大）、straight_lining（直線作答：連續多題相同或整份答案相同）、"
-                           "fast_response（作答過快，需要作答時間欄位）；整份問卷答案完全相同（all_identical）單獨就建議複查。",
+                           "fast_response（作答過快，需要作答時間欄位）；整份問卷答案完全相同（all_identical），或 90% 以上的題目選同一個答案（nearly_identical），單獨就建議複查。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2576,6 +2579,7 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
         "file_row": _file_row_number(r["index"]),
         "signals": r["signals_triggered"],
         "all_identical": r["all_identical"],
+        "nearly_identical": r.get("nearly_identical", False),
         "values": r["values"],
     } for r in result["respondents"] if r["recommend_review"]]
     if session.get("excluded_respondents"):
@@ -2583,7 +2587,9 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     # Stated outright: live, a reply said 「0 筆」 for a result with
     # flagged_count 4, and accepted 「至少 3 個訊號」 with only 2 available.
     result["summary"] = (f"{result['flagged_count']} / {result['total_respondents']} 筆建議複查"
-                         + (f"（其中 {result['all_identical_count']} 筆整份答案完全相同，不論門檻都會列出）" if result.get("all_identical_count") else ""))
+                         + (f"（其中 {result['all_identical_count']} 筆整份答案完全相同，不論門檻都會列出）" if result.get("all_identical_count") else "")
+                         + (f"（{result['nearly_identical_count']} 筆幾乎整份答案相同：90% 以上的題目選同一個答案，也單獨建議複查）"
+                            if result.get("nearly_identical_count") else ""))
     # Respondents with exactly one signal, not recommended for review. Live,
     # with 15 outliers and 15 straight-liners on screen, a reply said there
     # were no other respondents with a single signal.
@@ -4340,7 +4346,9 @@ def _invented_paths(reply: str, user_message: str, session: Dict) -> List[str]:
 
 
 _MATH_SPAN = re.compile(r"\$\$?([^$\n]{1,80}?)\$\$?")
-_MATH_WORDS = [(r"\\beta", "β"), (r"\\alpha", "α"), (r"\\rho", "ρ"), (r"\\chi", "χ"), (r"\\Delta", "Δ"),
+# Outside $...$ too: live, a table cell read 「COMP rightarrow IA」.
+_BARE_ARROW = re.compile(r"\\?(?<![A-Za-z])(?:rightarrow|Rightarrow|longrightarrow)(?![A-Za-z])")
+_MATH_WORDS = [(r"\\(?:rightarrow|to|longrightarrow|Rightarrow)", "→"), (r"\\(?:leftarrow|Leftarrow)", "←"), (r"\\beta", "β"), (r"\\alpha", "α"), (r"\\rho", "ρ"), (r"\\chi", "χ"), (r"\\Delta", "Δ"),
                (r"\\geq?", "≥"), (r"\\leq?", "≤"), (r"\\neq", "≠"), (r"\\approx", "≈"), (r"\\times", "×"), (r"\\pm", "±"),
                (r"\^\{?2\}?", "²"), (r"\\text\{([^}]*)\}", r"\1"), (r"\\mathrm\{([^}]*)\}", r"\1")]
 
@@ -4358,7 +4366,7 @@ def _plain_math(reply: str) -> str:
         inner = inner.replace("{", "").replace("}", "").replace("\\", "")
         inner = re.sub(r"\s*([=<>≥≤≈])\s*", r" \1 ", inner)
         return re.sub(r"\s+", " ", inner).strip()
-    return _MATH_SPAN.sub(fix, reply or "")
+    return _BARE_ARROW.sub("→", _MATH_SPAN.sub(fix, reply or ""))
 
 
 INVENTED_PATH_FIX = (

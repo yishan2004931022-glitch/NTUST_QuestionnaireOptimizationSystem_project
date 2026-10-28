@@ -3019,7 +3019,8 @@ class TestChatDataQualityAndExclusion:
         row = next(r for r in merged["respondents"] if r["index"] == 3)
         assert row["all_identical"] and row["recommend_review"] and row["values"]["irv"] == 0
         dq = main_module._compute_data_quality(self._session(df), chat=True)
-        assert {"file_row": 5, "signals": row["signals_triggered"], "all_identical": True, "values": row["values"]} in dq["flagged_details"]
+        assert {"file_row": 5, "signals": row["signals_triggered"], "all_identical": True, "nearly_identical": False,
+                "values": row["values"]} in dq["flagged_details"]
         llm = main_module._trim_tool_result_for_llm("run_full_pipeline", {"data_quality": dq})
         assert llm["data_quality"]["flagged_details"] and isinstance(llm["data_quality"]["respondents"], str)
 
@@ -3550,3 +3551,19 @@ class TestChatAssistantStageTwoFixes:
         assert first == second and len(calls) == 1
         session = next(iter(main_module._inprocess_sessions.values()))
         assert [m["content"] for m in session["chat_history"] if m["role"] == "user"].count("你好") == 1
+
+    def test_nearly_identical_respondent_is_reviewed(self):
+        from app.stats_engine import detect_careless_responses
+        rng = np.random.default_rng(2)
+        cols = [f"Q{i}" for i in range(1, 21)]
+        df = pd.DataFrame(rng.integers(1, 8, (60, 20)), columns=cols).astype(float)
+        df.loc[0] = 7.0
+        df.loc[0, "Q5"] = 1.0  # one reverse-scored item: 19 of 20 alike
+        r = detect_careless_responses(df, {"A": cols[:10], "B": cols[10:]}, merge_straightlining=True)
+        first = r["respondents"][0]
+        assert first["nearly_identical"] and first["recommend_review"] and not first["all_identical"]
+        assert r["nearly_identical_count"] == 1
+
+    def test_bare_arrow_words_become_arrows(self):
+        assert main_module._plain_math("COMP rightarrow IA") == "COMP → IA"
+        assert main_module._plain_math("$TMS \\rightarrow IA$") == "TMS → IA"

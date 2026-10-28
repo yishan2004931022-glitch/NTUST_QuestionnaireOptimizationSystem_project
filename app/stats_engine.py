@@ -826,6 +826,11 @@ def _longest_run(values: np.ndarray) -> int:
 MIN_ITEMS_STRAIGHT_LINING = 6
 
 
+# A respondent giving one answer to at least this share of items (but not
+# all) is reviewed on that alone, like an all-identical one.
+NEARLY_IDENTICAL_SHARE = 0.9
+
+
 def detect_careless_responses(
     df: pd.DataFrame,
     construct_dict: Dict[str, List[str]],
@@ -880,6 +885,13 @@ def detect_careless_responses(
     long_string_threshold = max(2, int(len(all_items) * long_string_ratio))
     runs = sub.apply(lambda row: _longest_run(row.values), axis=1)
     all_identical = (irv == 0).fillna(False)
+    # Nearly the same answer throughout (the chat assistant): live, after one
+    # item was reverse-scored, 6 of 8 respondents who had answered all 49
+    # items alike had 48 alike -- no longer "identical", so the same people
+    # stopped being flagged just because a column was recoded.
+    answered = sub.notna().sum(axis=1)
+    modal_share = sub.apply(lambda row: row.value_counts().iloc[0] if row.notna().any() else 0, axis=1) / answered.where(answered > 0, np.nan)
+    nearly_identical = ((modal_share >= NEARLY_IDENTICAL_SHARE) & ~all_identical).fillna(False)
     # On a handful of items the same answer throughout is ordinary: live,
     # 3 items flagged 54 of 162 respondents (33%) as "whole questionnaire
     # identical". Below MIN_ITEMS_STRAIGHT_LINING the chat assistant
@@ -887,9 +899,10 @@ def detect_careless_responses(
     straight_lining_judged = not merge_straightlining or len(all_items) >= MIN_ITEMS_STRAIGHT_LINING
     if not straight_lining_judged:
         all_identical = pd.Series(False, index=sub.index)
+        nearly_identical = pd.Series(False, index=sub.index)
         runs = pd.Series(0, index=sub.index)
     elif merge_straightlining:
-        signals["straight_lining"] = ((runs >= long_string_threshold) | all_identical).fillna(False)
+        signals["straight_lining"] = ((runs >= long_string_threshold) | all_identical | nearly_identical).fillna(False)
     else:
         signals["low_irv"] = (irv <= irv_cutoff).fillna(False)
         signals["long_string"] = runs >= long_string_threshold
@@ -904,7 +917,9 @@ def detect_careless_responses(
     signal_count = flag_df.sum(axis=1)
     recommend_review = signal_count >= min_signals
     if merge_straightlining:
-        recommend_review = recommend_review | all_identical
+        recommend_review = recommend_review | all_identical | nearly_identical
+    else:
+        nearly_identical = pd.Series(False, index=sub.index)
 
     respondents = []
     for idx in df.index:
@@ -915,6 +930,7 @@ def detect_careless_responses(
             "signal_count": int(signal_count.loc[idx]),
             "recommend_review": bool(recommend_review.loc[idx]),
             "all_identical": bool(all_identical.loc[idx]),
+            "nearly_identical": bool(nearly_identical.loc[idx]),
             "values": {
                 "mahalanobis_d2": None if pd.isna(d2.loc[idx]) else round(float(d2.loc[idx]), 2),
                 "longest_run": int(runs.loc[idx]),
@@ -933,6 +949,7 @@ def detect_careless_responses(
         "respondents": respondents,
         "signal_counts": {s: int(flag_df[s].sum()) for s in flag_df.columns},
         "all_identical_count": int(all_identical.sum()),
+        "nearly_identical_count": int(nearly_identical.sum()),
         "criteria": {
             "method": "merged" if merge_straightlining else "separate",
             "n_items": len(all_items),
