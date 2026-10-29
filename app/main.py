@@ -3295,6 +3295,13 @@ REFERENCE_MATCHES_PER_SEARCH = 5
 HTMT_FLAG_THRESHOLD = 0.85  # the stricter of the two common cutoffs (0.85/0.90) in the PLS-SEM literature
 
 
+def _round(x, digits: int = 3):
+    try:
+        return None if x is None else round(float(x), digits)
+    except (TypeError, ValueError):
+        return None
+
+
 def _trim_seminr_result_for_llm(
     result: dict, formative_constructs: Optional[set] = None,
     structural_model: Optional[Dict[str, List[str]]] = None,
@@ -3582,6 +3589,18 @@ def _tool_exec_run_seminr_validation(
                    key=lambda x: -x[2])
     if audit_action == "chat_run_seminr_validation":
         session["last_r_validation"] = {"paths": trimmed.get("paths") or {}, "n": int(len(df)), "key": _analysis_state_key(session)}
+    if _chat_assistant_request(request):
+        # What a thesis reports from R, on screen: live, the R view had no
+        # α / ρA / CR / AVE and only the HTMT pairs over the threshold, so
+        # the numbers had to be taken from the exported workbook.
+        trimmed["reliability"] = {
+            c: {"alpha": _round(v.get("cronbach_alpha")), "rho_a": _round(v.get("rho_a")),
+                "cr": _round(v.get("composite_reliability")), "ave": _round(v.get("ave"))}
+            for c, v in (result.get("reliability") or {}).items() if c not in (formative_constructs or set())}
+        full_htmt = ((result.get("validity") or {}).get("htmt")) or {}
+        if full_htmt:
+            trimmed["htmt_matrix"] = {a: {b: _round(x) for b, x in cols.items()} for a, cols in full_htmt.items()
+                                      if a not in (formative_constructs or set())}
     trimmed["key_facts"] = {
         "n_used": int(len(df)),
         "excluded_rows": [e["file_row"] for e in session.get("excluded_respondents") or []],
@@ -3960,7 +3979,11 @@ def _strip_optimize_bulk_fields(result: dict) -> dict:
 def _trim_tool_result_for_llm(name: str, result: dict) -> dict:
     if not isinstance(result, dict) or result.get("error"):
         return result
-    return _strip_optimize_bulk_fields(copy.deepcopy(result))
+    out = _strip_optimize_bulk_fields(copy.deepcopy(result))
+    if isinstance(out.get("htmt_matrix"), dict):
+        # For the screen; the model has htmt_flagged and key_facts.
+        out["htmt_matrix"] = "<完整 HTMT 矩陣顯示在畫面上；超過門檻的配對見 htmt_flagged>"
+    return out
 
 
 # ─── Chat history trimming ─────────────────────────────────────────

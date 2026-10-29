@@ -3602,3 +3602,9 @@ class TestChatAssistantStageTwoFixes:
         assert main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
         session["chat_history"] = [{"role": "user", "content": "哪些題目建議刪除？"}]
         assert not main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
+
+    def test_chat_r_result_carries_reliability_and_full_htmt_for_the_screen(self):
+        result = {"htmt_matrix": {"B": {"A": 0.5}}, "reliability": {"A": {"alpha": 0.8}}}
+        llm = main_module._trim_tool_result_for_llm("run_seminr_validation", result)
+        assert isinstance(llm["htmt_matrix"], str) and llm["reliability"] == {"A": {"alpha": 0.8}}
+        assert result["htmt_matrix"] == {"B": {"A": 0.5}}  # the screen's copy is untouched

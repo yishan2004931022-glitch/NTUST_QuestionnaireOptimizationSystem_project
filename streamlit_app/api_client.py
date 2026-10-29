@@ -491,6 +491,28 @@ def render_seminr_validation(result: Dict) -> None:
         st.info(f"ℹ️ {note}")
     if result.get("htmt_note"):
         st.caption(result["htmt_note"])
+    rel = result.get("reliability") or {}
+    if rel:
+        # The chat assistant's R result: the measurement table a thesis reports.
+        with st.expander("信效度（R/seminr 完整版：α／ρA／CR／AVE）", expanded=True):
+            def _ok(v, cut):
+                return v is not None and v >= cut
+            show_table([{
+                "構面": c, "α": v.get("alpha"), "ρA": v.get("rho_a"), "CR": v.get("cr"), "AVE": v.get("ave"),
+                "判定": "✅ 全部達標" if all((_ok(v.get("alpha"), .7), _ok(v.get("rho_a"), .7), _ok(v.get("cr"), .7), _ok(v.get("ave"), .5)))
+                        else "⚠️ 有未達標",
+            } for c, v in rel.items()])
+            st.caption("判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。二階構面的數值描述的是一階構面之間的關係。")
+    matrix = result.get("htmt_matrix") or {}
+    if matrix:
+        with st.expander("HTMT（區辨效度，完整矩陣）"):
+            names = list(dict.fromkeys([a for a in matrix] + [b for cols in matrix.values() for b in cols]))
+            def _cell(a, b):
+                v = (matrix.get(a) or {}).get(b, (matrix.get(b) or {}).get(a))
+                return "" if v is None else (f"⚠️ {v:.3f}" if v >= 0.85 else f"{v:.3f}")
+            show_table([{"構面": a, **{b: (_cell(a, b) if i > j else "") for j, b in enumerate(names) if j < len(names) - 1}}
+                        for i, a in enumerate(names) if i > 0])
+            st.caption("下三角矩陣；⚠️ 表示 ≥ 0.85（嚴格門檻），≥ 0.90 為寬鬆門檻。")
     if result.get("paths"):
         with st.expander("路徑係數（R/seminr 完整版，論文數字以此為準）", expanded=True):
             show_table([
