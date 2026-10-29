@@ -3020,7 +3020,8 @@ class TestChatDataQualityAndExclusion:
         assert row["all_identical"] and row["recommend_review"] and row["values"]["irv"] == 0
         dq = main_module._compute_data_quality(self._session(df), chat=True)
         assert {"file_row": 5, "signals": row["signals_triggered"], "all_identical": True, "nearly_identical": False,
-                "values": row["values"]} in dq["flagged_details"]
+                "values": row["values"], "reason": "整份答案完全相同；訊號只有直線作答"} in dq["flagged_details"]
+        assert dq["flag_basis"]["identical_or_nearly_only"] >= 1
         llm = main_module._trim_tool_result_for_llm("run_full_pipeline", {"data_quality": dq})
         assert llm["data_quality"]["flagged_details"] and isinstance(llm["data_quality"]["respondents"], str)
 
@@ -3602,6 +3603,23 @@ class TestChatAssistantStageTwoFixes:
         assert main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
         session["chat_history"] = [{"role": "user", "content": "哪些題目建議刪除？"}]
         assert not main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
+
+    def test_removed_items_are_recorded_in_the_exports(self, synthetic_df, construct_dict, structural_model):
+        import io
+        from app import export
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), structural_model
+        main_module._tool_exec_set_declaration(session, self._chat_request(client), {"remove_items": ["EE4"]})
+        session["excluded_respondents"] = [{"index": 0, "file_row": 2, "reason": "整份答案相同", "flagged_by_quality_check": True}]
+        bundle = main_module.build_export_bundle(session, self._chat_request(client), False)
+        assert bundle["model"]["removed_by_user"] == [{"item": "EE4", "construct": "EE"}]
+        titles = [blk[1].get("title") for blk in export.report_blocks(bundle) if isinstance(blk[1], dict)]
+        assert "研究者刪除的題項" in titles
+        assert "EE4" in export.item_list_blocks(bundle)[1][1]["lines"][1]
+        sheets = pd.read_excel(io.BytesIO(export.build_results_xlsx(bundle, session["df"])), sheet_name=None)
+        assert "EE4" not in sheets["優化後資料"].columns and "EE4" in sheets["原始資料"].columns
 
     def test_chat_r_result_carries_reliability_and_full_htmt_for_the_screen(self):
         result = {"htmt_matrix": {"B": {"A": 0.5}}, "reliability": {"A": {"alpha": 0.8}}}

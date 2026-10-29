@@ -651,6 +651,16 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
     b.append(T(t("構面設定", "Constructs"), [t("構面", "Construct"), t("角色", "Role"), t("測量方式", "Measurement"), t("題數", "Items")],
                [[c, role(c), t("形成性", "Formative") if c in formative else t("反映性", "Reflective"), len(items)]
                 for c, items in model["constructs"].items()]))
+    by_user = model.get("removed_by_user") or []
+    if by_user:
+        grouped: Dict[str, List[str]] = {}
+        for r in by_user:
+            grouped.setdefault(r.get("construct") or t("（未記錄）", "(not recorded)"), []).append(r["item"])
+        b.append(T(t("研究者刪除的題項", "Items removed by the researcher"), [t("原屬構面", "Construct"), t("刪除的題項", "Removed items")],
+                   [[c, sep.join(_item_label(i) for i in items)] for c, items in grouped.items()],
+                   note=t("在對話中依研究者指示移除；本報告所有信效度與路徑結果都是移除後的模型，原始資料保留在 Excel 的「原始資料」工作表。",
+                          "Removed in the chat at the researcher's request; every reliability and path result in this report is for the model without them. "
+                          "The full data stays in the workbook's original-data sheet.")))
     b.append(T(t("研究假設", "Hypotheses"), [t("假設", "Hypothesis"), t("路徑", "Path")], [[h, p] for h, p in _hypotheses(bundle)],
                note=t("假設編號依結構模型的路徑順序自動編排；若論文中已有編號，請對照路徑替換。",
                       "Hypotheses are numbered in the order of the structural paths; renumber them to match your paper if needed.")))
@@ -1209,6 +1219,10 @@ def item_list_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
         ]}),
         ("h1", t("1. 逐題判定", "1. Item verdicts")),
     ]
+    by_user = [r["item"] for r in bundle["model"].get("removed_by_user") or []]
+    if by_user:
+        b[1][1]["lines"].insert(1, t(f"另有 {len(by_user)} 題已依研究者指示在對話中刪除，不在下列清單中：{'、'.join(by_user)}。",
+                                     f"{len(by_user)} more items were removed in the chat at the researcher's request and are not listed below: {', '.join(by_user)}."))
 
     def table_row(r: Dict[str, Any]) -> List[Any]:
         verdict, note = (r["判定_en"], r["建議_en"]) if en else (r["判定"], r["建議"])
@@ -2176,7 +2190,7 @@ GUIDE = [
     ("樣本品質", "觸發品質訊號的樣本（✓ 表示觸發）；黃底為建議複查", "回頭檢查可疑問卷"),
     ("樣本排除紀錄", "優化搜尋中每條路徑排除的樣本、Cook's D 與 L1 訊號", "說明探索性分析排除了誰"),
     ("原始資料", "上傳時的全部資料，前幾欄為標記（建議複查、依作答品質排除、因缺值未納入分析）；資料本身沒有修改", "追溯每一筆樣本"),
-    ("優化後資料", "分析實際使用的資料：去掉依作答品質排除的樣本與 Stage A 移除的題項（有排除或刪題時才會出現）", "以相同資料重跑模型"),
+    ("優化後資料", "分析實際使用的資料：去掉依作答品質排除的樣本、研究者刪除的題項與 Stage A 移除的題項（有排除或刪題時才會出現）", "以相同資料重跑模型"),
     ("構面對照", "構面、題項欄位、反映性／形成性、所屬二階構面", "核對模型設定"),
     ("structural_model", "結構路徑（dependent → independent）", "與資料一起另存成 .xlsx，可重新上傳本系統或匯入 SmartPLS"),
 ]
@@ -2304,6 +2318,7 @@ def build_results_xlsx(bundle: Dict[str, Any], df: pd.DataFrame) -> bytes:
                    pd.DataFrame({"說明": ["沒有執行優化搜尋，或沒有任何路徑透過排除樣本達到顯著"]})))
     sheets.append(("原始資料", original))
     removed_items = {i for r in opt.get("removed_items") or [] for i in r["items"]}
+    removed_items |= {r["item"] for r in model.get("removed_by_user") or [] if r["item"] in df.columns}
     if removed_items or quality_excluded:
         analysed = df[[(_file_row(i) not in quality_excluded) for i in df.index]]
         sheets.append(("優化後資料", analysed.drop(columns=sorted(removed_items))))

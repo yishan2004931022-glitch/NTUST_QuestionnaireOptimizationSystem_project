@@ -2481,6 +2481,13 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
             # them 「沒有分到任何構面」 afterwards (live: SEC1–SEC4).
             gone = [i for c in removed.get("constructs", []) for i in (session.get("construct_dict") or {}).get(c, [])]
             session["removed_items"] = sorted(set(session.get("removed_items") or []) | set(gone) | set(removed.get("items", [])))
+            # Which construct each item came from, for the report's record of
+            # items the researcher took out in the chat.
+            origin = session.setdefault("removed_item_construct", {})
+            for c, items in (session.get("construct_dict") or {}).items():
+                for i in items:
+                    if i in session["removed_items"]:
+                        origin.setdefault(i, c)
         session["construct_dict"] = _merge_dict_of_lists(cd, new_cd)
         updated["construct_dict"] = session["construct_dict"]
         updated["construct_dict_changed"] = _as_sets(session["construct_dict"]) != _as_sets(cd_before)
@@ -2611,6 +2618,25 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
         "nearly_identical": r.get("nearly_identical", False),
         "values": r["values"],
     } for r in result["respondents"] if r["recommend_review"]]
+    # Why each row is listed, in words. Live, a reply said all flagged rows
+    # 「同時符合多項指標」 when 9 of 10 were listed only for (nearly) identical
+    # answering, with straight-lining as their one signal.
+    min_sig = result.get("min_signals_required") or 2
+    for d in result["flagged_details"]:
+        names = [report_export.SIGNAL_SHORT.get(x, x) for x in d["signals"]]
+        if len(d["signals"]) >= min_sig:
+            d["reason"] = f"同時符合 {len(names)} 個訊號（{'、'.join(names)}）"
+        else:
+            d["reason"] = (("整份答案完全相同" if d["all_identical"] else "幾乎整份答案相同（90% 以上題目選同一個答案）")
+                           + (f"；訊號只有{'、'.join(names)}" if names else ""))
+    multi = sum(1 for d in result["flagged_details"] if len(d["signals"]) >= min_sig)
+    if result["flagged_details"]:
+        result["flag_basis"] = {
+            "multiple_signals": multi,
+            "identical_or_nearly_only": len(result["flagged_details"]) - multi,
+            "note": "說明為什麼列出時照每筆的 reason 講：只有 multiple_signals 筆是同時符合多個訊號，"
+                    "其餘是因整份或幾乎整份答案相同而單獨列出；不要說全部都同時符合多項指標。",
+        }
     if session.get("excluded_respondents"):
         result["already_excluded"] = session["excluded_respondents"]
     # Stated outright: live, a reply said 「0 筆」 for a result with
@@ -5090,6 +5116,13 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             "demographics": session.get("demographic_columns") or [],
             "expected_outcome": session.get("expected_outcome"),
             "expected_after_results": bool(session.get("expected_after_results")),
+            # Items the researcher removed in the chat and hasn't put back;
+            # every result in the report is for the model without them.
+            "removed_by_user": [
+                {"item": i, "construct": (session.get("removed_item_construct") or {}).get(i)}
+                for i in session.get("removed_items") or []
+                if i in df.columns and not any(i in items for items in construct_dict.values())
+            ],
         },
         "data_quality": _compute_data_quality(session, chat=True),
         "measurement_before": measurement_before,
