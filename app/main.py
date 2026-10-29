@@ -514,6 +514,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             "filepath": tmp_path,
             "dataset_id": dataset_record["id"],
             "declaration_id": declaration_id,
+            # Which file this session holds, so a page that reconnects with
+            # a fresh state can tell the browser re-sent the same file.
+            "upload_file": {"name": file.filename, "size": len(content)},
         }
         if structural_model:
             session["chat_structural_model"] = structural_model
@@ -1813,7 +1816,8 @@ CHAT_SYSTEM_PROMPT = (
     "要分析時（例如使用者說「開始分析」）才執行。工具結果有 repeat_note 時照它的說明簡短回覆，不要重寫一次完整報告。"
     "(f) Fornell-Larcker 準則在 run_seminr_validation 結果的 fornell_larcker 裡（對角線是 √AVE，必須大於同列與同欄的相關係數）；"
     "說明區別效度時以 HTMT 為主，Fornell-Larcker 是較舊、較寬鬆的補充判準。"
-    "(k) 使用者要刪除構面、刪除路徑、取消二階構面或改回反映性時，用 set_declaration 的 remove_constructs／remove_paths／remove_higher_order／remove_formative；"
+    "(k) 使用者要刪除構面、刪除題項、刪除路徑、取消二階構面或改回反映性時，用 set_declaration 的 remove_constructs／remove_items／remove_paths／remove_higher_order／remove_formative；"
+    "刪除題項做得到，不要叫使用者去改檔案；"
     "使用者完整重述「我的結構模型是…」時帶 replace_structural_model=true 和完整的 structural_model。"
     "只有工具結果的 removed 裡列出的項目才算已移除，沒列出的不能說已刪除；結果有 warning 時要轉告使用者。"
     "(l) 結構分析或 R 驗證被 L2 關卡擋下時，不能只說「不行」：要說明有兩條路——先處理未達標的構面，或說明理由後繼續（標記為探索性、解讀要保守）；"
@@ -2099,6 +2103,17 @@ CHAT_TOOLS_OPENAI += [
     },
 ]
 
+# The staged page keeps set_declaration exactly as it was; the chat
+# assistant's copy can also drop single items. Live, asked to 「刪除 EU1、
+# RS3、SPC1」, the model said item deletion wasn't possible and to edit the
+# file instead.
+_SET_DECLARATION_BASE = copy.deepcopy(CHAT_TOOLS_OPENAI[0])
+CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["remove_items"] = {
+    "type": "array", "items": {"type": "string"},
+    "description": "要從構面中刪除的題項欄位名稱（例如 EU1、RS3）。題項留在資料裡，只是不再算進構面；每個構面至少要留 2 題，"
+                   "要刪到剩 1 題以下時改用 remove_constructs 刪除整個構面。",
+}
+
 CHAT_TOOLS_ANTHROPIC = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in CHAT_TOOLS_OPENAI
@@ -2195,7 +2210,7 @@ STAGED_CHAT_SYSTEM_PROMPT = (
 )
 
 STAGED_CHAT_TOOLS_OPENAI = [
-    CHAT_TOOLS_OPENAI[0],  # set_declaration, reused as-is
+    _SET_DECLARATION_BASE,  # set_declaration, reused as-is (without the chat's remove_items)
     {
         "type": "function",
         "function": {
@@ -2365,6 +2380,7 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     remove_higher_order = _as_list(args.get("remove_higher_order"))
     remove_formative = _as_list(args.get("remove_formative"))
     remove_paths = [p for p in (args.get("remove_paths") or []) if isinstance(p, dict)]
+    remove_items = _as_list(args.get("remove_items"))
     replace_sm = _coerce_bool(args.get("replace_structural_model"), False)
 
     unknown_removals = sorted(set(remove_constructs) - set(cd)) + sorted(set(remove_higher_order) - set(ho))
@@ -2399,6 +2415,14 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
             else:
                 ho[ho_name] = {**ho[ho_name], "dimensions": dims}
         removed.setdefault("constructs", []).append(name)
+    for item in remove_items:
+        owner = next((c for c, items in cd.items() if item in items), None)
+        if owner is None:
+            return {"error": f"{item} 不在任何構面裡，沒有套用這次宣告。"}
+        if len(cd[owner]) - 1 < 2:
+            return {"error": f"刪掉 {item} 之後 {owner} 只剩 {len(cd[owner]) - 1} 題，沒有套用；要刪除整個構面請用 remove_constructs。"}
+        cd[owner] = [i for i in cd[owner] if i != item]
+        removed.setdefault("items", []).append(item)
     for path in remove_paths:
         iv, dv = str(path.get("from") or ""), str(path.get("to") or "")
         if iv not in (sm.get(dv) or []):
@@ -2451,7 +2475,12 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
     # none); *_changed tells the chat page whether there's anything to show.
     cd_before = copy.deepcopy(session.get("construct_dict") or {})
     sm_before = copy.deepcopy(session.get("chat_structural_model") or {})
-    if new_cd or "constructs" in removed:
+    if new_cd or "constructs" in removed or "items" in removed:
+        if "constructs" in removed or "items" in removed:
+            # Columns taken out on purpose, so the upload check doesn't call
+            # them 「沒有分到任何構面」 afterwards (live: SEC1–SEC4).
+            gone = [i for c in removed.get("constructs", []) for i in (session.get("construct_dict") or {}).get(c, [])]
+            session["removed_items"] = sorted(set(session.get("removed_items") or []) | set(gone) | set(removed.get("items", [])))
         session["construct_dict"] = _merge_dict_of_lists(cd, new_cd)
         updated["construct_dict"] = session["construct_dict"]
         updated["construct_dict_changed"] = _as_sets(session["construct_dict"]) != _as_sets(cd_before)
@@ -2859,11 +2888,25 @@ def _safe_upload_checks(*args) -> List[Dict]:
 def _session_checks(session: Dict) -> List[Dict]:
     """_data_checks on the current setup (declarations changed in chat count)."""
     try:
-        return _data_checks(_original_df(session), session.get("construct_dict") or {}, session.get("chat_structural_model"),
-                            session.get("demographic_columns") or [], session.get("rows_dropped_for_missing") or 0,
-                            session.get("higher_order_constructs"), session.get("value_labels"), session.get("unread_sheets"))
+        checks = _data_checks(_original_df(session), session.get("construct_dict") or {}, session.get("chat_structural_model"),
+                              session.get("demographic_columns") or [], session.get("rows_dropped_for_missing") or 0,
+                              session.get("higher_order_constructs"), session.get("value_labels"), session.get("unread_sheets"))
     except Exception:
         return []
+    gone = set(session.get("removed_items") or [])
+    if not gone:
+        return checks
+    out = []
+    for c in checks:
+        if c["key"] == "unassigned_columns":
+            left = [i for i in c.get("items") or [] if i not in gone]
+            if not left:
+                continue
+            if len(left) != len(c.get("items") or []):
+                c = {**c, "items": left, "title": f"{len(left)} 個欄位沒有分到任何構面",
+                     "detail": f"這些欄位不會進入分析：{'、'.join(map(str, left[:10]))}{'…' if len(left) > 10 else ''}。"}
+        out.append(c)
+    return out
 
 
 def _original_df(session: Dict):
@@ -4863,6 +4906,10 @@ async def session_info(request: Request):
         "has_data": df is not None,
         "rows": len(df) if df is not None else 0,
         "constructs": list(cd.keys()),
+        # For the chat page to restore its sidebar after a reconnect.
+        "construct_dict": cd,
+        "structural_model": session.get("chat_structural_model") or {},
+        "upload_file": session.get("upload_file"),
     }
 
 

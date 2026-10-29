@@ -3567,3 +3567,27 @@ class TestChatAssistantStageTwoFixes:
     def test_bare_arrow_words_become_arrows(self):
         assert main_module._plain_math("COMP rightarrow IA") == "COMP → IA"
         assert main_module._plain_math("$TMS \\rightarrow IA$") == "TMS → IA"
+
+    def test_chat_can_remove_items_and_they_are_not_called_unassigned(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), structural_model
+        out = main_module._tool_exec_set_declaration(session, self._chat_request(client), {"remove_items": ["EE4", "PE4"]})
+        assert out["removed"]["items"] == ["EE4", "PE4"] and out["construct_dict_changed"]
+        assert session["construct_dict"]["EE"] == ["EE1", "EE2", "EE3"]
+        assert not any(c["key"] == "unassigned_columns" for c in main_module._session_checks(session))
+        too_few = main_module._tool_exec_set_declaration(session, self._chat_request(client), {"remove_items": ["EE1", "EE2"]})
+        assert "error" in too_few and session["construct_dict"]["EE"] == ["EE1", "EE2", "EE3"]
+
+    def test_staged_set_declaration_schema_is_unchanged(self):
+        staged = main_module.STAGED_CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]
+        chat = main_module.CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]
+        assert "remove_items" not in staged and "remove_items" in chat
+
+    def test_session_info_reports_the_loaded_file(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        info = client.get("/session/info").json()
+        assert info["upload_file"]["name"] == "survey.csv" and info["upload_file"]["size"] > 0
+        assert set(info["construct_dict"]) == {"TR", "PE", "EE"}

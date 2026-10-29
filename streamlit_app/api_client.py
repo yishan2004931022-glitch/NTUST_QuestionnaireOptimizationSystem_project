@@ -790,8 +790,9 @@ def render_data_quality(dq: Optional[Dict]) -> None:
     if crit:
         st.caption(
             f"建議複查的條件：同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份／幾乎整份（90% 以上題目）答案相同"
-            f"（{dq.get('flagged_count', 0)} 筆中有 {dq.get('all_identical_count', 0) + dq.get('nearly_identical_count', 0)} 筆屬於後者）。"
-            f"多變量離群：D² > {crit.get('mahalanobis_threshold')}；直線作答：連續 {crit.get('long_string_threshold')} 題以上相同"
+            + (f"（{dq.get('flagged_count', 0)} 筆中有 {dq.get('all_identical_count', 0) + dq.get('nearly_identical_count', 0)} 筆屬於後者）。"
+               if dq.get("flagged_count") else "。")
+            + f"多變量離群：D² > {crit.get('mahalanobis_threshold')}；直線作答：連續 {crit.get('long_string_threshold')} 題以上相同"
             + (f"；作答過快：「{crit.get('time_column')}」最快 5%" if crit.get("time_column") else "；未指定作答時間欄位")
         )
     details = dq.get("flagged_details") or []

@@ -67,6 +67,17 @@ st.session_state.setdefault(turns_key, [])
 # isn't: redraw the conversation the backend kept for this session.
 if not st.session_state.get("_ui_restored"):
     st.session_state["_ui_restored"] = True
+    # Live: after a couple of idle minutes the page came back with a fresh
+    # state, the browser re-sent the file in the uploader, and that silent
+    # re-upload reset the analysis (the hypotheses were gone). Restoring
+    # which file the backend already holds lets the upload below skip it.
+    info = get("/session/info")
+    if not is_error(info) and info.get("has_data"):
+        st.session_state.setdefault("construct_dict", info.get("construct_dict") or None)
+        if info.get("structural_model"):
+            st.session_state.setdefault("declared_structural_model", info["structural_model"])
+        if info.get("upload_file"):
+            st.session_state.setdefault("chat_last_uploaded", (info["upload_file"]["name"], info["upload_file"]["size"]))
     saved = get("/ui-state")
     if not is_error(saved) and not st.session_state[turns_key]:
         st.session_state[turns_key] = (saved.get("ui_state") or {}).get("turns") or []
