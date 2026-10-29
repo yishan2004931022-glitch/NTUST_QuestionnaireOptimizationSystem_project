@@ -3052,14 +3052,24 @@ def _compute_measurement_structural(session: Dict, request: Optional[Request] = 
 _ANALYSIS_REQUEST = re.compile(r"分析|診斷|跑|執行|驗證|開始|看結果|檢定|算|重新|analy|run", re.IGNORECASE)
 
 
+_SETTINGS_STATEMENT = re.compile(r"預期|期待|我的(研究)?假設|假設是|研究模型是|結構模型是|構面.{0,6}是|形成性|二階|代表|代碼")
+
+
 def _settings_only_turn(session: Dict) -> bool:
-    """This message only stated settings: set_declaration already ran this
-    turn and the user's words don't ask for any analysis."""
-    if "set_declaration" not in (session.get("turn_tools_called") or [])[:-1]:
+    """This message only stated settings and asked for no analysis: either
+    set_declaration already ran this turn, or the words themselves state an
+    expectation, hypotheses or what a construct means. Live, 「我預期所有路
+    徑都是正向的」 went straight to the analysis without recording anything,
+    so the earlier set_declaration-only check never applied."""
+    tools = session.get("turn_tools_called")
+    if tools is None:  # not inside a chat message
         return False
     last_user = next((m["content"] for m in reversed(session.get("chat_history") or [])
                       if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
-    return not _ANALYSIS_REQUEST.search(last_user)
+    if _ANALYSIS_REQUEST.search(last_user):
+        return False
+    declared = "set_declaration" in tools[:-1]
+    return declared or bool(_SETTINGS_STATEMENT.search(last_user))
 
 
 def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) -> dict:
@@ -3070,6 +3080,7 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
         # Live, 2 of 3 times: 「我預期所有路徑都是正向的」 recorded the
         # expectation and then ran the whole diagnosis unasked.
         return {"not_run": True, "note": "使用者這一則訊息只是說明設定（假設、預期或構面），沒有要求分析，所以沒有執行。"
+                                         "如果還沒記下使用者說的設定，現在先呼叫 set_declaration 記下（預期結果放 expected_outcome）；"
                                          "回覆時確認記下了什麼，再問要不要開始分析。"}
 
     construct_dict = session.get("construct_dict") or {}

@@ -3591,3 +3591,14 @@ class TestChatAssistantStageTwoFixes:
         info = client.get("/session/info").json()
         assert info["upload_file"]["name"] == "survey.csv" and info["upload_file"]["size"] > 0
         assert set(info["construct_dict"]) == {"TR", "PE", "EE"}
+
+    def test_stated_expectation_alone_does_not_run_the_analysis(self, synthetic_df):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        req = self._chat_request(client)
+        session["chat_history"] = [{"role": "user", "content": "我預期所有路徑都是正向的"}]
+        session["turn_tools_called"] = ["run_full_pipeline"]  # no set_declaration this turn
+        assert main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")
+        session["chat_history"] = [{"role": "user", "content": "哪些題目建議刪除？"}]
+        assert not main_module._tool_exec_run_full_pipeline(session, req, {}).get("not_run")

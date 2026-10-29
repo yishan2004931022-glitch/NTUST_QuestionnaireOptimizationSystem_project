@@ -60,6 +60,19 @@ def _unzip(data: bytes) -> dict:
         return {name: z.read(name) for name in z.namelist()}
 
 
+def _show_paths(structural) -> None:
+    """One line per outcome: 「IA ← COMP、COMX…（H1–H10）」. A three-column
+    table with an arrow column took a scrolling box for 11 paths; the H
+    numbers follow the declared order, as in the results and the diagram."""
+    lines, n = [], 0
+    for dv, ivs in structural.items():
+        first, n = n + 1, n + len(ivs)
+        label = f"H{first}" if first == n else f"H{first}–H{n}"
+        lines.append(f"- **{dv}** ← {'、'.join(ivs)}　<span style='opacity:.6'>（{label}）</span>")
+    st.markdown("\n".join(lines), unsafe_allow_html=True)
+    st.caption("左邊是結果（依變數），箭頭右邊是影響它的構面（自變數）。")
+
+
 turns_key = "assistant_turns"
 st.session_state.setdefault(turns_key, [])
 
@@ -357,8 +370,7 @@ def _render_upload_summary(summary: dict) -> None:
             st.caption("人口統計欄位：" + "、".join(summary["demographics"]))
     if structural:
         with st.expander(f"🔗 結構路徑（{sum(len(v) for v in structural.values())} 條）"):
-            st.dataframe([{"自變數": iv, "→": "→", "依變數": dv} for dv, ivs in structural.items() for iv in ivs],
-                         hide_index=True, width="stretch")
+            _show_paths(structural)
     _render_upload_checks(summary.get("checks"))
 
 
@@ -426,8 +438,7 @@ def _render_tool_call(name: str, result: dict) -> None:
                                   for c, items in cd.items() for i, it in enumerate(items, 1)], hide_index=True, width="stretch")
             if sm:
                 with st.expander(f"✅ 已更新結構路徑：{sum(len(v) for v in sm.values())} 條"):
-                    st.dataframe([{"自變數": iv, "→": "→", "依變數": dv} for dv, ivs in sm.items() for iv in ivs],
-                                 hide_index=True, width="stretch")
+                    _show_paths(sm)
             if result.get("declaration_id"):
                 st.info(f"已建立宣告 #{result['declaration_id']}（{result.get('declaration_created_at', '')}），作為驗證性分析的時間基準點；之後在對話中的修改不會改寫這筆宣告。")
         return
