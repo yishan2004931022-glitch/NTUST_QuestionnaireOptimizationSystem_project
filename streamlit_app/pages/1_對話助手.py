@@ -26,7 +26,7 @@ from api_client import (
     post_file, post_json, put_json,
     render_common_method_bias, render_data_quality, render_exclusion, render_ipma, render_measurement, render_optimize_result,
     render_reply_with_citations, render_sample_description,
-    render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
+    render_r_after_stage_a, render_seminr_validation, render_structural, show_diagram, show_error, upload_reference_document,
 )
 
 from api_client import require_login
@@ -450,7 +450,11 @@ def _render_tool_call(name: str, result: dict) -> None:
             st.info(f"ℹ️ {result['fast_engine_note']}")
         if name == "run_full_pipeline":
             if result.get("repeat_note"):
-                st.caption("ℹ️ 資料與宣告和上一次快速診斷相同，結果也相同。")
+                st.caption("ℹ️ 資料與宣告和上一次診斷相同，結果也相同。")
+            if result.get("engine_note"):
+                st.caption(f"ℹ️ {result['engine_note']}")
+            for note in result.get("model_notes") or []:
+                st.info(f"ℹ️ {note}")
             st.markdown("**資料品質（L1）**")
             render_data_quality(result.get("data_quality"))
             if result.get("measurement"):
@@ -463,6 +467,7 @@ def _render_tool_call(name: str, result: dict) -> None:
             if result.get("audit_entry_id"):
                 st.caption(f"審計紀錄 #{result['audit_entry_id']}")
             render_optimize_result(result)
+            render_r_after_stage_a(result.get("r_after_stage_a"))
         elif name == "run_seminr_validation":
             render_seminr_validation(result)
         elif name == "run_ipma":

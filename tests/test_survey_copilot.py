@@ -57,6 +57,33 @@ def isolated_audit_db(tmp_path, monkeypatch):
     yield
 
 
+def _fake_seminr(df, measurement, structural, bootstrap=200, **kwargs):
+    """Stand-in for R/seminr in unit tests (the 對話助手's diagnosis calls R):
+    loadings are item-sum correlations, paths the fast engine's bootstrap."""
+    from app.stats_engine import calc_bootstrapping, calc_cronbach, calc_r_squared
+    reliability, loadings = {}, {}
+    for c, items in measurement.items():
+        total = df[items].sum(axis=1)
+        L = [float(np.corrcoef(df[i], total)[0, 1]) for i in items]
+        for i, x in zip(items, L):
+            loadings[i] = [round(x, 4)]
+        ave = float(np.mean(np.square(L)))
+        cr = sum(L) ** 2 / (sum(L) ** 2 + sum(1 - x * x for x in L))
+        alpha = calc_cronbach(df, items).get("alpha")
+        reliability[c] = {"cronbach_alpha": alpha, "rho_a": alpha, "composite_reliability": round(cr, 4), "ave": round(ave, 4)}
+    paths = {f"{r['independent']}  ->  {r['dependent']}": {"beta": r["beta"], "t_stat": r["t_stat"], "p_value": r["p_value"],
+                                                          "ci_2_5": None, "ci_97_5": None}
+             for r in calc_bootstrapping(df, measurement, structural, 50)}
+    r2 = {r["dependent"]: {"r_squared": r["R2"]} for r in calc_r_squared(df, measurement, structural)}
+    return {"measurement_loadings": loadings, "reliability": reliability, "paths": paths, "r_squared": r2,
+            "validity": {"htmt": {}}, "vif": {}, "f_squared": {}, "predictive": {}}
+
+
+@pytest.fixture(autouse=True)
+def fake_r(monkeypatch):
+    monkeypatch.setattr(main_module, "run_seminr", _fake_seminr)
+
+
 @pytest.fixture
 def synthetic_df():
     np.random.seed(42)
@@ -1972,6 +1999,7 @@ class TestFormativeConstructs:
         monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
             ("set_declaration", {
                 "construct_dict": {"EE": ["EE1", "EE2", "EE3", "EE4"]},
+                "structural_model": {"EE": ["TR"]},
                 "formative_constructs": ["EE"],
             }),
         ]))
@@ -1982,7 +2010,8 @@ class TestFormativeConstructs:
         ]))
         r = client.post("/chat", json={"message": "跑分析", "provider": "openai", "api_key": "fake"})
         result = r.json()["tool_calls"][0]["result"]
-        assert result["formative_constructs_note"]["constructs"] == ["EE"]
+        # The 對話助手's diagnosis is R, which estimates EE as formative.
+        assert "EE" in result["measurement"]["formative_note"] and "EE" not in result["measurement"]["reliability"]
 
 
 class TestHigherOrderConstructs:
@@ -3249,7 +3278,6 @@ class TestGoogleFormsExportAndChatSafeguards:
         assert blocked["structural"]["blocked_by_l2_gate"] and blocked["structural"]["how_to_continue"]
         released = main_module._compute_measurement_structural(session, self.Req(), {"override_l2_reason": "先看路徑結果"})
         assert "bootstrapping" in released["structural"] and released["structural"]["l2_override"]["reason"] == "先看路徑結果"
-        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: {"paths": {}, "validity": {"htmt": {}}})
         r = main_module._tool_exec_run_seminr_validation(session, self.Req(), {})  # the same constructs stay released
         assert "error" not in r and any("探索性" in n for n in r["model_notes"])
         assert any(e["action"].endswith("_l2_override") and e["is_exploratory"] for e in audit_db.get_audit_history("gf", limit=20))
@@ -3620,6 +3648,45 @@ class TestChatAssistantStageTwoFixes:
         assert "EE4" in export.item_list_blocks(bundle)[1][1]["lines"][1]
         sheets = pd.read_excel(io.BytesIO(export.build_results_xlsx(bundle, session["df"])), sheet_name=None)
         assert "EE4" not in sheets["優化後資料"].columns and "EE4" in sheets["原始資料"].columns
+
+    def test_chat_diagnosis_is_one_cached_r_run(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        calls = []
+        monkeypatch.setattr(main_module, "run_seminr", lambda *a, **k: calls.append(1) or _fake_seminr(*a, **k))
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), structural_model
+        req = self._chat_request(client)
+        result = main_module._tool_exec_run_full_pipeline(session, req, {"override_l2_reason": "test"})
+        m, sm = result["measurement"], result["structural"]
+        assert m["engine"] == "R/seminr" and sm["engine"] == "R/seminr" and "rho_a" in m["reliability"]["TR"]
+        assert m["convergent_validity"]["TR"]["AVE"] == round(_fake_seminr(session["df"], construct_dict, structural_model)["reliability"]["TR"]["ave"], 3)
+        assert [b["path"] for b in sm["bootstrapping"]] == ["TR → PE", "TR → EE", "PE → EE"]
+        main_module._tool_exec_run_seminr_validation(session, req, {})
+        assert len(calls) == 1  # R validation reused the diagnosis's run
+        assert main_module._diagram_path_results(session)[1] == "R 完整版驗證"
+
+    def test_chat_diagnosis_without_paths_says_r_needs_them(self, synthetic_df, construct_dict):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), {}
+        result = main_module._compute_measurement_structural(session, self._chat_request(client), {})
+        assert result["measurement"]["skipped"] and result["structural"]["skipped"]
+
+    def test_r_gate_blocks_only_constructs_no_two_items_can_rescue(self):
+        r = {"reliability": {"A": {"ave": 0.42}, "B": {"ave": 0.30}, "C": {"ave": 0.6}},
+             "measurement_loadings": {"A1": [0.8, 0], "A2": [0, 0.75], "A3": [0.2], "B1": [0.5], "B2": [0.6], "B3": [0.4],
+                                      "C1": [0.8], "C2": [0.7]}}
+        cd = {"A": ["A1", "A2", "A3"], "B": ["B1", "B2", "B3"], "C": ["C1", "C2"]}
+        assert main_module._r_l2_blocked(r, cd) == ["B"]
+        assert main_module._r_l2_blocked(r, cd, {"B"}) == []
+
+    def test_staged_page_keeps_its_tool_descriptions(self):
+        staged = {t["function"]["name"]: t["function"]["description"] for t in main_module.STAGED_CHAT_TOOLS_OPENAI}
+        assert staged["run_seminr_validation"].startswith("執行完整 R/seminr 引擎")
+        chat = {t["function"]["name"]: t["function"]["description"] for t in main_module.CHAT_TOOLS_OPENAI}
+        assert chat["run_seminr_validation"] != staged["run_seminr_validation"]
 
     def test_chat_r_result_carries_reliability_and_full_htmt_for_the_screen(self):
         result = {"htmt_matrix": {"B": {"A": 0.5}}, "reliability": {"A": {"alpha": 0.8}}}

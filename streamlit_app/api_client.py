@@ -389,6 +389,14 @@ def render_optimize_result(result: Dict, show_raw: bool = True) -> None:
 def render_measurement(measurement: Dict, compact: bool = False) -> None:
     """Render a run_full_pipeline()/analyze-measurement-shaped L2 result.
     compact (the chat page): figures stay visible, the table is collapsed."""
+    if measurement.get("error"):
+        st.error(f"測量模型（L2）：❌ {measurement['error']}")
+        return
+    if measurement.get("skipped"):
+        st.info(f"測量模型（L2）：{measurement.get('reason')}")
+        _render_reverse_flags(measurement)
+        return
+    r_engine = measurement.get("engine") == "R/seminr"
     summary = measurement.get("summary", {})
     cols = st.columns(3)
     cols[0].metric("構面數", summary.get("latent_constructs"))
@@ -399,7 +407,7 @@ def render_measurement(measurement: Dict, compact: bool = False) -> None:
     for construct, rel in measurement.get("reliability", {}).items():
         conv = measurement.get("convergent_validity", {}).get(construct, {})
         rows.append({
-            "構面": construct, "α": rel.get("alpha"), "α 狀態": rel.get("status", "—"),
+            "構面": construct, "α": rel.get("alpha"), "ρA": rel.get("rho_a"), "α 狀態": rel.get("status", "—"),
             "AVE": conv.get("AVE"), "AVE 狀態": conv.get("AVE_status", "—"),
             "CR": conv.get("CR"), "CR 狀態": conv.get("CR_status", "—"),
         })
@@ -408,14 +416,26 @@ def render_measurement(measurement: Dict, compact: bool = False) -> None:
         if measurement.get("low_loading_flags"):
             st.warning("低 loading 題項（<0.7）：" + "；".join(f"{f['construct']}: {', '.join(f['items'])}" for f in measurement["low_loading_flags"]))
         return
-    with st.expander("各構面信效度（α／AVE／CR）"):
-        show_table([{"構面": r["構面"], "α": r["α"], "AVE": r["AVE"], "CR": r["CR"],
+    title = "各構面信效度（R/seminr：α／ρA／CR／AVE）" if r_engine else "各構面信效度（α／AVE／CR）"
+    with st.expander(title, expanded=r_engine):
+        show_table([{"構面": r["構面"], "α": r["α"], **({"ρA": r["ρA"]} if r_engine else {}), "CR": r["CR"], "AVE": r["AVE"],
                      "判定": "✅ 全部達標" if all("通過" in str(r[k]) for k in ("α 狀態", "AVE 狀態", "CR 狀態")) else "⚠️ 有未達標"}
                     for r in rows])
     flags = measurement.get("low_loading_flags") or []
     if flags:
-        items = [it.split(" - ", 1)[-1] for f in flags for it in f["items"]]
-        st.caption(f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：" + "；".join(items))
+        loads = measurement.get("convergent_validity") or {}
+        items = [f"{it.split(' - ', 1)[-1]}（{(loads.get(f['construct'], {}).get('loadings') or {}).get(it)}）" if r_engine
+                 else it.split(" - ", 1)[-1] for f in flags for it in f["items"]]
+        st.caption(f"⚠️ {len(items)} 題外部負荷量 < 0.70：" + "；".join(items) if r_engine else
+                   f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：" + "；".join(items))
+    if measurement.get("htmt_at_or_above_0_85"):
+        st.caption("⚠️ HTMT ≥ 0.85（區辨效度需注意）：" + "、".join(measurement["htmt_at_or_above_0_85"]))
+    if measurement.get("formative_note"):
+        st.caption(f"ℹ️ {measurement['formative_note']}")
+    _render_reverse_flags(measurement)
+
+
+def _render_reverse_flags(measurement: Dict) -> None:
     # Only the chat assistant's run_full_pipeline result carries this.
     reverse = measurement.get("reverse_item_flags") or []
     if reverse:
@@ -461,8 +481,13 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
         r2 = structural.get("r_squared", [])
         cols[3].metric("R²", "、".join(f"{r.get('R2'):.2f}" for r in r2 if r.get("R2") is not None) or "—",
                        help="、".join(f"{r.get('dependent')}：{r.get('R2')}" for r in r2))
-        with st.expander("路徑係數（快速版，論文數字以 R 完整版為準）"):
-            show_table(rows)
+        if structural.get("engine") == "R/seminr":
+            with st.expander(f"路徑係數（R/seminr，bootstrap {structural.get('bootstrap')} 次）", expanded=True):
+                show_table([{**row, "95% CI": f"[{r.get('ci_2_5')}, {r.get('ci_97_5')}]"}
+                            for row, r in zip(rows, structural.get("bootstrapping", []))])
+        else:
+            with st.expander("路徑係數（快速版，論文數字以 R 完整版為準）"):
+                show_table(rows)
     else:
         show_table(rows)
 
@@ -473,6 +498,20 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
                 for r in structural.get("vif", [])
             ])
             show_table([{"依變數": r.get("dependent"), "R²": r.get("R2"), "解釋力等級": r.get("level")} for r in structural.get("r_squared", [])])
+
+
+def render_r_after_stage_a(after: Optional[Dict]) -> None:
+    """The 對話助手's optimization: Stage A's pruned model re-run in R."""
+    if not after:
+        return
+    if after.get("error"):
+        st.warning(f"刪題後的 R 重算沒有成功：{after['error']}")
+        return
+    with st.expander("Stage A 刪題後（R/seminr 重算）", expanded=True):
+        show_table([{"構面": c, "α": v.get("alpha"), "ρA": v.get("rho_a"), "CR": v.get("cr"), "AVE": v.get("ave")}
+                    for c, v in (after.get("reliability") or {}).items()])
+        show_table([{"路徑": p, "β": v.get("beta"), "p": v.get("p_value"), "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+                    for p, v in (after.get("paths") or {}).items()])
 
 
 def _show_effect_errors(effects: Dict) -> None:

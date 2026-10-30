@@ -1119,6 +1119,36 @@ def _check_l2_gate(df, construct_dict: Dict[str, List[str]], formative_construct
     return len(blocked) == 0, blocked
 
 
+def _r_item_loadings(r_result: dict) -> Dict[str, float]:
+    """Outer loadings from seminr (one non-zero entry per item row)."""
+    out = {}
+    for item, row in (r_result.get("measurement_loadings") or {}).items():
+        vals = [v for v in (row if isinstance(row, list) else [row]) if isinstance(v, (int, float)) and v != 0]
+        if vals:
+            out[item] = max(vals, key=abs)
+    return out
+
+
+def _r_l2_blocked(r_result: dict, construct_dict: Dict[str, List[str]], formative_constructs: Optional[set] = None) -> List[str]:
+    """The L2 gate on R's numbers (the 對話助手). Same rule as
+    optimize_measurement's 「無可救藥」: a construct is blocked only when its
+    AVE is under .50 and even its two best items (by PLS outer loading)
+    can't reach it."""
+    rel = r_result.get("reliability") or {}
+    loads = _r_item_loadings(r_result)
+    blocked = []
+    for c, items in construct_dict.items():
+        if len(items) < 2 or c in (formative_constructs or set()) or c not in rel:
+            continue
+        ave = rel[c].get("ave")
+        if ave is not None and ave >= 0.5:
+            continue
+        best = sorted((loads[i] ** 2 for i in items if i in loads), reverse=True)[:2]
+        if len(best) < 2 or sum(best) / 2 < 0.5:
+            blocked.append(c)
+    return blocked
+
+
 def _constructs_in_model(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]],
                          higher_order: Optional[Dict] = None) -> Dict[str, List[str]]:
     """The constructs the structural model uses (a higher-order construct's
@@ -1701,15 +1731,15 @@ async def analyze_composite(request: Request, body: CompositeInput):
 CHAT_SYSTEM_PROMPT = (
     "你是 Survey Co-Pilot，協助使用者診斷與優化問卷（PLS-SEM）的助理。"
     "你可以呼叫工具：(1) set_declaration 把使用者對構面/結構路徑的描述轉成結構化宣告，"
-    "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性），"
+    "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性；信效度與路徑由 R/seminr 計算，bootstrap 5000 次），"
     "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋，"
     "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
-    "(5) run_seminr_validation 執行完整 R/seminr 引擎取得 HTMT 區辨效度等快速版沒有的指標，"
+    "(5) run_seminr_validation 取得 HTMT 完整矩陣、f²、Q²predict，以及中介、調節、形成性、二階構面分析（和 run_full_pipeline 是同一次 R 計算，資料與模型沒變時不會重算），"
     "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
     "規則：\n"
     "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷（例如不能說「19 筆可疑樣本屬於正常範圍」，工具結果沒有這種判準），除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
     "2. 每次工具執行完，用白話文解釋結果、指出問題在哪、給出下一步建議，並清楚講你剛剛執行了什麼、用了什麼參數 -- 不能悄悄執行不講。"
-    "引用快速診斷（run_full_pipeline）的路徑係數、負荷量時，要說明這是快速版的近似結果，論文數字以 R 完整版驗證為準。\n"
+    "run_full_pipeline 的信效度、負荷量與路徑係數都是 R/seminr（PLS-SEM）的結果，就是論文要用的數字，不要再說它是快速版或近似值。\n"
     "3. 如果測量模型沒過 L2 關卡導致結構分析被擋下，要照實告訴使用者，不能假裝有跑出結構路徑結果。\n"
     "4. 如果使用者還沒上傳資料，先請他們上傳。\n"
     "5. set_declaration 的 construct_dict 參數只能放「題項欄位名稱」（資料檔裡實際存在的欄位），不能放構面名稱；"
@@ -1722,8 +1752,7 @@ CHAT_SYSTEM_PROMPT = (
     "工具回傳 error 就代表那一步沒有生效：回覆時必須照實說那一步失敗了、原因是什麼，絕對不能說成「已完成」「已設定」；如果後續步驟其實是沿用先前已經生效的設定（不是這次失敗的那一份），也要講清楚用的是哪一份設定。\n"
     "7. 講低負荷題項（low_loading_flags）時，如果工具結果裡的 item_stems 有這個題項的文字，"
     "要把題目文字引用出來再給建議，不要只講題項代號；item_stems 沒有這個題項就照實說「這份資料沒有題目文字，只能就數字本身判斷」，不要編。"
-    "快速診斷的負荷量是單因子因素分析（EFA）的估計，通常比 PLS 的外部負荷量低：提到低負荷題項時要說明這一點，"
-    "建議刪除或改寫之前先用 R 完整版確認外部負荷量，不要只憑快速版的數字就下結論。\n"
+    "負荷量是 PLS 外部負荷量（R/seminr）。\n"
     "8. 結構路徑結果裡的 unexpected_direction_paths（顯著但方向為負的路徑）要主動特別標出來、提醒使用者這種方向較少見，"
     "值得檢查是不是反向題沒處理好、共線性、或這本身就是一個值得在論文裡討論的意外發現——不要跟其他顯著路徑一樣輕描淡寫地帶過。"
     "解釋時先講統計上的可能原因：這個前因跟同一個依變數的其他前因高度相關時（VIF 偏高、HTMT 偏高），係數可能因抑制效果而變號；"
@@ -1759,7 +1788,7 @@ CHAT_SYSTEM_PROMPT = (
     "這個判讀只是解釋既有數字的白話講法，不能自己另外算或調整任何數字。"
     "如果結構模型裡根本沒有 A→B 的直接路徑，就沒有直接效果可以比較：要說明「目前模型把 A 對 B 的影響設定成只經過 M，"
     "無法判定是完全中介還是部分中介」，並建議加上 A→B 直接路徑再檢定，不能直接說成完全中介。"
-    "直接效果、各段路徑係數要用同一次 run_seminr_validation 結果裡的 paths，不能混用快速診斷的數字。"
+    "直接效果、各段路徑係數要用同一次 run_seminr_validation 結果裡的 paths。"
     "橫斷面問卷資料只能說明變數之間的關聯，不要說成「提升 A 是非常有效的策略」這類因果或效果保證。\n"
     "14. 使用者問「Z 會不會影響 X 對 Y 的效果強弱」這類調節（干擾）問題時，呼叫 run_seminr_validation 並帶上 moderation 參數"
     "（[{\"iv\": X, \"moderator\": Z, \"dv\": Y}]）。moderation 每一筆都要重新估計整個模型，比 mediation 慢很多，"
@@ -1771,9 +1800,8 @@ CHAT_SYSTEM_PROMPT = (
     "並呼叫 run_seminr_validation 帶上同一份 formative_constructs 清單。"
     "解釋形成性構面時只能看外部權重顯著性（weights 結果，不顯著的題項才考慮刪除，優先尊重原文獻定義，不要只因為不顯著就建議刪）"
     "跟題項 VIF（validity.vif_items，大於 3.3 要提醒有共線性疑慮），絕對不能用 AVE 或 Cronbach's α 評論形成性構面——"
-    "這是方法論錯誤，不是判準比較嚴格而已。如果工具結果裡有 formative_constructs_note，"
-    "代表這是快速診斷（run_full_pipeline）算出來的 AVE/α 結果，對其中列出的形成性構面完全不適用，"
-    "要照 note 裡的說明主動提醒使用者這是判準用錯、不是構面真的有問題，並建議改呼叫 run_seminr_validation 取得正確報告。\n"
+    "這是方法論錯誤，不是判準比較嚴格而已。run_full_pipeline 已經用 R 把宣告的形成性構面當形成性估計，"
+    "它們不在信效度表裡；measurement.formative_weights 就是它們的外部權重。\n"
     "16. 使用者描述的一個構面其實是由幾個子面向組成的更抽象概念（例如「服務品質」由「可靠性」「回應性」「保證性」等"
     "幾個子構面共同組成），這是二階/高階構面，呼叫 set_declaration 把它加進 higher_order_constructs"
     "（{構面名稱: {dimensions: [一階構面名稱...], formative: true/false}}），並呼叫 run_seminr_validation 帶上同一份設定。"
@@ -2236,6 +2264,26 @@ STAGED_CHAT_TOOLS_OPENAI = [
 STAGED_CHAT_TOOLS_ANTHROPIC = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in STAGED_CHAT_TOOLS_OPENAI
+]
+
+# The 對話助手's own wording, now that its diagnosis is R too (the staged
+# page keeps the shared descriptions above).
+CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["formative_constructs"] = {
+    **CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["formative_constructs"],
+    "description": "宣告成形成性測量的構面名稱清單（題項是構面的成因而非效果，題項之間本來就不需要高度相關）。會合併進既有宣告，"
+                   "之後的診斷（run_full_pipeline、run_seminr_validation）都會用 R 把它當形成性構面估計。",
+}
+assert CHAT_TOOLS_OPENAI[4]["function"]["name"] == "run_seminr_validation"
+CHAT_TOOLS_OPENAI[4] = copy.deepcopy(CHAT_TOOLS_OPENAI[4])
+CHAT_TOOLS_OPENAI[4]["function"]["description"] = (
+    "R/seminr 的完整輸出：HTMT 完整矩陣、f-squared 效果量、Q2predict 樣本外預測力；選填 mediation（中介）、moderation（調節）、"
+    "formative_constructs（形成性構面）、higher_order（二階構面）。run_full_pipeline 已經用同一次 R 計算算過信效度與路徑，"
+    "資料與模型沒變時這個工具直接沿用那次結果、不會重算；使用者要看 HTMT、f²、Q²，或問中介、調節時才呼叫。"
+    "使用者說某個構面是形成性的帶 formative_constructs；構面由幾個子構面組成帶 higher_order；"
+    "問「A 是不是透過 M 影響 B」帶 mediation；問「Z 會不會影響 X 對 Y 的效果強弱」帶 moderation（每筆都要重新估計，一次 1–2 筆）。")
+CHAT_TOOLS_ANTHROPIC = [
+    {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
+    for t in CHAT_TOOLS_OPENAI
 ]
 
 
@@ -2990,6 +3038,8 @@ def _fast_structural_model(session: Dict) -> tuple:
 def _compute_measurement_structural(session: Dict, request: Optional[Request] = None, args: Optional[dict] = None) -> dict:
     """L2 (+ L3 if L2 passes). Split out of the old run_full_pipeline body
     for the same reason as _compute_data_quality above."""
+    if _chat_assistant_request(request):
+        return _compute_measurement_structural_r(session, request, args or {})
     df = session["df"]
     construct_dict = session.get("construct_dict") or {}
     structural_model, fast_note = _fast_structural_model(session)
@@ -3075,6 +3125,111 @@ def _compute_measurement_structural(session: Dict, request: Optional[Request] = 
     return result
 
 
+def _r_status(v, cut: float) -> str:
+    return "🟢 通過" if v is not None and v >= cut else "🔴 未達標"
+
+
+def _r2_level(r2: float) -> str:
+    return ("強 (Strong)" if r2 >= 0.75 else "中 (Moderate)" if r2 >= 0.5
+            else "弱 (Weak)" if r2 >= 0.25 else "極弱 (Very Weak)")
+
+
+def _compute_measurement_structural_r(session: Dict, request: Request, args: dict) -> dict:
+    """The 對話助手's L2/L3, all from one R/seminr run (bootstrap 5000) in the
+    shape the quick engine returned. Live, the quick engine's EFA loadings
+    put COMP's AVE at .495 next to R's .616 for the same data, so the screen
+    showed two verdicts; now there is one set of numbers, the thesis's."""
+    construct_dict = session.get("construct_dict") or {}
+    formative = set(session.get("formative_constructs") or [])
+    latent = {c: items for c, items in construct_dict.items() if len(items) >= 2}
+    stems = calc_item_stems(construct_dict)
+    if not session.get("chat_structural_model"):
+        reason = "PLS-SEM 要有結構路徑才能估計，還沒有研究假設（路徑），所以信效度與結構路徑都還沒計算"
+        return {"measurement": {"skipped": True, "reason": reason, "item_stems": stems, "engine": "R/seminr"},
+                "structural": {"skipped": True, "reason": "還沒有結構路徑宣告"},
+                **({"expected_outcome": session["expected_outcome"]} if session.get("expected_outcome") else {})}
+    r = _tool_exec_run_seminr_validation(session, request, {"override_l2_reason": args.get("override_l2_reason")},
+                                         audit_action="chat_run_full_pipeline_r", raw=True, defer_gate=True)
+    if r.get("error"):
+        return {"measurement": {"error": r["error"], "item_stems": stems}, "structural": {"error": r["error"]}}
+    full = r["_full"]
+    rel, loads = full.get("reliability") or {}, _r_item_loadings(full)
+    reliability, convergent, low_loading_flags = {}, {}, []
+    for c, items in latent.items():
+        if c in formative or c not in rel:
+            continue
+        v = rel[c]
+        reliability[c] = {"alpha": _round(v.get("cronbach_alpha")), "rho_a": _round(v.get("rho_a")),
+                          "status": _r_status(v.get("cronbach_alpha"), 0.7)}
+        item_loads = {i: _round(loads[i]) for i in items if i in loads}
+        convergent[c] = {"loadings": item_loads, "AVE": _round(v.get("ave")), "CR": _round(v.get("composite_reliability")),
+                         "AVE_status": _r_status(v.get("ave"), 0.5), "CR_status": _r_status(v.get("composite_reliability"), 0.7)}
+        low = [i for i, x in item_loads.items() if x is not None and x < 0.7]
+        if low:
+            low_loading_flags.append({"construct": c, "items": low})
+    measurement = {
+        "engine": "R/seminr",
+        "reliability": reliability,
+        "convergent_validity": convergent,
+        "low_loading_flags": low_loading_flags,
+        "item_stems": stems,
+        "htmt_at_or_above_0_85": (r.get("key_facts") or {}).get("htmt_at_or_above_0_85") or [],
+        "summary": {"latent_constructs": len(reliability),
+                    "ave_passed": sum(1 for v in convergent.values() if (v.get("AVE") or 0) >= 0.5),
+                    "alpha_passed": sum(1 for v in reliability.values() if (v.get("alpha") or 0) >= 0.7)},
+    }
+    if formative:
+        measurement["formative_note"] = (f"{'、'.join(sorted(formative))} 是形成性構面，不看 α／AVE／CR，"
+                                         "看外部權重顯著性（formative_weights）與題項 VIF。")
+        if r.get("weights"):
+            measurement["formative_weights"] = r["weights"]
+    if (r.get("key_facts") or {}).get("two_item_note"):
+        measurement["two_item_note"] = r["key_facts"]["two_item_note"]
+
+    blocked, override = r.get("_l2_blocked") or [], r.get("_l2_override")
+    used = r.get("_structural_used") or session.get("chat_structural_model") or {}
+    if blocked and not override:
+        structural = {"blocked_by_l2_gate": True, "blocked_constructs": blocked, "how_to_continue": L2_OVERRIDE_HINT}
+    else:
+        paths = r.get("paths") or {}
+        bootstrapping = []
+        for dv, ivs in used.items():
+            for iv in ivs:
+                row = paths.get(f"{iv} → {dv}")
+                if not row:
+                    continue
+                beta, p_value = row.get("beta") or 0, row.get("p_value")
+                sig = bool(row.get("significant"))
+                bootstrapping.append({
+                    "path": f"{iv} → {dv}", "dependent": dv, "independent": iv,
+                    "beta": _round(beta), "t_stat": _round(row.get("t_stat")), "p_value": _round(p_value),
+                    "ci_2_5": _round(row.get("ci_2_5")), "ci_97_5": _round(row.get("ci_97_5")), "significant": sig,
+                    "decision": (f"🟢 【成立】{iv} 對 {dv} 有顯著{'正向' if beta > 0 else '負向'}影響 (β={beta:.3f}, P={p_value:.3f})" if sig
+                                 else f"🔴 【不成立】{iv} 對 {dv} 無顯著影響 (P={(p_value if p_value is not None else float('nan')):.3f})"),
+                })
+        vif = [{"dependent": dv, "variable": var, "VIF": _round(x),
+                "status": "🟢 優良" if x < 3 else "🟡 可接受" if x < 5 else "🔴 共線性問題"}
+               for dv, row in (full.get("vif") or {}).items() for var, x in (row or {}).items() if isinstance(x, (int, float))]
+        r_squared = [{"dependent": dv, "R2": _round(v.get("r_squared")), "adj_R2": _round(v.get("adj_r_squared")),
+                      "level": _r2_level(v.get("r_squared") or 0)}
+                     for dv, v in (full.get("r_squared") or {}).items() if dv in used and v.get("r_squared") is not None]
+        structural = {
+            "engine": "R/seminr", "bootstrap": SEMINR_BOOTSTRAP_DEFAULT,
+            "bootstrapping": bootstrapping,
+            "unexpected_direction_paths": [b["path"] for b in bootstrapping if b["significant"] and (b["beta"] or 0) < 0],
+            "vif": vif, "r_squared": r_squared,
+        }
+        if blocked and override:
+            structural["l2_override"] = {**session["l2_override"], "note": "使用者選擇在這些構面未達標的情況下繼續，這次的結構結果屬探索性，解讀要保守。"}
+    result = {"measurement": measurement, "structural": structural, "engine_note":
+              f"信效度與路徑都由 R/seminr（PLS-SEM，bootstrap {SEMINR_BOOTSTRAP_DEFAULT} 次，seed 123）計算，就是論文要用的數字。"}
+    if r.get("model_notes"):
+        result["model_notes"] = r["model_notes"]
+    if session.get("expected_outcome"):
+        result["expected_outcome"] = session["expected_outcome"]
+    return result
+
+
 _ANALYSIS_REQUEST = re.compile(r"分析|診斷|跑|執行|驗證|開始|看結果|檢定|算|重新|analy|run", re.IGNORECASE)
 
 
@@ -3148,7 +3303,7 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
     # twice in one turn and the very first diagnosis said "same as last time".
     turn = session.get("chat_turn")
     if session.get("last_full_pipeline_key") == key and (turn is None or session.get("last_full_pipeline_turn") != turn):
-        result["repeat_note"] = ("資料與宣告和上一次快速診斷完全相同，結果也完全相同。不要重複整段報告：用一兩句說明結果跟上次一樣，"
+        result["repeat_note"] = ("資料與宣告和上一次診斷完全相同，結果也完全相同。不要重複整段報告：用一兩句說明結果跟上次一樣，"
                                  "再問使用者想深入哪一部分（例如 R 完整版驗證、負向路徑、共線性）。")
     session["last_full_pipeline_key"] = key
     session["last_pipeline_result"] = result
@@ -3251,6 +3406,21 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
     if fast_note:
         summary["notes"].append(fast_note)
     out = {"audit_entry_id": entry_id, "summary": summary, **result}
+    if chat_mode:
+        # The search itself needs thousands of re-estimates, so it stays on
+        # the quick engine; what it ends with is re-run in R.
+        summary["notes"][2] = ("搜尋過程用快速計算（題項平均）挑選候選，只用來決定要刪哪些題、哪些樣本；"
+                               "Stage A 刪題後的信效度與路徑已用 R/seminr 重算（r_after_stage_a），回覆時引用 R 的數字。"
+                               "Stage B 的「搜尋後 β、p」是搜尋用的近似值，不是論文數字。")
+        optimized = result["stage_a"].get("optimized_construct_dict") or {}
+        if any(optimized.get(c) != items for c, items in construct_dict.items() if c in optimized):
+            pruned = dict(session)
+            pruned["construct_dict"] = {**construct_dict, **optimized}
+            after = _tool_exec_run_seminr_validation(pruned, request, {}, audit_action="chat_optimization_r_after", raw=True, defer_gate=True)
+            if not after.get("error"):
+                out["r_after_stage_a"] = {"reliability": after.get("reliability"), "paths": after.get("paths")}
+            else:
+                out["r_after_stage_a"] = {"error": after["error"]}
     if fast_note:
         out["fast_engine_note"] = fast_note
     return out
@@ -3452,7 +3622,8 @@ def _trim_seminr_result_for_llm(
 
 def _tool_exec_run_seminr_validation(
     session: Dict, request: Request, args: dict,
-    audit_action: str = "chat_run_seminr_validation", raw: bool = False,
+    audit_action: str = "chat_run_seminr_validation", raw: bool = False, defer_gate: bool = False,
+    chat: Optional[bool] = None,
 ) -> dict:
     """
     Runs the full R/seminr engine to get HTMT (discriminant validity),
@@ -3498,14 +3669,19 @@ def _tool_exec_run_seminr_validation(
                 "R 不會估計它。請先說明它要影響哪個構面（或被哪些構面影響），再驗證。"
             )}
 
+    # The exports (only the 對話助手 has them) pass chat=True.
+    chat = _chat_assistant_request(request) if chat is None else chat
     gate_constructs = (_constructs_in_model(latent_constructs, session.get("chat_structural_model"), higher_order)
-                       if _chat_assistant_request(request) else latent_constructs)
-    l2_passed, l2_blocked = _check_l2_gate(df, gate_constructs, formative_constructs)
+                       if chat else latent_constructs)
+    l2_blocked: List[str] = []
     l2_override = None
-    if not l2_passed:
-        l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
-        if not l2_override:
-            return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{L2_OVERRIDE_HINT}"}
+    if not chat:
+        # The chat judges the gate after the R run, on R's own numbers.
+        l2_passed, l2_blocked = _check_l2_gate(df, gate_constructs, formative_constructs)
+        if not l2_passed:
+            l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
+            if not l2_override:
+                return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{L2_OVERRIDE_HINT}"}
 
     mediation = args.get("mediation")  # optional [{from, through, to}, ...] -- see specific_effect_significance
     # Each mediation hop must be a path in the model actually estimated.
@@ -3543,13 +3719,26 @@ def _tool_exec_run_seminr_validation(
                 measurement[name] = [name]
             else:
                 return {"error": f"調節分析裡的「{name}」不是已宣告的構面，也不是資料裡的欄位，請確認名稱。"}
+    bootstrap = int(args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT)
+    # The chat runs R for the diagnosis itself; the same data and model come
+    # back from the cache instead of another minute of bootstrapping (R
+    # validation, the diagram and the export all ask for the same run).
+    cache_key = json.dumps([session.get("dataset_id"), [e["file_row"] for e in session.get("excluded_respondents") or []],
+                            int(len(df)), measurement, structural_model, bootstrap, mediation, moderation,
+                            sorted(formative_constructs), higher_order], ensure_ascii=False, sort_keys=True, default=str)
+    cached = session.get("chat_r_cache") if chat else None
     try:
-        result = run_seminr(
-            df, measurement=measurement, structural=structural_model,
-            bootstrap=int(args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT), mediation=mediation, moderation=moderation,
-            formative_constructs=sorted(formative_constructs) or None,
-            higher_order=higher_order,
-        )
+        if cached and cached.get("key") == cache_key:
+            result = copy.deepcopy(cached["result"])
+        else:
+            result = run_seminr(
+                df, measurement=measurement, structural=structural_model,
+                bootstrap=bootstrap, mediation=mediation, moderation=moderation,
+                formative_constructs=sorted(formative_constructs) or None,
+                higher_order=higher_order,
+            )
+            if chat and not result.get("error"):
+                session["chat_r_cache"] = {"key": cache_key, "result": copy.deepcopy(result)}
     except RBridgeError as e:
         return {"error": f"這個系統環境沒有可用的 R/seminr，沒辦法算區辨效度：{e}"}
     except Exception as e:
@@ -3557,6 +3746,13 @@ def _tool_exec_run_seminr_validation(
 
     if result.get("error"):
         return {"error": f"區辨效度驗證失敗：{result['error']}"}
+
+    if chat:
+        l2_blocked = _r_l2_blocked(result, gate_constructs, formative_constructs)
+        if l2_blocked:
+            l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
+            if not l2_override and not defer_gate:
+                return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{L2_OVERRIDE_HINT}"}
 
     # A second-order construct is built from its dimensions, so its HTMT
     # with them is meaningless (live: 1.228 and 1.199, which the report then
@@ -3583,7 +3779,7 @@ def _tool_exec_run_seminr_validation(
         is_exploratory=False,
     )
     trimmed = _trim_seminr_result_for_llm(result, formative_constructs, structural_model)
-    if result.get("predictive") and _chat_assistant_request(request):
+    if result.get("predictive") and chat:
         # Judged per Shmueli et al. (2019), so the reply can say "high / medium
         # / low predictive power" for the key target construct.
         trimmed["predictive_summary"] = report_export.predictive_summary(
@@ -3613,9 +3809,9 @@ def _tool_exec_run_seminr_validation(
                     for col, v in (cols or {}).items() if v is not None and v >= 0.85
                     and row not in (formative_constructs or set()) and col not in (formative_constructs or set())),
                    key=lambda x: -x[2])
-    if audit_action == "chat_run_seminr_validation":
+    if audit_action in ("chat_run_seminr_validation", "chat_run_full_pipeline_r"):
         session["last_r_validation"] = {"paths": trimmed.get("paths") or {}, "n": int(len(df)), "key": _analysis_state_key(session)}
-    if _chat_assistant_request(request):
+    if chat:
         # What a thesis reports from R, on screen: live, the R view had no
         # α / ρA / CR / AVE and only the HTMT pairs over the threshold, so
         # the numbers had to be taken from the exported workbook.
@@ -3646,6 +3842,8 @@ def _tool_exec_run_seminr_validation(
     if model_notes:
         trimmed["model_notes"] = model_notes
         trimmed["structural_model_used"] = structural_model
+    if defer_gate:
+        trimmed["_l2_blocked"], trimmed["_l2_override"] = l2_blocked, l2_override
     if raw:
         # The export report needs what the LLM view drops (R², seminr's own
         # reliability table); same model, same single R run.
@@ -3912,7 +4110,7 @@ def _tool_exec_run_ipma(session: Dict, request: Request, args: dict) -> dict:
 
 TOOL_PROGRESS = {
     "set_declaration": "正在更新構面與結構路徑宣告",
-    "run_full_pipeline": "正在做快速診斷（資料品質、信效度、結構路徑）",
+    "run_full_pipeline": "正在用 R/seminr 計算資料品質、信效度與結構路徑（bootstrap 5000 次，約 1 分鐘）",
     "check_data_quality": "正在檢查作答品質",
     "exclude_respondents": "正在更新排除的樣本",
     "describe_sample": "正在整理樣本基本資料與題項描述統計",
@@ -4085,8 +4283,8 @@ def _turn_state_note(session: Dict) -> str:
         parts.append(f"已上傳參考文獻 {n_docs} 份" + ("（不要呼叫 search_reference_documents）" if n_docs == 0 else ""))
     if session.get("df") is not None:
         key = _analysis_state_key(session)
-        parts.append("目前的資料與宣告已經做過快速診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
-                     else "目前的資料與宣告還沒做過快速診斷")
+        parts.append("目前的資料與宣告已經做過診斷，除非使用者要求，不要重跑" if session.get("last_full_pipeline_key") == key
+                     else "目前的資料與宣告還沒做過診斷")
         checks = _session_checks(session)
         if not session.get("chat_structural_model"):
             # Live, with only RA/COMX/... codes on screen, the model kept
@@ -4232,7 +4430,7 @@ REPEAT_TOOL_CALL_RESULT = {
 
 TOOL_DONE_LABELS = {
     "set_declaration": "更新構面與結構路徑宣告",
-    "run_full_pipeline": "快速診斷（資料品質、信效度、結構路徑）",
+    "run_full_pipeline": "完整診斷（資料品質、信效度、結構路徑，R/seminr）",
     "check_data_quality": "作答品質檢查",
     "exclude_respondents": "更新排除的樣本",
     "describe_sample": "樣本基本資料與題項描述統計",
@@ -4905,7 +5103,9 @@ def _diagram_path_results(session: Dict) -> tuple:
     if key and session.get("last_full_pipeline_key") == key:
         boot = ((session.get("last_pipeline_result") or {}).get("structural") or {}).get("bootstrapping") or []
         if boot:
-            return {path_key(r["path"]): r for r in boot}, "快速診斷（論文數字以 R 完整版為準）"
+            source = ("R/seminr" if ((session.get("last_pipeline_result") or {}).get("structural") or {}).get("engine")
+                      else "快速診斷（論文數字以 R 完整版為準）")
+            return {path_key(r["path"]): r for r in boot}, source
     return {}, None
 
 
@@ -5178,7 +5378,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
 
     if with_r:
         try:
-            r = _tool_exec_run_seminr_validation(session, request, {}, audit_action="export_report_seminr", raw=True)
+            r = _tool_exec_run_seminr_validation(session, request, {}, audit_action="export_report_seminr", raw=True, chat=True)
         except Exception as e:  # never let the optional R block sink the whole report
             r = {"error": str(e)}
         if r.get("error"):
@@ -5204,7 +5404,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
                 pruned = dict(session)
                 pruned["construct_dict"] = {**construct_dict, **(session.get("optimized_construct_dict") or {})}
                 try:
-                    after = _tool_exec_run_seminr_validation(pruned, request, {}, audit_action="export_report_seminr_optimized", raw=True)
+                    after = _tool_exec_run_seminr_validation(pruned, request, {}, audit_action="export_report_seminr_optimized", raw=True, chat=True)
                 except Exception as e:
                     after = {"error": str(e)}
                 if not after.get("error"):
