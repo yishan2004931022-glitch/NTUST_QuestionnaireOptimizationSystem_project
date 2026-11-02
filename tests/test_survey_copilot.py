@@ -3665,6 +3665,10 @@ class TestChatAssistantStageTwoFixes:
         main_module._tool_exec_run_seminr_validation(session, req, {})
         assert len(calls) == 1  # R validation reused the diagnosis's run
         assert main_module._diagram_path_results(session)[1] == "R 完整版驗證"
+        # A later turn still has R's reliability (live: α was invented two turns on).
+        note = main_module._turn_state_note(session)
+        tr = session["last_r_validation"]["reliability"]["TR"]
+        assert f"TR {tr['alpha']:.3f}/" in note and "不能自己推算" in note
 
     def test_chat_diagnosis_without_paths_says_r_needs_them(self, synthetic_df, construct_dict):
         client = _make_client()

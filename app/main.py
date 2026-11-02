@@ -3829,6 +3829,13 @@ def _tool_exec_run_seminr_validation(
         "htmt_at_or_above_0_85": [f"{a}–{b} {v:.3f}" for a, b, v in pairs],
         "note": "回覆時樣本數用 n_used；HTMT ≥ 0.85 的配對要全部列出，不能只挑一個。",
     }
+    if chat and audit_action in ("chat_run_seminr_validation", "chat_run_full_pipeline_r"):
+        # Kept for later turns: live, 「哪些構面的 α 低於 0.7？」 a few
+        # messages after the R run got EU .535 / FC .659 (R: .666 / .916) --
+        # tool results never enter the stored history, and only the paths
+        # were carried forward.
+        session["last_r_validation"]["reliability"] = trimmed.get("reliability") or {}
+        session["last_r_validation"]["htmt_high"] = trimmed["key_facts"]["htmt_at_or_above_0_85"]
     two_item = [c for c, its in latent_constructs.items() if len(its) == 2 and c not in (formative_constructs or set())]
     if two_item:
         # PLS loadings for two items are each item's correlation with their
@@ -4318,6 +4325,12 @@ def _turn_state_note(session: Dict) -> str:
                      + "；".join(f"{p} β={v.get('beta'):.3f}, p={v.get('p_value'):.3f}" for p, v in last_r["paths"].items()
                                  if v.get("beta") is not None and v.get("p_value") is not None)
                      + ("（之後資料或宣告有改過，這是舊結果）" if last_r.get("key") != _analysis_state_key(session) else ""))
+        if last_r.get("reliability"):
+            parts.append("同一次 R 的信效度（α／ρA／CR／AVE）："
+                         + "；".join(f"{c} " + "/".join("—" if v.get(k) is None else f"{v[k]:.3f}" for k in ("alpha", "rho_a", "cr", "ave"))
+                                     for c, v in last_r["reliability"].items())
+                         + ("；HTMT ≥ 0.85：" + "、".join(last_r["htmt_high"]) if last_r.get("htmt_high") else "")
+                         + "。使用者問這些數字時照這裡回答；這裡和工具結果都沒有的數字，要先呼叫工具，不能自己推算或憑印象回答")
     return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
 
 
