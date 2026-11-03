@@ -108,6 +108,28 @@ def _save_turns() -> None:
             st.session_state["_ui_saved"] = fingerprint
 
 
+@st.dialog("🧩 模型畫布：拖拉修改構面、題目與研究假設", width="large")
+def _model_canvas_dialog() -> None:
+    """Opened from the sidebar: the sidebar is too narrow for the canvas, and
+    in the chat column it moved down with every message."""
+    applied = render_model_canvas(st.session_state["construct_dict"], st.session_state.get("declared_structural_model"),
+                                  st.session_state.get("diagram_version", 0))
+    if applied and not applied.get("unchanged"):
+        st.session_state["construct_dict"] = applied["construct_dict"]
+        st.session_state["declared_structural_model"] = applied["structural_model"]
+        st.session_state["diagram_version"] = st.session_state.get("diagram_version", 0) + 1
+        ch = applied.get("changes") or {}
+        lines = ([f"新增路徑：{'、'.join(ch['added_paths'])}"] if ch.get("added_paths") else []) \
+            + ([f"刪除路徑：{'、'.join(ch['removed_paths'])}"] if ch.get("removed_paths") else []) \
+            + ([f"題目改分構面：{'、'.join(ch['moved_items'])}"] if ch.get("moved_items") else [])
+        st.session_state[turns_key].append({"role": "assistant", "content": (
+            "✅ 已套用模型畫布上的模型。\n\n" + "\n".join(f"- {x}" for x in lines)
+            + ("\n\n⚠️ 這是看過分析結果後的修改，已在稽核紀錄與報告中標記為探索性；原本宣告的研究假設仍要在論文中全部報告。"
+               if applied.get("after_results") else "")
+            + "\n\n要看新模型的結果，請說「開始分析」。")})
+        st.rerun()  # the whole page: closes the dialog, redraws the sidebar diagram
+
+
 # ─── Sidebar: upload, live diagram, reset ─────────────────────────────
 with st.sidebar:
     st.subheader("📤 上傳問卷資料")
@@ -223,7 +245,8 @@ with st.sidebar:
     if current_constructs:
         show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat",
                      annotate=True, version=st.session_state.get("diagram_version", 0))
-        st.caption("要拖拉修改模型，請用主畫面下方的「🧩 模型畫布」。")
+        if st.button("✏️ 編輯模型（拖拉畫布）", key="open_model_canvas", width="stretch"):
+            _model_canvas_dialog()
     else:
         st.caption("上傳資料後會顯示在這裡。")
 
@@ -526,28 +549,14 @@ _save_turns()  # every change above is followed by st.rerun(), so this run sees 
 # Quick actions above the input: a new user otherwise faces an empty box
 # with no idea what to ask. Each one sends a ready-made message.
 # Analyses whose results the sidebar diagram shows (β on the arrows).
-# ─── Model canvas: drag constructs, items and paths (main area: the sidebar is too narrow) ───
-if st.session_state.get("construct_dict"):
-    # Re-opened after 套用: the new chat message above shifts it and it would collapse.
-    with st.expander("🧩 模型畫布：拖拉修改構面、題目與研究假設", expanded=st.session_state.pop("canvas_reopen", False)):
-        applied = render_model_canvas(st.session_state["construct_dict"], st.session_state.get("declared_structural_model"),
-                                      st.session_state.get("diagram_version", 0))
-        if applied and not applied.get("unchanged"):
-            st.session_state["construct_dict"] = applied["construct_dict"]
-            st.session_state["declared_structural_model"] = applied["structural_model"]
-            st.session_state["diagram_version"] = st.session_state.get("diagram_version", 0) + 1
-            ch = applied.get("changes") or {}
-            lines = ([f"新增路徑：{'、'.join(ch['added_paths'])}"] if ch.get("added_paths") else []) \
-                + ([f"刪除路徑：{'、'.join(ch['removed_paths'])}"] if ch.get("removed_paths") else []) \
-                + ([f"題目改分構面：{'、'.join(ch['moved_items'])}"] if ch.get("moved_items") else [])
-            st.session_state[turns_key].append({"role": "assistant", "content": (
-                "✅ 已套用模型畫布上的模型。\n\n" + "\n".join(f"- {x}" for x in lines)
-                + ("\n\n⚠️ 這是看過分析結果後的修改，已在稽核紀錄與報告中標記為探索性；原本宣告的研究假設仍要在論文中全部報告。"
-                   if applied.get("after_results") else "")
-                + "\n\n要看新模型的結果，請說「開始分析」。")})
-            st.session_state["canvas_reopen"] = True
-            st.rerun()
-
+# Live, a rerun during a 75 s 「開始分析」 (the model canvas reporting its
+# layout) cut the request off and the reply never showed.
+prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt") or st.session_state.pop("quick_prompt", None)
+_pending = st.session_state.get("pending_prompt")
+if not prompt and _pending and not _pending.get("done"):
+    # A rerun interrupted the last answer: ask again with the same id, the
+    # backend hands back the answer it already has (or is still working on).
+    prompt = _pending["text"]
 
 DIAGRAM_RESULT_TOOLS = {"run_full_pipeline", "run_seminr_validation", "exclude_respondents", "set_declaration"}
 
@@ -571,7 +580,6 @@ for col, (i, (label, message)) in zip(st.columns(len(actions)), enumerate(action
             st.session_state["quick_prompt"] = message
         st.rerun()
 
-prompt = st.chat_input("上傳資料後，直接在這裡跟我討論...", key="chat_assistant_prompt") or st.session_state.pop("quick_prompt", None)
 if prompt:
     # A rerun while the answer is still coming (e.g. a file picked in the
     # sidebar) can hand this run the same submission again: reuse its id so

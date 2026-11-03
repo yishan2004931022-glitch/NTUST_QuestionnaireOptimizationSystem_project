@@ -71,16 +71,34 @@ def _layout(cd: Dict[str, List[str]], sm: Dict[str, List[str]]) -> Dict[str, Tup
     return pos
 
 
-def _edge_label(results: Dict[str, Dict], iv: str, dv: str) -> Tuple[str, bool]:
+def _h_numbers(cd: Dict[str, List[str]], sm: Dict[str, List[str]]) -> Dict[Tuple[str, str], int]:
+    """H1, H2, … exactly as the sidebar diagram (and the report) number them."""
+    out, n = {}, 0
+    for dv, ivs in sm.items():
+        for iv in ivs:
+            if iv in cd and dv in cd and iv != dv:
+                n += 1
+                out[(iv, dv)] = n
+    return out
+
+
+def _edge_style(results: Dict[str, Dict], h: Optional[int], iv: str, dv: str) -> Tuple[str, Dict, str]:
+    """Label, line style and colour -- the sidebar diagram's: blue with
+    H-number, β and stars when significant; grey dashed when not."""
+    if h is None:
+        return "新增（未套用）", {"stroke": "#d97706", "strokeWidth": 2, "strokeDasharray": "6 4"}, "#d97706"
     r = results.get(f"{iv}→{dv}")
-    if not r or r.get("beta") is None:
-        return "", False
-    p = r.get("p_value")
-    stars = "" if p is None else "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else " (n.s.)"
-    return f"β={r['beta']:.2f}{stars}", p is not None and p < 0.05
+    if not r or r.get("beta") is None or r.get("p_value") is None:
+        return f"H{h}", {"stroke": "#1a56db", "strokeWidth": 2}, "#1a56db"
+    p = r["p_value"]
+    stars = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else " n.s."
+    label = f"H{h}  β={r['beta']:.2f}{stars}"
+    if p < 0.05:
+        return label, {"stroke": "#1a56db", "strokeWidth": 2.4}, "#1a56db"
+    return label, {"stroke": "#9ca3af", "strokeWidth": 1.4, "strokeDasharray": "5 4"}, "#6b7280"
 
 
-def _build(cd, sm, pos, results) -> StreamlitFlowState:
+def _build(cd, sm, pos, results, h_numbers) -> StreamlitFlowState:
     in_model = {n for dv, ivs in sm.items() for n in [dv, *ivs]}
     nodes, edges = [], []
     for c, items in cd.items():
@@ -101,14 +119,11 @@ def _build(cd, sm, pos, results) -> StreamlitFlowState:
     for dv, ivs in sm.items():
         for iv in ivs:
             if iv in cd and dv in cd:
-                label, sig = _edge_label(results, iv, dv)
-                colour = "#15803d" if sig else "#6b7280"
+                label, style, colour = _edge_style(results, h_numbers.get((iv, dv)), iv, dv)
                 edges.append(StreamlitFlowEdge(
                     f"e::{iv}->{dv}", f"c::{iv}", f"c::{dv}", marker_end={"type": "arrowclosed", "color": colour},
-                    deletable=True, label=label, label_show_bg=bool(label),
-                    label_style={"fontSize": 11, "fill": colour, "fontWeight": 600},
-                    style={"stroke": colour, "strokeWidth": 2 if sig else 1.2,
-                           **({} if sig or not label else {"strokeDasharray": "5 4"})}))
+                    deletable=True, label=label, label_show_bg=True,
+                    label_style={"fontSize": 11, "fill": colour, "fontWeight": 600}, style=style))
     return StreamlitFlowState(nodes, edges)
 
 
@@ -168,8 +183,9 @@ def _png(cd, sm) -> Optional[bytes]:
 
 
 def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[str]]], version: int) -> Optional[Dict]:
-    """Draws the canvas for the applied model (cd, sm); returns the
-    /chat/model result when the user applies an edit, else None."""
+    """Draws the canvas for the applied model (cd, sm) -- inside the page's
+    st.dialog, so its own reruns are fragment-scoped and keep the dialog
+    open. Returns the /chat/model result when the user applies an edit."""
     sm = sm or {}
     base = json.dumps([cd, sm, version], sort_keys=True, ensure_ascii=False)
     state = st.session_state.get("model_canvas")
@@ -177,10 +193,10 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
         res = get("/chat/path-results")
         results = {} if is_error(res) else res.get("paths") or {}
         pos = _layout(cd, sm)
-        state = {"base": base, "cd": copy.deepcopy(cd), "pos": pos, "results": results,
+        state = {"base": base, "cd": copy.deepcopy(cd), "pos": pos, "results": results, "h": _h_numbers(cd, sm),
                  "source": None if is_error(res) else res.get("source"),
                  "analysed": False if is_error(res) else bool(res.get("analysed")),
-                 "flow": _build(cd, sm, pos, results)}
+                 "flow": _build(cd, sm, pos, results, _h_numbers(cd, sm))}
         st.session_state["model_canvas"] = state
 
     height = int(min(900, max(420, max(y + _box_h(len(state["cd"][c])) for c, (_, y) in state["pos"].items()) * 0.75 + 80)))
@@ -192,15 +208,15 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
     if flow.timestamp > state["flow"].timestamp:
         new_cd, new_pos, changed = _read_back(flow, state["cd"], state["pos"])
         if changed:
-            state.update(cd=new_cd, pos=new_pos, flow=_build(new_cd, draft_sm, new_pos, state["results"]))
-            st.rerun()
+            state.update(cd=new_cd, pos=new_pos, flow=_build(new_cd, draft_sm, new_pos, state["results"], state["h"]))
+            st.rerun(scope="fragment")
         state["flow"] = flow
     draft_cd = state["cd"]
 
     if state.get("source"):
-        st.caption(f"箭頭上的 β 來自{state['source']}（綠色實線＝顯著，灰色虛線＝不顯著）。")
+        st.caption(f"箭頭上的 β 來自{state['source']}（藍色實線＝顯著，灰色虛線＝不顯著）。")
     st.caption("拖構面框＝移動；把題目拖進另一個構面＝改分構面；從構面右側的點拉到另一個構面＝新增路徑；"
-               "在箭頭上按右鍵 → Delete Edge＝刪除路徑。改完按「套用這組模型」才會生效。")
+               "在箭頭上按右鍵 → Delete Edge＝刪除路徑。改完按「套用這組模型」才會生效；新增的路徑套用後才有 H 編號。")
 
     changes = _diff(cd, sm, draft_cd, draft_sm)
     applied = None
@@ -217,7 +233,7 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
                 applied = None
         if c2.button("↩️ 還原", key="canvas_reset"):
             st.session_state.pop("model_canvas", None)
-            st.rerun()
+            st.rerun(scope="fragment")
     png = _png(draft_cd, draft_sm)
     if png:
         c3.download_button("下載路徑圖（PNG）", data=png, file_name="model_diagram.png", mime="image/png", key="canvas_png")
