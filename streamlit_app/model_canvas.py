@@ -23,7 +23,8 @@ from streamlit_flow.state import StreamlitFlowState
 
 from api_client import get, is_error, post_json, show_error
 
-BOX_W, ITEM_W, ITEM_H, HEAD_H, GAP = 150, 126, 26, 34, 6
+BOX_W, ITEM_W, ITEM_H, HEAD_H, GAP = 150, 126, 22, 30, 4
+COL_GAP, ROW_GAP = 480, 14  # wide columns: the arrows (and their H labels) fan out instead of bunching
 COLORS = {"exo": "#e8f0fe", "endo": "#fef3e2", "unused": "#eef0f3"}
 
 
@@ -38,8 +39,10 @@ def _item_label(construct: str, item: str) -> str:
 
 
 def _layout(cd: Dict[str, List[str]], sm: Dict[str, List[str]]) -> Dict[str, Tuple[float, float]]:
-    """Exogenous constructs in two columns on the left, each outcome one
-    column further right than anything that predicts it."""
+    """One column per level, left to right: the constructs that only predict,
+    then each outcome one column right of anything that predicts it.
+    Constructs in no hypothesis get their own column on the far left. Live,
+    two columns per level had arrows running behind the boxes."""
     depth: Dict[str, int] = {}
 
     def d(c: str, seen=()) -> int:
@@ -51,23 +54,18 @@ def _layout(cd: Dict[str, List[str]], sm: Dict[str, List[str]]) -> Dict[str, Tup
         return depth[c]
 
     in_model = {n for dv, ivs in sm.items() for n in [dv, *ivs]}
-    left = [c for c in cd if c not in sm and c in in_model] + [c for c in cd if c not in in_model]
-    pos, y = {}, [0, 0]
-    for i, c in enumerate(left):
-        col = i % 2
-        pos[c] = (col * 190, y[col])
-        y[col] += _box_h(len(cd[c])) + 24
-    by_depth: Dict[int, List[str]] = {}
+    columns: Dict[int, List[str]] = {}
     for c in cd:
-        if c in sm:
-            by_depth.setdefault(d(c), []).append(c)
-    mid = max(y) / 2 if max(y) else 0
-    for k, cs in sorted(by_depth.items()):
-        total = sum(_box_h(len(cd[c])) + 24 for c in cs)
-        yy = max(mid - total / 2, 0)
+        level = d(c) if c in in_model else -1
+        columns.setdefault(level, []).append(c)
+    heights = {k: sum(_box_h(len(cd[c])) + ROW_GAP for c in cs) - ROW_GAP for k, cs in columns.items()}
+    tallest = max(heights.values()) if heights else 0
+    pos = {}
+    for k, cs in columns.items():
+        y = (tallest - heights[k]) / 2  # every column centred on the tallest one
         for c in cs:
-            pos[c] = (470 + (k - 1) * 230, yy)
-            yy += _box_h(len(cd[c])) + 24
+            pos[c] = ((k + (1 if -1 in columns else 0)) * COL_GAP, y)
+            y += _box_h(len(cd[c])) + ROW_GAP
     return pos
 
 
@@ -199,7 +197,7 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
                  "flow": _build(cd, sm, pos, results, _h_numbers(cd, sm))}
         st.session_state["model_canvas"] = state
 
-    height = int(min(900, max(420, max(y + _box_h(len(state["cd"][c])) for c, (_, y) in state["pos"].items()) * 0.75 + 80)))
+    height = int(min(860, max(460, max(y + _box_h(len(state["cd"][c])) for c, (_, y) in state["pos"].items()) * 0.7 + 80)))
     flow = streamlit_flow("model_canvas_flow", state["flow"], height=height, fit_view=True, allow_new_edges=True,
                           enable_edge_menu=True, hide_watermark=True)
     draft_sm = _paths(flow)
