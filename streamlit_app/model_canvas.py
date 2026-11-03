@@ -24,7 +24,8 @@ from streamlit_flow.state import StreamlitFlowState
 from api_client import get, is_error, post_json, show_error
 
 BOX_W, ITEM_W, ITEM_H, HEAD_H, GAP = 150, 126, 22, 30, 4
-COL_GAP, ROW_GAP = 480, 14  # wide columns: the arrows (and their H labels) fan out instead of bunching
+COL_GAP, ROW_GAP = 480, 14
+CANVAS_H = 500  # fits the dialog with the buttons above it  # wide columns: the arrows (and their H labels) fan out instead of bunching
 COLORS = {"exo": "#e8f0fe", "endo": "#fef3e2", "unused": "#eef0f3"}
 
 
@@ -207,8 +208,10 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
                  "flow": _build(cd, sm, pos, results, _h_numbers(cd, sm))}
         st.session_state["model_canvas"] = state
 
-    height = int(min(860, max(460, max(y + _box_h(len(state["cd"][c])) for c, (_, y) in state["pos"].items()) * 0.7 + 80)))
-    flow = streamlit_flow("model_canvas_flow", state["flow"], height=height, fit_view=True, allow_new_edges=True,
+    # Buttons and pending changes above a fixed-height canvas: everything fits
+    # in the dialog without scrolling (zoom with + / the scroll wheel).
+    top = st.container()
+    flow = streamlit_flow("model_canvas_flow", state["flow"], height=CANVAS_H, fit_view=True, allow_new_edges=True,
                           enable_edge_menu=True, hide_watermark=True)
     draft_sm = _paths(flow)
     # Right after a rebuild the component still returns its previous value;
@@ -219,33 +222,38 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
         new_cd, new_pos, redraw = _read_back(flow, state["cd"], state["pos"])
         state["pos"] = new_pos
         if redraw:
-            state.update(cd=new_cd, flow=_build(new_cd, draft_sm, new_pos, state["results"], state["h"]))
+            if new_cd != state["cd"]:
+                # A box that gained an item grows: lay the columns out again
+                # (live, TMS grew over RS).
+                new_pos = _layout(new_cd, draft_sm)
+            state.update(cd=new_cd, pos=new_pos, flow=_build(new_cd, draft_sm, new_pos, state["results"], state["h"]))
             state["seen"] = state["flow"].timestamp
             st.rerun(scope="fragment")
     draft_cd = state["cd"]
 
-    if state.get("source"):
-        st.caption(f"箭頭上的 β 來自{state['source']}（藍色實線＝顯著，灰色虛線＝不顯著）。")
-    st.caption("拖構面框＝移動；把題目拖進另一個構面＝改分構面；從構面右側的點拉到另一個構面＝新增路徑；"
-               "在箭頭上按右鍵 → Delete Edge＝刪除路徑。改完按「套用這組模型」才會生效；新增的路徑套用後才有 H 編號。")
+    st.caption("拖構面框＝移動｜題目拖進另一個構面＝改分構面｜從構面右側的點拉到另一個構面＝新增路徑｜"
+               "箭頭上按右鍵 → Delete Edge＝刪除路徑｜＋／滾輪＝放大"
+               + (f"｜β 來自{state['source']}（藍色實線＝顯著，灰色虛線＝不顯著）" if state.get("source") else ""))
 
     changes = _diff(cd, sm, draft_cd, draft_sm)
     applied = None
-    c1, c2, c3 = st.columns([1.2, 1, 1.2])
-    if changes:
-        st.markdown("**尚未套用的修改**\n" + "\n".join(f"- {x}" for x in changes))
-        if state.get("analysed"):
-            st.warning("你已經看過分析結果：套用後，這些修改會在稽核紀錄與報告中標記為「看過結果後修改（探索性）」，"
-                       "原本宣告的研究假設仍要在論文中全部報告。")
-        if c1.button("✅ 套用這組模型", type="primary", key="canvas_apply"):
+    with top:
+        c1, c2, c3 = st.columns(3)
+        if c1.button("✅ 套用這組模型", type="primary", key="canvas_apply", disabled=not changes, width="stretch"):
             applied = post_json("/chat/model", {"construct_dict": draft_cd, "structural_model": draft_sm})
             if is_error(applied):
                 show_error(applied)
                 applied = None
-        if c2.button("↩️ 還原", key="canvas_reset"):
+        if c2.button("↩️ 還原", key="canvas_reset", disabled=not changes, width="stretch"):
             st.session_state.pop("model_canvas", None)
             st.rerun(scope="fragment")
-    png = _png(draft_cd, draft_sm)
-    if png:
-        c3.download_button("下載路徑圖（PNG）", data=png, file_name="model_diagram.png", mime="image/png", key="canvas_png")
+        png = _png(draft_cd, draft_sm)
+        if png:
+            c3.download_button("下載路徑圖（PNG）", data=png, file_name="model_diagram.png", mime="image/png",
+                               key="canvas_png", width="stretch")
+        if changes:
+            st.caption("**尚未套用：** " + "；".join(changes) + "（新增的路徑套用後才有 H 編號）")
+            if state.get("analysed"):
+                st.caption("⚠️ 你已經看過分析結果：套用後會在稽核紀錄與報告標記為「看過結果後修改（探索性）」，"
+                           "原本宣告的研究假設仍要在論文中全部報告。")
     return applied
