@@ -28,6 +28,11 @@ COL_GAP, ROW_GAP = 480, 14  # wide columns: the arrows (and their H labels) fan 
 COLORS = {"exo": "#e8f0fe", "endo": "#fef3e2", "unused": "#eef0f3"}
 
 
+def _item_home(k: int) -> Tuple[float, float]:
+    """Where item k sits inside its box (relative to the box)."""
+    return (12, HEAD_H + k * (ITEM_H + GAP))
+
+
 def _box_h(n: int) -> int:
     return HEAD_H + n * (ITEM_H + GAP) + GAP
 
@@ -109,11 +114,15 @@ def _build(cd, sm, pos, results, h_numbers) -> StreamlitFlowState:
                    "border": "1.5px solid #5b6b8c", "borderRadius": 10, "padding": 4,
                    "display": "flex", "alignItems": "flex-start", "justifyContent": "center"}))
         for k, it in enumerate(items):
+            # A child of its box (position relative to it), so dragging the
+            # box carries its items along while it moves.
             nodes.append(StreamlitFlowNode(
-                f"i::{it}", (x + 12, y + HEAD_H + k * (ITEM_H + GAP)), {"content": _item_label(c, it)},
+                f"i::{it}", _item_home(k), {"content": _item_label(c, it)},
                 "default", "right", "left", draggable=True, connectable=False, z_index=10,
-                style={"width": ITEM_W, "height": ITEM_H, "padding": 2, "fontSize": 11, "color": "#1f2937",
-                       "background": "#ffffff", "border": "1px solid #c3cad9", "borderRadius": 6}))
+                style={"width": ITEM_W, "height": ITEM_H, "padding": 0, "fontSize": 11, "lineHeight": "1", "color": "#1f2937",
+                       "display": "flex", "alignItems": "center", "justifyContent": "center",
+                       "background": "#ffffff", "border": "1px solid #c3cad9", "borderRadius": 6},
+                parentNode=f"c::{c}", parentId=f"c::{c}"))
     for dv, ivs in sm.items():
         for iv in ivs:
             if iv in cd and dv in cd:
@@ -126,30 +135,31 @@ def _build(cd, sm, pos, results, h_numbers) -> StreamlitFlowState:
 
 
 def _read_back(flow, cd, pos) -> Tuple[Dict[str, List[str]], Dict, bool]:
+    """(new construct_dict, box positions, whether to redraw). Items report
+    positions relative to their box: one dropped away from its slot goes to
+    the box under it, or back to its slot."""
     at = {n.id: (n.position["x"], n.position["y"]) for n in flow.nodes}
-    pos, changed, moved_boxes = dict(pos), False, set()
+    pos = dict(pos)
     for c in cd:
         p = at.get(f"c::{c}")
-        if p and (abs(p[0] - pos[c][0]) > 1 or abs(p[1] - pos[c][1]) > 1):
-            pos[c], changed = p, True
-            moved_boxes.add(c)
+        if p:
+            pos[c] = p
     new_cd = {c: list(items) for c, items in cd.items()}
+    redraw = False
     for c, items in cd.items():
-        if c in moved_boxes:
-            continue
         for k, it in enumerate(items):
             p = at.get(f"i::{it}")
-            home = (pos[c][0] + 12, pos[c][1] + HEAD_H + k * (ITEM_H + GAP))
+            home = _item_home(k)
             if not p or (abs(p[0] - home[0]) <= 2 and abs(p[1] - home[1]) <= 2):
                 continue
-            changed = True
-            cx, cy = p[0] + ITEM_W / 2, p[1] + ITEM_H / 2
+            redraw = True
+            cx, cy = pos[c][0] + p[0] + ITEM_W / 2, pos[c][1] + p[1] + ITEM_H / 2
             inside = [d for d in cd if d != c and pos[d][0] <= cx <= pos[d][0] + BOX_W
                       and pos[d][1] <= cy <= pos[d][1] + _box_h(len(cd[d]))]
             if inside and len(new_cd[c]) > 2:
                 new_cd[c].remove(it)
                 new_cd[inside[0]].append(it)
-    return new_cd, pos, changed
+    return new_cd, pos, redraw
 
 
 def _paths(flow) -> Dict[str, List[str]]:
@@ -202,13 +212,16 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
                           enable_edge_menu=True, hide_watermark=True)
     draft_sm = _paths(flow)
     # Right after a rebuild the component still returns its previous value;
-    # only a newer one is something the user just did.
-    if flow.timestamp > state["flow"].timestamp:
-        new_cd, new_pos, changed = _read_back(flow, state["cd"], state["pos"])
-        if changed:
-            state.update(cd=new_cd, pos=new_pos, flow=_build(new_cd, draft_sm, new_pos, state["results"], state["h"]))
+    # only a newer one is something the user just did. state["flow"] stays
+    # the one built here: the returned nodes have lost their parent links.
+    if flow.timestamp > state.setdefault("seen", state["flow"].timestamp):
+        state["seen"] = flow.timestamp
+        new_cd, new_pos, redraw = _read_back(flow, state["cd"], state["pos"])
+        state["pos"] = new_pos
+        if redraw:
+            state.update(cd=new_cd, flow=_build(new_cd, draft_sm, new_pos, state["results"], state["h"]))
+            state["seen"] = state["flow"].timestamp
             st.rerun(scope="fragment")
-        state["flow"] = flow
     draft_cd = state["cd"]
 
     if state.get("source"):
