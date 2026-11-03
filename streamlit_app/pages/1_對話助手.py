@@ -292,9 +292,14 @@ with st.sidebar:
             if not package:
                 st.caption("勾選要產生的文件（依目前的資料、宣告與分析紀錄產生）：")
                 chosen = []
+                # Nothing is ticked by default; 「產生報告」 with nothing ticked
+                # makes the analysis report rather than nothing at all.
+                if st.session_state.get("export_autostart") and not any(
+                        v for k, v in st.session_state.items() if str(k).startswith("export_doc_")):
+                    st.session_state["export_doc_report"] = True
                 # The analysis report comes in two formats and two languages;
                 # every other deliverable has exactly one file.
-                if st.checkbox("📄 分析報告", value=True, key="export_doc_report",
+                if st.checkbox("📄 分析報告", value=False, key="export_doc_report",
                                help="重點結論、建議下一步、模型圖與論文用 APA 表格"):
                     formats = st.pills("格式", ["Word", "PDF"], selection_mode="multi", default=["Word", "PDF"],
                                        key="export_report_formats") or []
@@ -309,7 +314,7 @@ with st.sidebar:
                 for name, title, desc in EXPORT_FILES:
                     if name.startswith(("分析報告", "Analysis_Report")) or name in ENGLISH_VARIANT.values():
                         continue
-                    if not st.checkbox(title, value=True, key=f"export_doc_{name}", help=desc):
+                    if not st.checkbox(title, value=False, key=f"export_doc_{name}", help=desc):
                         continue
                     if name not in ENGLISH_VARIANT:
                         chosen.append(name)
