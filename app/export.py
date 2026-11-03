@@ -661,6 +661,18 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
                    note=t("在對話中依研究者指示移除；本報告所有信效度與路徑結果都是移除後的模型，原始資料保留在 Excel 的「原始資料」工作表。",
                           "Removed in the chat at the researcher's request; every reliability and path result in this report is for the model without them. "
                           "The full data stays in the workbook's original-data sheet.")))
+    after = model.get("changes_after_results") or []
+    if after:
+        rows_after = []
+        for ch in after:
+            parts = [(t("新增路徑", "Added paths"), ch.get("added_paths")), (t("刪除路徑", "Removed paths"), ch.get("removed_paths")),
+                     (t("題目改分構面", "Items moved"), ch.get("moved_items")), (t("移除題目", "Items removed"), ch.get("removed_items"))]
+            rows_after.append([str(ch.get("at", ""))[:16].replace("T", " "), ch.get("source", ""),
+                               "；".join(f"{k}：{sep.join(v)}" for k, v in parts if v)])
+        b.append(T(t("看過結果後的模型修改（探索性）", "Model changes made after seeing results (exploratory)"),
+                   [t("時間（UTC）", "Time (UTC)"), t("來源", "Source"), t("修改", "Changes")], rows_after,
+                   note=t("這些修改是在看過分析結果之後做的，屬於事後探索；原本宣告的研究假設仍須在論文中全部報告，不能當作事前假設。",
+                          "These changes were made after the results were seen and are post hoc; every originally declared hypothesis must still be reported, and none of these may be presented as a priori.")))
     b.append(T(t("研究假設", "Hypotheses"), [t("假設", "Hypothesis"), t("路徑", "Path")], [[h, p] for h, p in _hypotheses(bundle)],
                note=t("假設編號依結構模型的路徑順序自動編排；若論文中已有編號，請對照路徑替換。",
                       "Hypotheses are numbered in the order of the structural paths; renumber them to match your paper if needed.")))
@@ -1272,6 +1284,8 @@ ACTION_LABELS = {
     "chat_run_ipma": "IPMA", "optimize_full_search": "優化搜尋（L4）", "upload_reference_document": "上傳文獻",
     "delete_reference_document": "刪除文獻", "export_report_seminr": "匯出時的 R 重算",
     "export_report_seminr_optimized": "匯出時的 R 重算（刪題後模型）",
+    "chat_canvas_apply": "在模型畫布套用模型", "chat_run_full_pipeline_r": "完整診斷（R/seminr）",
+    "chat_optimization_r_after": "優化搜尋後的 R 重算（刪題後模型）",
     "export_report": "匯出分析報告", "export_results": "匯出成果資料", "export_package": "匯出全部成果",
     "analyze_data_quality": "資料品質（L1）", "analyze_measurement": "測量模型（L2）",
     "chat_describe_sample": "樣本與題項描述", "chat_check_common_method_bias": "共同方法變異檢定",

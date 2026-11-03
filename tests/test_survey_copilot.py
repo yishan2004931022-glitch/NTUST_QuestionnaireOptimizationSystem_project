@@ -3692,6 +3692,43 @@ class TestChatAssistantStageTwoFixes:
         chat = {t["function"]["name"]: t["function"]["description"] for t in main_module.CHAT_TOOLS_OPENAI}
         assert chat["run_seminr_validation"] != staged["run_seminr_validation"]
 
+    def test_canvas_model_applies_and_marks_changes_after_results(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), copy.deepcopy(structural_model)
+        # Before any analysis: applied, not exploratory.
+        moved = {"TR": ["TR1", "TR2", "TR3"], "PE": ["PE1", "PE2", "PE3", "PE4", "TR4"], "EE": ["EE1", "EE2", "EE3", "EE4"]}
+        r = client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["TR", "PE"]}}).json()
+        assert r["success"] and r["changes"]["moved_items"] == ["TR4：TR → PE"] and not r["after_results"]
+        assert session["construct_dict"]["PE"][-1] == "TR4"
+        # After results: applied, logged exploratory, recorded for the report.
+        session["last_pipeline_result"] = {"structural": {}}
+        r = client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["PE"]}}).json()
+        assert r["after_results"] and r["changes"]["removed_paths"] == ["TR → EE"]
+        assert session["model_changes_after_results"][-1]["removed_paths"] == ["TR → EE"]
+        entry = next(e for e in audit_db.get_audit_history(main_module._resolve_user_id(self._chat_request(client)), limit=20)
+                     if e["action"] == "chat_canvas_apply" and e["is_exploratory"])
+        assert entry["request_params"]["after_results"]
+        assert "看過分析結果後" in session["chat_history"][-1]["content"]
+        bundle = main_module.build_export_bundle(session, self._chat_request(client), False)
+        from app import export
+        titles = [blk[1].get("title") for blk in export.report_blocks(bundle) if isinstance(blk[1], dict)]
+        assert "看過結果後的模型修改（探索性）" in titles
+
+    def test_canvas_model_is_validated(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), copy.deepcopy(structural_model)
+        bad = [({**construct_dict, "TR": ["TR1"]}, structural_model),            # fewer than 2 items
+               (construct_dict, {"PE": ["XX"]}),                                  # unknown construct
+               (construct_dict, {"PE": ["PE"]}),                                  # self loop
+               ({**construct_dict, "PE": ["PE1", "PE2", "TR1"]}, structural_model)]  # item in two constructs
+        for cd, sm in bad:
+            assert client.post("/chat/model", json={"construct_dict": cd, "structural_model": sm}).status_code == 400
+        assert session["construct_dict"] == construct_dict
+
     def test_chat_r_result_carries_reliability_and_full_htmt_for_the_screen(self):
         result = {"htmt_matrix": {"B": {"A": 0.5}}, "reliability": {"A": {"alpha": 0.8}}}
         llm = main_module._trim_tool_result_for_llm("run_seminr_validation", result)

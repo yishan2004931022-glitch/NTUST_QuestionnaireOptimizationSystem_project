@@ -1,0 +1,224 @@
+"""The 對話助手's model canvas (SmartPLS-style): constructs are boxes, items
+chips inside them, hypotheses arrows. Edits stay a draft until 「套用這組
+模型」 sends them to /chat/model.
+
+- drag a box: its items move with it
+- drag an item into another box: reassigned (every construct keeps 2 items)
+- drag from a box's right-hand dot to another box: new path
+- right-click an arrow → Delete Edge: path removed
+
+streamlit-flow returns positions only (it drops parent/child links), so the
+box an item belongs to is worked out here from where it was dropped.
+"""
+import base64
+import copy
+import hashlib
+import json
+from typing import Dict, List, Optional, Tuple
+
+import streamlit as st
+from streamlit_flow import streamlit_flow
+from streamlit_flow.elements import StreamlitFlowEdge, StreamlitFlowNode
+from streamlit_flow.state import StreamlitFlowState
+
+from api_client import get, is_error, post_json, show_error
+
+BOX_W, ITEM_W, ITEM_H, HEAD_H, GAP = 150, 126, 26, 34, 6
+COLORS = {"exo": "#e8f0fe", "endo": "#fef3e2", "unused": "#eef0f3"}
+
+
+def _box_h(n: int) -> int:
+    return HEAD_H + n * (ITEM_H + GAP) + GAP
+
+
+def _item_label(construct: str, item: str) -> str:
+    """「COMP - 題目文字」 headers show as their code, like the upload table."""
+    text = item.split(" - ", 1)[1] if item.startswith(f"{construct} - ") else item
+    return text if len(text) <= 16 else text[:15] + "…"
+
+
+def _layout(cd: Dict[str, List[str]], sm: Dict[str, List[str]]) -> Dict[str, Tuple[float, float]]:
+    """Exogenous constructs in two columns on the left, each outcome one
+    column further right than anything that predicts it."""
+    depth: Dict[str, int] = {}
+
+    def d(c: str, seen=()) -> int:
+        if c in depth:
+            return depth[c]
+        if c not in sm or c in seen:
+            return 0
+        depth[c] = 1 + max((d(iv, seen + (c,)) for iv in sm[c] if iv in cd), default=0)
+        return depth[c]
+
+    in_model = {n for dv, ivs in sm.items() for n in [dv, *ivs]}
+    left = [c for c in cd if c not in sm and c in in_model] + [c for c in cd if c not in in_model]
+    pos, y = {}, [0, 0]
+    for i, c in enumerate(left):
+        col = i % 2
+        pos[c] = (col * 190, y[col])
+        y[col] += _box_h(len(cd[c])) + 24
+    by_depth: Dict[int, List[str]] = {}
+    for c in cd:
+        if c in sm:
+            by_depth.setdefault(d(c), []).append(c)
+    mid = max(y) / 2 if max(y) else 0
+    for k, cs in sorted(by_depth.items()):
+        total = sum(_box_h(len(cd[c])) + 24 for c in cs)
+        yy = max(mid - total / 2, 0)
+        for c in cs:
+            pos[c] = (470 + (k - 1) * 230, yy)
+            yy += _box_h(len(cd[c])) + 24
+    return pos
+
+
+def _edge_label(results: Dict[str, Dict], iv: str, dv: str) -> Tuple[str, bool]:
+    r = results.get(f"{iv}→{dv}")
+    if not r or r.get("beta") is None:
+        return "", False
+    p = r.get("p_value")
+    stars = "" if p is None else "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else " (n.s.)"
+    return f"β={r['beta']:.2f}{stars}", p is not None and p < 0.05
+
+
+def _build(cd, sm, pos, results) -> StreamlitFlowState:
+    in_model = {n for dv, ivs in sm.items() for n in [dv, *ivs]}
+    nodes, edges = [], []
+    for c, items in cd.items():
+        x, y = pos[c]
+        kind = "endo" if c in sm else "exo" if c in in_model else "unused"
+        nodes.append(StreamlitFlowNode(
+            f"c::{c}", (x, y), {"content": f"**{c}**"}, "default", "right", "left",
+            draggable=True, connectable=True, z_index=0,
+            style={"width": BOX_W, "height": _box_h(len(items)), "background": COLORS[kind], "color": "#1f2937",
+                   "border": "1.5px solid #5b6b8c", "borderRadius": 10, "padding": 4,
+                   "display": "flex", "alignItems": "flex-start", "justifyContent": "center"}))
+        for k, it in enumerate(items):
+            nodes.append(StreamlitFlowNode(
+                f"i::{it}", (x + 12, y + HEAD_H + k * (ITEM_H + GAP)), {"content": _item_label(c, it)},
+                "default", "right", "left", draggable=True, connectable=False, z_index=10,
+                style={"width": ITEM_W, "height": ITEM_H, "padding": 2, "fontSize": 11, "color": "#1f2937",
+                       "background": "#ffffff", "border": "1px solid #c3cad9", "borderRadius": 6}))
+    for dv, ivs in sm.items():
+        for iv in ivs:
+            if iv in cd and dv in cd:
+                label, sig = _edge_label(results, iv, dv)
+                colour = "#15803d" if sig else "#6b7280"
+                edges.append(StreamlitFlowEdge(
+                    f"e::{iv}->{dv}", f"c::{iv}", f"c::{dv}", marker_end={"type": "arrowclosed", "color": colour},
+                    deletable=True, label=label, label_show_bg=bool(label),
+                    label_style={"fontSize": 11, "fill": colour, "fontWeight": 600},
+                    style={"stroke": colour, "strokeWidth": 2 if sig else 1.2,
+                           **({} if sig or not label else {"strokeDasharray": "5 4"})}))
+    return StreamlitFlowState(nodes, edges)
+
+
+def _read_back(flow, cd, pos) -> Tuple[Dict[str, List[str]], Dict, bool]:
+    at = {n.id: (n.position["x"], n.position["y"]) for n in flow.nodes}
+    pos, changed, moved_boxes = dict(pos), False, set()
+    for c in cd:
+        p = at.get(f"c::{c}")
+        if p and (abs(p[0] - pos[c][0]) > 1 or abs(p[1] - pos[c][1]) > 1):
+            pos[c], changed = p, True
+            moved_boxes.add(c)
+    new_cd = {c: list(items) for c, items in cd.items()}
+    for c, items in cd.items():
+        if c in moved_boxes:
+            continue
+        for k, it in enumerate(items):
+            p = at.get(f"i::{it}")
+            home = (pos[c][0] + 12, pos[c][1] + HEAD_H + k * (ITEM_H + GAP))
+            if not p or (abs(p[0] - home[0]) <= 2 and abs(p[1] - home[1]) <= 2):
+                continue
+            changed = True
+            cx, cy = p[0] + ITEM_W / 2, p[1] + ITEM_H / 2
+            inside = [d for d in cd if d != c and pos[d][0] <= cx <= pos[d][0] + BOX_W
+                      and pos[d][1] <= cy <= pos[d][1] + _box_h(len(cd[d]))]
+            if inside and len(new_cd[c]) > 2:
+                new_cd[c].remove(it)
+                new_cd[inside[0]].append(it)
+    return new_cd, pos, changed
+
+
+def _paths(flow) -> Dict[str, List[str]]:
+    sm: Dict[str, List[str]] = {}
+    for e in flow.edges:
+        iv, dv = e.source.removeprefix("c::"), e.target.removeprefix("c::")
+        if iv != dv and iv not in sm.get(dv, []):
+            sm.setdefault(dv, []).append(iv)
+    return sm
+
+
+def _diff(cd0, sm0, cd, sm) -> List[str]:
+    pairs = lambda m: {(iv, dv) for dv, ivs in m.items() for iv in ivs}
+    at0 = {i: c for c, its in cd0.items() for i in its}
+    lines = [f"➕ 新增路徑 {a} → {b}" for a, b in sorted(pairs(sm) - pairs(sm0))]
+    lines += [f"➖ 刪除路徑 {a} → {b}" for a, b in sorted(pairs(sm0) - pairs(sm))]
+    lines += [f"🔀 {_item_label(c, i)} 改到 {c}（原本在 {at0[i]}）" for c, its in cd.items() for i in its if i in at0 and at0[i] != c]
+    return lines
+
+
+def _png(cd, sm) -> Optional[bytes]:
+    key = "_canvas_png_" + hashlib.sha256(json.dumps([cd, sm], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if key not in st.session_state:
+        for k in [k for k in st.session_state if k.startswith("_canvas_png_")]:
+            del st.session_state[k]
+        d = post_json("/diagram", {"construct_dict": cd, "structural_model": sm or None, "include_png": True, "annotate": True})
+        st.session_state[key] = None if is_error(d) or not d.get("png_base64") else base64.b64decode(d["png_base64"])
+    return st.session_state[key]
+
+
+def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[str]]], version: int) -> Optional[Dict]:
+    """Draws the canvas for the applied model (cd, sm); returns the
+    /chat/model result when the user applies an edit, else None."""
+    sm = sm or {}
+    base = json.dumps([cd, sm, version], sort_keys=True, ensure_ascii=False)
+    state = st.session_state.get("model_canvas")
+    if not state or state["base"] != base:
+        res = get("/chat/path-results")
+        results = {} if is_error(res) else res.get("paths") or {}
+        pos = _layout(cd, sm)
+        state = {"base": base, "cd": copy.deepcopy(cd), "pos": pos, "results": results,
+                 "source": None if is_error(res) else res.get("source"),
+                 "analysed": False if is_error(res) else bool(res.get("analysed")),
+                 "flow": _build(cd, sm, pos, results)}
+        st.session_state["model_canvas"] = state
+
+    height = int(min(900, max(420, max(y + _box_h(len(state["cd"][c])) for c, (_, y) in state["pos"].items()) * 0.75 + 80)))
+    flow = streamlit_flow("model_canvas_flow", state["flow"], height=height, fit_view=True, allow_new_edges=True,
+                          enable_edge_menu=True, hide_watermark=True)
+    draft_sm = _paths(flow)
+    # Right after a rebuild the component still returns its previous value;
+    # only a newer one is something the user just did.
+    if flow.timestamp > state["flow"].timestamp:
+        new_cd, new_pos, changed = _read_back(flow, state["cd"], state["pos"])
+        if changed:
+            state.update(cd=new_cd, pos=new_pos, flow=_build(new_cd, draft_sm, new_pos, state["results"]))
+            st.rerun()
+        state["flow"] = flow
+    draft_cd = state["cd"]
+
+    if state.get("source"):
+        st.caption(f"箭頭上的 β 來自{state['source']}（綠色實線＝顯著，灰色虛線＝不顯著）。")
+    st.caption("拖構面框＝移動；把題目拖進另一個構面＝改分構面；從構面右側的點拉到另一個構面＝新增路徑；"
+               "在箭頭上按右鍵 → Delete Edge＝刪除路徑。改完按「套用這組模型」才會生效。")
+
+    changes = _diff(cd, sm, draft_cd, draft_sm)
+    applied = None
+    c1, c2, c3 = st.columns([1.2, 1, 1.2])
+    if changes:
+        st.markdown("**尚未套用的修改**\n" + "\n".join(f"- {x}" for x in changes))
+        if state.get("analysed"):
+            st.warning("你已經看過分析結果：套用後，這些修改會在稽核紀錄與報告中標記為「看過結果後修改（探索性）」，"
+                       "原本宣告的研究假設仍要在論文中全部報告。")
+        if c1.button("✅ 套用這組模型", type="primary", key="canvas_apply"):
+            applied = post_json("/chat/model", {"construct_dict": draft_cd, "structural_model": draft_sm})
+            if is_error(applied):
+                show_error(applied)
+                applied = None
+        if c2.button("↩️ 還原", key="canvas_reset"):
+            st.session_state.pop("model_canvas", None)
+            st.rerun()
+    png = _png(draft_cd, draft_sm)
+    if png:
+        c3.download_button("下載路徑圖（PNG）", data=png, file_name="model_diagram.png", mime="image/png", key="canvas_png")
+    return applied

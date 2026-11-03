@@ -20,6 +20,7 @@ from datetime import datetime
 
 import streamlit as st
 
+from model_canvas import render_model_canvas
 from api_client import (
     chat_with_progress, collect_reference_matches, delete_reference_document, fix_cjk_bold, get, get_bytes, is_error,
     list_reference_documents,
@@ -222,6 +223,7 @@ with st.sidebar:
     if current_constructs:
         show_diagram(current_constructs, st.session_state.get("declared_structural_model"), key="diagram_chat",
                      annotate=True, version=st.session_state.get("diagram_version", 0))
+        st.caption("要拖拉修改模型，請用主畫面下方的「🧩 模型畫布」。")
     else:
         st.caption("上傳資料後會顯示在這裡。")
 
@@ -519,6 +521,29 @@ _save_turns()  # every change above is followed by st.rerun(), so this run sees 
 # Quick actions above the input: a new user otherwise faces an empty box
 # with no idea what to ask. Each one sends a ready-made message.
 # Analyses whose results the sidebar diagram shows (β on the arrows).
+# ─── Model canvas: drag constructs, items and paths (main area: the sidebar is too narrow) ───
+if st.session_state.get("construct_dict"):
+    # Re-opened after 套用: the new chat message above shifts it and it would collapse.
+    with st.expander("🧩 模型畫布：拖拉修改構面、題目與研究假設", expanded=st.session_state.pop("canvas_reopen", False)):
+        applied = render_model_canvas(st.session_state["construct_dict"], st.session_state.get("declared_structural_model"),
+                                      st.session_state.get("diagram_version", 0))
+        if applied and not applied.get("unchanged"):
+            st.session_state["construct_dict"] = applied["construct_dict"]
+            st.session_state["declared_structural_model"] = applied["structural_model"]
+            st.session_state["diagram_version"] = st.session_state.get("diagram_version", 0) + 1
+            ch = applied.get("changes") or {}
+            lines = ([f"新增路徑：{'、'.join(ch['added_paths'])}"] if ch.get("added_paths") else []) \
+                + ([f"刪除路徑：{'、'.join(ch['removed_paths'])}"] if ch.get("removed_paths") else []) \
+                + ([f"題目改分構面：{'、'.join(ch['moved_items'])}"] if ch.get("moved_items") else [])
+            st.session_state[turns_key].append({"role": "assistant", "content": (
+                "✅ 已套用模型畫布上的模型。\n\n" + "\n".join(f"- {x}" for x in lines)
+                + ("\n\n⚠️ 這是看過分析結果後的修改，已在稽核紀錄與報告中標記為探索性；原本宣告的研究假設仍要在論文中全部報告。"
+                   if applied.get("after_results") else "")
+                + "\n\n要看新模型的結果，請說「開始分析」。")})
+            st.session_state["canvas_reopen"] = True
+            st.rerun()
+
+
 DIAGRAM_RESULT_TOOLS = {"run_full_pipeline", "run_seminr_validation", "exclude_respondents", "set_declaration"}
 
 QUICK_ACTIONS_START = [("這個系統能做什麼？", "這個系統能做什麼？可以怎麼開始？"),

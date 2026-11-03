@@ -5122,6 +5122,104 @@ def _diagram_path_results(session: Dict) -> tuple:
     return {}, None
 
 
+class ChatModelInput(BaseModel):
+    construct_dict: Dict[str, List[str]]
+    structural_model: Dict[str, List[str]]
+
+
+@app.get("/chat/path-results")
+async def chat_path_results(request: Request):
+    """The latest results on the current data and declarations, for the
+    model canvas's arrows (same source as the annotated diagram)."""
+    session = _get_user_session(request)
+    results, source = _diagram_path_results(session)
+    return {"paths": {k: {"beta": v.get("beta"), "p_value": v.get("p_value")} for k, v in results.items()}, "source": source,
+            "analysed": session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None}
+
+
+@app.post("/chat/model")
+async def apply_chat_model(request: Request, body: ChatModelInput):
+    """The 對話助手's model canvas: apply the constructs and paths drawn on
+    it. A change made after results were on screen is logged as exploratory
+    (「看過結果後修改」) and the original declaration stays as it was."""
+    session = _get_user_session(request)
+    df = session.get("df")
+    if df is None:
+        raise HTTPException(status_code=400, detail="請先上傳問卷資料。")
+    cd = {str(c): [str(i) for i in items] for c, items in body.construct_dict.items() if items}
+    sm = {str(dv): [str(iv) for iv in ivs] for dv, ivs in body.structural_model.items() if ivs}
+    before_cd = copy.deepcopy(session.get("construct_dict") or {})
+    before_sm = copy.deepcopy(session.get("chat_structural_model") or {})
+    missing = sorted({i for items in cd.values() for i in items if i not in df.columns})
+    if missing:
+        raise HTTPException(status_code=400, detail=f"這些題項不在資料裡：{'、'.join(missing)}")
+    duplicated = _items_in_several_constructs(cd)
+    if duplicated:
+        raise HTTPException(status_code=400, detail=f"這些題項同時放在多個構面：{'、'.join(duplicated)}")
+    too_few = [c for c, items in cd.items() if len(items) < 2 and len(before_cd.get(c) or []) >= 2]
+    if too_few:
+        raise HTTPException(status_code=400, detail=f"每個構面至少要留 2 題：{'、'.join(too_few)}")
+    unknown = sorted({n for dv, ivs in sm.items() for n in [dv, *ivs] if n not in cd})
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"路徑裡有不存在的構面：{'、'.join(unknown)}")
+    if any(dv in ivs for dv, ivs in sm.items()):
+        raise HTTPException(status_code=400, detail="構面不能影響自己。")
+
+    pairs = lambda m: {(iv, dv) for dv, ivs in m.items() for iv in ivs}
+    where = lambda m: {i: c for c, items in m.items() for i in items}
+    old_at, new_at = where(before_cd), where(cd)
+    diff = {
+        "added_paths": [f"{a} → {b}" for a, b in sorted(pairs(sm) - pairs(before_sm))],
+        "removed_paths": [f"{a} → {b}" for a, b in sorted(pairs(before_sm) - pairs(sm))],
+        "moved_items": [f"{i}：{old_at[i]} → {c}" for i, c in new_at.items() if i in old_at and old_at[i] != c],
+        "removed_items": sorted(set(old_at) - set(new_at)),
+    }
+    if not any(diff.values()):
+        return {"success": True, "unchanged": True, "construct_dict": before_cd, "structural_model": before_sm}
+    analysed = session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None
+
+    if diff["removed_items"]:
+        session["removed_items"] = sorted(set(session.get("removed_items") or []) | set(diff["removed_items"]))
+        origin = session.setdefault("removed_item_construct", {})
+        for i in diff["removed_items"]:
+            origin.setdefault(i, old_at[i])
+    session["construct_dict"] = cd
+    session["chat_structural_model"] = _causal_order(sm)
+    if session.get("declaration_id") is None and cd and session["chat_structural_model"]:
+        declaration = audit_db.create_declaration(
+            _resolve_user_id(request), cd, session["chat_structural_model"],
+            label="自動宣告（在模型畫布首次設定完整構面與結構路徑時建立）",
+            notes="由對話助手的模型畫布產生；之後的修改只更新 session，不會改寫這筆宣告。",
+            expected_outcome=session.get("expected_outcome"),
+            formative_constructs=session.get("formative_constructs"),
+            higher_order_constructs=session.get("higher_order_constructs"),
+        )
+        session["declaration_id"] = declaration["id"]
+    if analysed:
+        session.setdefault("model_changes_after_results", []).append(
+            {"at": datetime.now(timezone.utc).isoformat(), "source": "模型畫布", **diff})
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_canvas_apply",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"construct_dict": cd, "structural_model": session["chat_structural_model"],
+                        "changes": diff, "after_results": analysed},
+        result_summary={"note": "看過分析結果後修改模型" if analysed else "分析前設定模型"},
+        is_exploratory=analysed,
+    )
+    # What the model sees next turn: tool results and page actions never
+    # enter the stored history otherwise.
+    summary = "；".join(f"{label}：{'、'.join(v)}" for label, v in (
+        ("新增路徑", diff["added_paths"]), ("刪除路徑", diff["removed_paths"]),
+        ("題目改分構面", diff["moved_items"]), ("移除題目", diff["removed_items"])) if v)
+    session.setdefault("chat_history", []).append({"role": "assistant", "content": (
+        f"（使用者在模型畫布套用了新模型。{summary}"
+        + ("。這是看過分析結果後的修改，已記錄為探索性；原本宣告的假設仍要在論文中全部報告。" if analysed else "。")
+        + "結果要重新分析才會更新。）")})
+    return {"success": True, "construct_dict": cd, "structural_model": session["chat_structural_model"],
+            "changes": diff, "after_results": analysed,
+            "declaration_id": session.get("declaration_id")}
+
+
 @app.post("/diagram")
 async def diagram(request: Request, body: DiagramInput):
     construct_dict, structural_model = _resolve_diagram_inputs(request, body)
@@ -5331,6 +5429,7 @@ def build_export_bundle(session: Dict, request: Request, with_r: bool) -> dict:
             "expected_after_results": bool(session.get("expected_after_results")),
             # Items the researcher removed in the chat and hasn't put back;
             # every result in the report is for the model without them.
+            "changes_after_results": session.get("model_changes_after_results") or [],
             "removed_by_user": [
                 {"item": i, "construct": (session.get("removed_item_construct") or {}).get(i)}
                 for i in session.get("removed_items") or []

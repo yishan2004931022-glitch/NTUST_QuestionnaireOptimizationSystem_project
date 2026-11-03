@@ -1,3 +1,4 @@
 streamlit==1.50.0  # pinned: newer releases list every page in pages/ even with chat_only.py
 requests>=2.31.0
 pandas>=2.0.0
+streamlit-flow-component==1.6.1  # the 對話助手's model canvas
