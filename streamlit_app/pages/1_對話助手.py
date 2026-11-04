@@ -349,7 +349,7 @@ with st.sidebar:
                         st.caption("⚠️ 請至少選一種語言。")
                 needs_r = any(n not in ("稽核紀錄附錄.pdf", "Audit_Appendix_EN.pdf", "對話紀錄.pdf") for n in chosen)
                 if needs_r:
-                    st.caption("含報告或資料檔時會用 R 完整版重算一次，約 20–40 秒。")
+                    st.caption("含報告或資料檔時會用 R 完整版計算（資料與模型沒變時沿用上一次的結果）。")
                 autostart = st.session_state.pop("export_autostart", False) and bool(chosen)
                 if st.button(f"產生所選檔案（{len(chosen)} 個）", key="export_generate", type="primary", width="stretch",
                              disabled=not chosen) or autostart:
