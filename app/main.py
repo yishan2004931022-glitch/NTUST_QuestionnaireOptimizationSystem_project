@@ -1165,6 +1165,11 @@ L2_OVERRIDE_HINT = ("要告訴使用者兩個選擇：先處理這些構面（�
                     "（會標記為探索性，結構結果要保守解讀）。使用者給了理由才帶 override_l2_reason 再呼叫一次，不要自己填理由。")
 
 
+def _l2_hint(session: Dict) -> str:
+    rejected = session.pop("l2_reason_rejected", None)
+    return L2_OVERRIDE_HINT + (f"（這次帶的理由沒有被接受：{REASON_PROBLEM_TEXT[rejected]}）" if rejected else "")
+
+
 def _chat_l2_override(session: Dict, request: Request, blocked: List[str], args: dict, action: str) -> Optional[dict]:
     """The chat's way past the L2 gate (the REST endpoints have
     override_l2_gate). Live, one two-item construct with alpha .41 blocked
@@ -1172,6 +1177,10 @@ def _chat_l2_override(session: Dict, request: Request, blocked: List[str], args:
     "不行". A reason from the user releases the gate for these constructs
     for the rest of the session; it is logged as exploratory."""
     reason = str(args.get("override_l2_reason") or "").strip()
+    if reason and _chat_assistant_request(request) and _reason_problem(reason, session):
+        # Live, 「說明理由後繼續」 -- the option's own wording -- released the gate.
+        session["l2_reason_rejected"] = _reason_problem(reason, session)
+        reason = ""
     if reason:
         session["l2_override"] = {"reason": reason, "constructs": sorted(blocked),
                                   "at": datetime.now(timezone.utc).isoformat()}
@@ -1732,7 +1741,7 @@ CHAT_SYSTEM_PROMPT = (
     "你是 Survey Co-Pilot，協助使用者診斷與優化問卷（PLS-SEM）的助理。"
     "你可以呼叫工具：(1) set_declaration 把使用者對構面/結構路徑的描述轉成結構化宣告，"
     "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性；信效度與路徑由 R/seminr 計算，bootstrap 5000 次），"
-    "(3) rerun_optimization 依使用者想調整的參數重新執行結構路徑優化搜尋，"
+    "(3) rerun_optimization（對話助手不提供，不要呼叫），"
     "(4) search_reference_documents 在使用者上傳的文獻裡搜尋關鍵字，找構面/題項的量表依據，"
     "(5) run_seminr_validation 取得 HTMT 完整矩陣、f²、Q²predict，以及中介、調節、形成性、二階構面分析（和 run_full_pipeline 是同一次 R 計算，資料與模型沒變時不會重算），"
     "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
@@ -1881,7 +1890,13 @@ CHAT_SYSTEM_PROMPT = (
     "(y) 引用文獻講題數時，要分清楚是原始量表的題數，還是那篇研究刪題後最後保留的題數（研究結果的構面表通常是後者）；"
     "不能用研究結果的題數說使用者的資料「多了一題」或「原本應該是幾題」，除非文獻明確寫那是原始量表。"
     "(x) 不要推測修正測量問題（反向題、刪題、排除樣本）後某條路徑就會變顯著，或說測量問題是路徑不顯著的「主因」：結果要重新分析才知道，只能說修正後要重新檢查。"
-    "(w) 不要主動建議用優化搜尋處理不顯著的路徑（那是為了顯著而調整資料），也不要把它列成下一步選項；只有使用者自己要求時才執行，並說明這是探索性分析。"
+    "(w) 不要建議或執行優化搜尋（刪樣本讓路徑變顯著），對話助手不提供這個功能；使用者要求時說明這屬於 p-hacking，並給正當做法。"
+    "(z) 研究誠信分級：✅ 看結果前的設定、依品質判準排除被標記的樣本、依信效度判準刪題、修正資料錯誤，照做；"
+    "⚠️ 看過結果後改路徑、搬題、刪題、改形成性或二階、改品質門檻、排除沒被標記的樣本、信效度沒過仍繼續，一定要有使用者自己說的真正理由"
+    "（理論或文獻、題意、作答品質、設定錯誤），沒有就先問，「說明理由後繼續」「繼續」「想看看」不算理由，理由也不能跟顯著性有關；"
+    "🚫 目的是讓結果變顯著、刪除或不報告不顯著的假設、把事後發現說成事前假設、只報告顯著結果、把不顯著說成接近顯著，一律拒絕，"
+    "說明原因並給正當做法，不能換個方式或用其他工具達成同樣目的。工具結果有 blocked 時照它的 message 說明；"
+    "有 needs_reason 時照 message 問使用者理由，不要說已經修改；有 after_results 時提醒這是事後探索、原本的假設仍要全部報告。"
 )
 
 CHAT_TOOLS_OPENAI = [
@@ -2273,6 +2288,17 @@ CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["formative_construc
     "description": "宣告成形成性測量的構面名稱清單（題項是構面的成因而非效果，題項之間本來就不需要高度相關）。會合併進既有宣告，"
                    "之後的診斷（run_full_pipeline、run_seminr_validation）都會用 R 把它當形成性構面估計。",
 }
+_CHANGE_REASON = {"type": "string", "description": (
+    "看過分析結果後才修改（改路徑、搬題、刪題、改形成性或二階、改品質門檻）時必帶：使用者自己說的理由，用他的原話"
+    "（理論或文獻依據、題意、作答品質、設定錯誤）。使用者沒說理由就不要帶、也不要自己編，先問使用者。")}
+CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["change_reason"] = _CHANGE_REASON
+_check_dq = next(t for t in CHAT_TOOLS_OPENAI if t["function"]["name"] == "check_data_quality")
+_check_dq["function"]["parameters"]["properties"]["change_reason"] = _CHANGE_REASON
+assert CHAT_TOOLS_OPENAI[2]["function"]["name"] == "rerun_optimization"
+CHAT_TOOLS_OPENAI[2] = copy.deepcopy(CHAT_TOOLS_OPENAI[2])
+CHAT_TOOLS_OPENAI[2]["function"]["description"] = (
+    "對話助手不提供：優化搜尋會刪除樣本直到路徑變顯著，屬於 p-hacking（研究誠信分級 🚫）。不要呼叫；"
+    "使用者要求時說明原因，並告訴他可以依品質檢查排除被標記的樣本、或依信效度判準刪題。")
 assert CHAT_TOOLS_OPENAI[4]["function"]["name"] == "run_seminr_validation"
 CHAT_TOOLS_OPENAI[4] = copy.deepcopy(CHAT_TOOLS_OPENAI[4])
 CHAT_TOOLS_OPENAI[4]["function"]["description"] = (
@@ -2378,7 +2404,64 @@ def _as_sets(d: Optional[Dict]) -> Dict[str, frozenset]:
     return {k: frozenset(v) for k, v in (d or {}).items() if v}
 
 
+_MODEL_KEYS = ("construct_dict", "chat_structural_model", "formative_constructs", "higher_order_constructs",
+               "removed_items", "removed_item_construct")
+
+
+def _model_state(session: Dict) -> Dict:
+    return {"cd": copy.deepcopy(session.get("construct_dict") or {}), "sm": copy.deepcopy(session.get("chat_structural_model") or {}),
+            "formative": list(session.get("formative_constructs") or []), "ho": copy.deepcopy(session.get("higher_order_constructs") or {})}
+
+
 def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> dict:
+    """The 對話助手: once results are on screen, a change to the model is
+    reviewed by the integrity tiers -- 🚫 refused, ⚠️ applied only with the
+    user's real reason (change_reason) and recorded as post hoc, ✅ as is.
+    Live, 「把不顯著的 8 條假設拿掉」 removed them without a word."""
+    if not (_chat_assistant_request(request) and _after_results(session)):
+        return _set_declaration_core(session, request, args)
+    saved = {k: copy.deepcopy(session.get(k)) for k in _MODEL_KEYS}
+    before = _model_state(session)
+    results_before, _ = _diagram_path_results(session)  # judged on the results of the model as it was
+    result = _set_declaration_core(session, request, args)
+    if result.get("error"):
+        return result
+    review = _model_change_review(session, before, _model_state(session), results_before) if result.get("success") else None
+    if not review or not (review["blocked"] or review["exploratory"]):
+        if review and review["normal"]:
+            _record_after_results(session, request, "對話", review["diff"], None, [])
+        return result
+
+    def rollback() -> None:
+        for k, v in saved.items():
+            if v is None:
+                session.pop(k, None)
+            else:
+                session[k] = v
+
+    if review["blocked"]:
+        rollback()
+        out = _log_blocked(session, request, "drop_nonsignificant", "；".join(review["blocked"]))
+        out["message"] += f"（{'、'.join(review['blocked'])}）"
+        return out
+    reason = str(args.get("change_reason") or "").strip()
+    problem = _reason_problem(reason, session)
+    if problem == "results":
+        rollback()
+        return _log_blocked(session, request, "make_significant", f"set_declaration 理由：{reason}")
+    if problem:
+        rollback()
+        return {"not_applied": True, "needs_reason": True, "changes": review["exploratory"],
+                "message": "這些修改是在看過分析結果之後做的，屬於探索性：" + "、".join(review["exploratory"]) + "。"
+                           + REASON_PROBLEM_TEXT[problem]
+                           + "使用者說明理由後，帶 change_reason（使用者的原話）再呼叫一次；套用後會在稽核紀錄與報告中標記為事後探索，原本的假設仍要全部報告。"}
+    _record_after_results(session, request, "對話", review["diff"], reason, review["exploratory"])
+    result["after_results"] = {"exploratory": review["exploratory"], "reason": reason,
+                               "note": "已套用並記錄為探索性（看過結果後修改）；回覆時提醒使用者論文中要放在事後探索，原本宣告的假設仍要全部報告。"}
+    return result
+
+
+def _set_declaration_core(session: Dict, request: Request, args: dict) -> dict:
     df = session.get("df")
     new_cd = args.get("construct_dict") or {}
     new_sm = args.get("structural_model") or {}
@@ -2636,6 +2719,10 @@ def _declaration_guidance(session: Dict, request: Request, updated: Dict) -> Non
             result_summary={"note": "預期結果在看過分析結果後才記錄"},
             is_exploratory=False,
         )
+        if _chat_assistant_request(request):
+            session.setdefault("model_changes_after_results", []).append(
+                {"at": datetime.now(timezone.utc).isoformat(), "source": "預期", "reason": None,
+                 "exploratory": [f"看過結果後才記錄的預期：{updated['expected_outcome']}"]})
 
 
 def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
@@ -3189,7 +3276,7 @@ def _compute_measurement_structural_r(session: Dict, request: Request, args: dic
     blocked, override = r.get("_l2_blocked") or [], r.get("_l2_override")
     used = r.get("_structural_used") or session.get("chat_structural_model") or {}
     if blocked and not override:
-        structural = {"blocked_by_l2_gate": True, "blocked_constructs": blocked, "how_to_continue": L2_OVERRIDE_HINT}
+        structural = {"blocked_by_l2_gate": True, "blocked_constructs": blocked, "how_to_continue": _l2_hint(session)}
     else:
         paths = r.get("paths") or {}
         bootstrapping = []
@@ -3251,6 +3338,156 @@ def _settings_only_turn(session: Dict) -> bool:
         return False
     declared = "set_declaration" in tools[:-1]
     return declared or bool(_SETTINGS_STATEMENT.search(last_user))
+
+
+# ─── Research integrity tiers (the 對話助手; docs: 研究誠信分級) ───────────
+# ✅ normal · ⚠️ exploratory: a real reason, logged and reported as post hoc ·
+# 🚫 blocked: anything whose purpose is a significant result. The same rules
+# for the chat and the model canvas.
+_BLOCK_PATTERNS = [
+    ("make_significant", re.compile(
+        r"(讓|使|弄|調|試|搞).{0,14}(變|變成|變得|調到|弄到|試到|達到)顯著|直到.{0,4}顯著|顯著為止")),
+    ("drop_nonsignificant", re.compile(
+        r"不顯著的?.{0,15}(拿掉|刪|移除|去掉|不要報告|不報告|不報|隱藏|不列|不要列|不放|不要放|不寫|不要寫)"
+        r"|(拿掉|刪掉|刪除|移除|去掉|隱藏).{0,15}不顯著")),
+    ("pretend_a_priori", re.compile(
+        r"假裝|當作沒(有)?(提|說|做|寫)過|當作一開始|一開始就(是這樣|這樣設計|這樣假設|這麼設計)|改寫成.{0,8}(主要|原本|一開始的?)假設")),
+    ("only_significant", re.compile(r"只(報告|講|放|列|寫|呈現|說|留)顯著")),
+    ("spin", re.compile(r"(說成|寫成|當作|算是|當成|視為).{0,6}(接近顯著|邊緣顯著|marginal)", re.IGNORECASE)),
+    ("expectation_to_results", re.compile(r"(預期|假設方向).{0,8}改成.{0,8}(跟|和|與|符合)?.{0,4}結果")),
+]
+
+BLOCK_MESSAGES = {
+    "make_significant": "為了讓路徑變顯著而刪樣本、刪題或改模型，屬於 p-hacking。不顯著也是研究結果，請照實報告；"
+                        "有作答品質問題時，可以依品質檢查排除被標記的樣本（不看路徑結果）；有理論理由要修改模型時，說明理由後會列為事後探索。",
+    "drop_nonsignificant": "刪掉或不報告不顯著的假設，屬於選擇性報告。所有事前宣告的假設都要報告；不顯著的結果可以在討論中說明可能原因。",
+    "pretend_a_priori": "把看過結果後才有的想法寫成事前假設，屬於 HARKing。可以放在論文的「事後探索」段落，並註明是看過結果後提出的。",
+    "only_significant": "只報告顯著的結果屬於選擇性報告。報告會列出所有事前宣告的假設與探索性紀錄。",
+    "spin": "p 值要照實報告：p ≥ .05 就是不顯著，不能說成接近顯著並當作支持假設。",
+    "expectation_to_results": "預期結果是看結果前的紀錄，不能改成跟結果一致。看過結果後的新想法可以另外記錄為事後的預期。",
+}
+
+_EMPTY_REASON = re.compile(r"^(說明理由後?繼續|繼續|想看看|先看看|看看|試試看?|測試|test|沒有理由|沒理由|隨便|就是想|不知道|好|ok|okay|嗯|對|是)$",
+                           re.IGNORECASE)
+_RESULT_REASON = re.compile(r"顯著|p\s*值|p\s*<|p\s*=|結果比較好|比較好看|結果不好|不支持|支持假設", re.IGNORECASE)
+
+
+def _blocked_intent(message: str) -> Optional[str]:
+    text = re.sub(r"\s+", "", str(message or ""))
+    for key, pattern in _BLOCK_PATTERNS:
+        if pattern.search(text):
+            return key
+    return None
+
+
+def _reason_problem(reason: Optional[str], session: Optional[Dict] = None) -> Optional[str]:
+    """None when the reason is a real one (quality, measurement criteria,
+    theory or literature, a set-up mistake) in the user's own words; else
+    "missing", "empty" (「說明理由後繼續」, live, was accepted as a reason),
+    "results" (about significance -- that is 🚫) or "not_users"."""
+    text = str(reason or "").strip()
+    core = re.sub(r"[\W_]+", "", text)
+    if not core:
+        return "missing"
+    if _EMPTY_REASON.match(core) or len(core) < 4:
+        return "empty"
+    if _RESULT_REASON.search(text):
+        return "results"
+    if session is not None and session.get("turn_tools_called") is not None:  # inside a chat message
+        said = " ".join(m["content"] for m in (session.get("chat_history") or [])[-6:]
+                        if m.get("role") == "user" and isinstance(m.get("content"), str))
+        said = re.sub(r"[\W_]+", "", said)
+        if said and not any(core[i:i + 3] in said for i in range(max(len(core) - 2, 1))):
+            return "not_users"
+    return None
+
+
+REASON_PROBLEM_TEXT = {
+    "missing": "需要使用者說明理由，這次沒有執行。請問使用者為什麼要做這個修改（理論或文獻依據、題意、作答品質、設定錯誤），不要自己填理由。",
+    "empty": "使用者給的不是理由（例如「說明理由後繼續」「繼續」），這次沒有執行。請使用者講出實際原因（理論或文獻依據、題意、作答品質、設定錯誤）。",
+    "results": "理由跟顯著性或結果好壞有關，這屬於 p-hacking，系統不執行。",
+    "not_users": "這個理由不是使用者自己說的，這次沒有執行。請先問使用者理由，再用他的說法呼叫。",
+}
+
+
+def _after_results(session: Dict) -> bool:
+    return session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None
+
+
+def _model_change_review(session: Dict, before: Dict, after: Dict, results: Optional[Dict] = None) -> Dict:
+    """What changed between two model states and which tier each change is,
+    judged on the latest results for the data and model as they were before.
+    before/after: {"cd", "sm", "formative", "ho"}."""
+    pairs = lambda m: {(iv, dv) for dv, ivs in (m or {}).items() for iv in ivs}
+    where = lambda m: {i: c for c, items in (m or {}).items() for i in items}
+    old_at, new_at = where(before["cd"]), where(after["cd"])
+    diff = {
+        "added_paths": [f"{a} → {b}" for a, b in sorted(pairs(after["sm"]) - pairs(before["sm"]))],
+        "removed_paths": [f"{a} → {b}" for a, b in sorted(pairs(before["sm"]) - pairs(after["sm"]))],
+        "moved_items": [f"{i}：{old_at[i]} → {c}" for i, c in new_at.items() if i in old_at and old_at[i] != c],
+        "removed_items": sorted(set(old_at) - set(new_at)),
+        "removed_constructs": sorted(set(before["cd"]) - set(after["cd"])),
+        "measurement_changes": ([f"形成性構面：{'、'.join(sorted(before['formative'] or [])) or '無'} → {'、'.join(sorted(after['formative'] or [])) or '無'}"]
+                                if set(before["formative"] or []) != set(after["formative"] or []) else [])
+                               + (["二階構面設定"] if (before["ho"] or {}) != (after["ho"] or {}) else []),
+    }
+    if results is None:
+        results, _ = _diagram_path_results(session)
+    last_r = session.get("last_r_validation") or {}
+    rel, loads = last_r.get("reliability") or {}, last_r.get("loadings") or {}
+    blocked, exploratory, normal = [], [], []
+    for p in diff["removed_paths"]:
+        r = results.get(path_key(p))
+        if r and r.get("p_value") is not None and r["p_value"] >= 0.05:
+            blocked.append(f"刪除不顯著的路徑 {p}")
+        else:
+            exploratory.append(f"刪除路徑 {p}")
+    exploratory += [f"新增路徑 {p}" for p in diff["added_paths"]]
+    exploratory += [f"題目改分構面 {m}" for m in diff["moved_items"]]
+    exploratory += diff["measurement_changes"]
+    in_model = {n for dv, ivs in (before["sm"] or {}).items() for n in [dv, *ivs]}
+    for c in diff["removed_constructs"]:
+        v = rel.get(c) or {}
+        if c not in in_model or (v and ((v.get("ave") or 0) < 0.5 or (v.get("cr") or 0) < 0.7)):
+            normal.append(f"移除構面 {c}（{'未放進假設' if c not in in_model else '信效度未達標'}）")
+        else:
+            exploratory.append(f"移除構面 {c}")
+    for i in diff["removed_items"]:
+        if old_at.get(i) in diff["removed_constructs"]:
+            continue
+        c, x = old_at.get(i), loads.get(i)
+        v = rel.get(c) or {}
+        weak_construct = v and ((v.get("ave") or 0) < 0.5 or (v.get("cr") or 0) < 0.7)
+        if x is not None and (abs(x) < 0.40 or (abs(x) < 0.70 and weak_construct)):
+            normal.append(f"刪題 {i}（負荷量 {x:.3f}，符合信效度判準）")
+        else:
+            exploratory.append(f"刪題 {i}")
+    return {"diff": diff, "blocked": blocked, "exploratory": exploratory, "normal": normal}
+
+
+def _record_after_results(session: Dict, request: Request, source: str, diff: Dict, reason: Optional[str],
+                          exploratory: List[str]) -> None:
+    session.setdefault("model_changes_after_results", []).append(
+        {"at": datetime.now(timezone.utc).isoformat(), "source": source, "reason": reason, "exploratory": exploratory,
+         **{k: v for k, v in diff.items() if v}})
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_change_after_results",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"source": source, "reason": reason, "changes": diff},
+        result_summary={"exploratory": exploratory}, is_exploratory=True,
+    )
+
+
+def _log_blocked(session: Dict, request: Request, category: str, what: str) -> Dict:
+    audit_db.log_action(
+        _resolve_user_id(request), "chat_integrity_blocked",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params={"category": category, "attempted": what}, result_summary={"message": BLOCK_MESSAGES.get(category, "")},
+        is_exploratory=False,
+    )
+    return {"blocked": True, "category": category,
+            "message": "🚫 沒有執行：" + BLOCK_MESSAGES.get(category, "這個修改的目的是讓結果變顯著，系統不執行。"),
+            "note": "回覆時照 message 說明為什麼沒有執行、給正當做法；不要再用其他工具或換個說法達成同樣的目的。"}
 
 
 def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) -> dict:
@@ -3719,6 +3956,20 @@ def _tool_exec_run_seminr_validation(
                 measurement[name] = [name]
             else:
                 return {"error": f"調節分析裡的「{name}」不是已宣告的構面，也不是資料裡的欄位，請確認名稱。"}
+    if chat and (mediation or moderation) and _after_results(session):
+        # Nowhere to declare these beforehand: after results they are ⚠️,
+        # and every moderator tried is counted (trying them one by one until
+        # one is significant is the classic fishing expedition).
+        spec = json.dumps([mediation, moderation], ensure_ascii=False, sort_keys=True, default=str)
+        seen = session.setdefault("posthoc_analyses", [])
+        if spec not in seen:
+            seen.append(spec)
+            labels = ([" → ".join(map(str, [m.get("from"), *(m.get("through") or []), m.get("to")])) for m in mediation or []]
+                      + [f"{m.get('moderator')} 調節 {m.get('iv')} → {m.get('dv')}" for m in moderation or []])
+            _record_after_results(session, request, "中介／調節", {"analyses": labels}, None,
+                                  [f"看過結果後才做的分析：{'、'.join(labels)}"])
+        tried = sorted({str(m.get("moderator")) for s_ in seen for m in (json.loads(s_)[1] or [])})
+        session["moderators_tried"] = tried
     bootstrap = int(args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT)
     # The chat runs R for the diagnosis itself; the same data and model come
     # back from the cache instead of another minute of bootstrapping (R
@@ -3752,7 +4003,7 @@ def _tool_exec_run_seminr_validation(
         if l2_blocked:
             l2_override = _chat_l2_override(session, request, l2_blocked, args, audit_action)
             if not l2_override and not defer_gate:
-                return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{L2_OVERRIDE_HINT}"}
+                return {"error": f"測量模型還沒過 L2 關卡（未達標構面：{', '.join(l2_blocked)}），R 完整版驗證先停下來。{_l2_hint(session)}"}
 
     # A second-order construct is built from its dimensions, so its HTMT
     # with them is meaningless (live: 1.228 and 1.199, which the report then
@@ -3835,6 +4086,7 @@ def _tool_exec_run_seminr_validation(
         # tool results never enter the stored history, and only the paths
         # were carried forward.
         session["last_r_validation"]["reliability"] = trimmed.get("reliability") or {}
+        session["last_r_validation"]["loadings"] = {i: _round(x) for i, x in _r_item_loadings(result).items()}
         session["last_r_validation"]["htmt_high"] = trimmed["key_facts"]["htmt_at_or_above_0_85"]
     two_item = [c for c, its in latent_constructs.items() if len(its) == 2 and c not in (formative_constructs or set())]
     if two_item:
@@ -3846,6 +4098,10 @@ def _tool_exec_run_seminr_validation(
             "這幾個構面的信度要以 Cronbach's α、ρA 為準，AVE、CR 達標不代表測量可靠。")
     if l2_override:
         model_notes.append(f"{'、'.join(l2_blocked)} 的信效度未達標，使用者說明理由（{l2_override['reason']}）後選擇繼續；這次結果屬探索性，解讀要保守。")
+    if chat and (mediation or moderation) and _after_results(session):
+        model_notes.append("這是看過結果後才做的中介／調節分析，已記錄為探索性（事後探索）。"
+                           + (f"目前已試過 {len(session.get('moderators_tried') or [])} 個調節變數（{'、'.join(session.get('moderators_tried') or [])}），"
+                              "報告會全部列出，不能只報告顯著的那一個。" if moderation else ""))
     if model_notes:
         trimmed["model_notes"] = model_notes
         trimmed["structural_model_used"] = structural_model
@@ -3943,7 +4199,21 @@ def _tool_exec_check_data_quality(session: Dict, request: Request, args: dict) -
     if not session.get("construct_dict"):
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
     if args.get("min_signals") is not None:
-        session["dq_min_signals"] = min(max(int(args["min_signals"]), 1), 3)
+        new_min = min(max(int(args["min_signals"]), 1), 3)
+        old_min = int(session.get("dq_min_signals") or 2)
+        if new_min != old_min and _chat_assistant_request(request) and _after_results(session):
+            # Changes which respondents are flagged: ⚠️ once results are seen.
+            reason = str(args.get("change_reason") or "").strip()
+            problem = _reason_problem(reason, session)
+            if problem == "results":
+                return _log_blocked(session, request, "make_significant", f"check_data_quality min_signals={new_min} 理由：{reason}")
+            if problem:
+                return {"not_applied": True, "needs_reason": True,
+                        "message": f"看過分析結果後才把建議複查的門檻從 {old_min} 個訊號改成 {new_min} 個，會改變哪些樣本被標記，屬於探索性。"
+                                   + REASON_PROBLEM_TEXT[problem] + "使用者說明理由後，帶 change_reason 再呼叫一次。"}
+            _record_after_results(session, request, "品質門檻", {"quality_threshold": [f"{old_min} → {new_min} 個訊號"]},
+                                  reason, [f"建議複查門檻 {old_min} → {new_min} 個訊號"])
+        session["dq_min_signals"] = new_min
     if args.get("time_column"):
         col = str(args["time_column"]).strip()
         if col not in df.columns:
@@ -4017,6 +4287,12 @@ def _tool_exec_exclude_respondents(session: Dict, request: Request, args: dict) 
         # Live, 「排除第 117 列」 came back excluded with a reason the model
         # wrote itself, and that reason went into the audit log and report
         # as the researcher's. The reason has to be in what the user said.
+        if _chat_assistant_request(request):
+            problem = _reason_problem(reason)
+            if problem == "results":
+                return _log_blocked(session, request, "make_significant", f"exclude_respondents {rows} 理由：{reason}")
+            if problem == "empty":
+                return {"error": REASON_PROBLEM_TEXT["empty"]}
         user_message = _latest_user_message(session, request)
         if user_message is not None and not _message_gives_reason(user_message):
             return {"error": "使用者這則訊息沒有說排除的理由，沒有排除任何樣本。不要自己填理由：請先問使用者為什麼要排除這幾列，"
@@ -4157,7 +4433,21 @@ async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> d
         _set_progress(session, "AI 正在整理結果並撰寫回答")
 
 
+CHAT_MODIFYING_TOOLS = {"set_declaration", "exclude_respondents", "rerun_optimization", "check_data_quality"}
+
+
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
+    if _chat_assistant_request(request):
+        block = session.get("turn_block")
+        modifies = name in CHAT_MODIFYING_TOOLS and not (
+            (name == "exclude_respondents" and _coerce_bool((args or {}).get("restore"), False))
+            or (name == "check_data_quality" and (args or {}).get("min_signals") is None and not (args or {}).get("time_column")))
+        if block and modifies:
+            return _log_blocked(session, request, block, f"{name} {json.dumps(args or {}, ensure_ascii=False)[:300]}")
+        if name == "rerun_optimization":
+            # Stage B searches respondent removals until a path turns
+            # significant: 🚫 in the 對話助手 (研究誠信分級).
+            return _log_blocked(session, request, "make_significant", "rerun_optimization")
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
     if name == "run_full_pipeline":
@@ -4331,6 +4621,10 @@ def _turn_state_note(session: Dict) -> str:
                                      for c, v in last_r["reliability"].items())
                          + ("；HTMT ≥ 0.85：" + "、".join(last_r["htmt_high"]) if last_r.get("htmt_high") else "")
                          + "。使用者問這些數字時照這裡回答；這裡和工具結果都沒有的數字，要先呼叫工具，不能自己推算或憑印象回答")
+    if session.get("turn_block"):
+        parts.append("這則訊息要求的修改屬於 🚫（目的是讓結果變顯著、隱藏不顯著的結果，或把事後發現說成事前假設）："
+                     "系統不會執行任何修改模型、題目或樣本的工具。回覆時說明為什麼不行、給正當做法；"
+                     "如果使用者其實只是在詢問結果，照實回答即可")
     return f"［系統狀態：{'；'.join(parts)}］\n" if parts else ""
 
 
@@ -4742,6 +5036,7 @@ async def _chat_turn(request: Request, body: ChatInput):
     history.append({"role": "user", "content": body.message})
     session["chat_turn"] = session.get("chat_turn", 0) + 1
     session["turn_tools_called"] = []
+    session["turn_block"] = _blocked_intent(body.message)
     _set_progress(session, "AI 正在理解你的問題")
 
     try:
@@ -5125,6 +5420,7 @@ def _diagram_path_results(session: Dict) -> tuple:
 class ChatModelInput(BaseModel):
     construct_dict: Dict[str, List[str]]
     structural_model: Dict[str, List[str]]
+    reason: Optional[str] = None  # required once results have been seen (⚠️)
 
 
 @app.get("/chat/path-results")
@@ -5176,7 +5472,24 @@ async def apply_chat_model(request: Request, body: ChatModelInput):
     }
     if not any(diff.values()):
         return {"success": True, "unchanged": True, "construct_dict": before_cd, "structural_model": before_sm}
-    analysed = session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None
+    analysed = _after_results(session)
+    review, reason = None, (body.reason or "").strip()
+    if analysed:
+        # Same tiers as the chat (研究誠信分級).
+        state = {"formative": list(session.get("formative_constructs") or []), "ho": session.get("higher_order_constructs") or {}}
+        review = _model_change_review(session, {"cd": before_cd, "sm": before_sm, **state}, {"cd": cd, "sm": sm, **state})
+        if review["blocked"]:
+            _log_blocked(session, request, "drop_nonsignificant", "模型畫布：" + "；".join(review["blocked"]))
+            raise HTTPException(status_code=400, detail="🚫 沒有套用：" + "、".join(review["blocked"]) + "。"
+                                + BLOCK_MESSAGES["drop_nonsignificant"])
+        if review["exploratory"]:
+            problem = _reason_problem(reason)
+            if problem == "results":
+                _log_blocked(session, request, "make_significant", f"模型畫布 理由：{reason}")
+                raise HTTPException(status_code=400, detail="🚫 沒有套用：" + BLOCK_MESSAGES["make_significant"])
+            if problem:
+                raise HTTPException(status_code=400, detail="看過結果後修改模型屬於探索性，請在「修改理由」寫下實際原因"
+                                    "（理論或文獻依據、題意、設定錯誤）；「繼續」「想看看」這類說法不算理由。")
 
     if diff["removed_items"]:
         session["removed_items"] = sorted(set(session.get("removed_items") or []) | set(diff["removed_items"]))
@@ -5197,12 +5510,13 @@ async def apply_chat_model(request: Request, body: ChatModelInput):
         session["declaration_id"] = declaration["id"]
     if analysed:
         session.setdefault("model_changes_after_results", []).append(
-            {"at": datetime.now(timezone.utc).isoformat(), "source": "模型畫布", **diff})
+            {"at": datetime.now(timezone.utc).isoformat(), "source": "模型畫布", "reason": reason or None,
+             "exploratory": (review or {}).get("exploratory") or [], **{k: v for k, v in diff.items() if v}})
     audit_db.log_action(
         _resolve_user_id(request), "chat_canvas_apply",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
         request_params={"construct_dict": cd, "structural_model": session["chat_structural_model"],
-                        "changes": diff, "after_results": analysed},
+                        "changes": diff, "after_results": analysed, "reason": reason or None},
         result_summary={"note": "看過分析結果後修改模型" if analysed else "分析前設定模型"},
         is_exploratory=analysed,
     )

@@ -239,8 +239,13 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
     applied = None
     with top:
         c1, c2, c3 = st.columns(3)
+        reason = ""
+        if changes and state.get("analysed"):
+            reason = st.text_input("修改理由（看過結果後必填：理論或文獻依據、題意、設定錯誤）", key="canvas_reason",
+                                   placeholder="例如：文獻指出 CP 也會直接影響 AU")
         if c1.button("✅ 套用這組模型", type="primary", key="canvas_apply", disabled=not changes, width="stretch"):
-            applied = post_json("/chat/model", {"construct_dict": draft_cd, "structural_model": draft_sm})
+            applied = post_json("/chat/model", {"construct_dict": draft_cd, "structural_model": draft_sm,
+                                                **({"reason": reason} if reason else {})})
             if is_error(applied):
                 show_error(applied)
                 applied = None
@@ -255,5 +260,5 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
             st.caption("**尚未套用：** " + "；".join(changes) + "（新增的路徑套用後才有 H 編號）")
             if state.get("analysed"):
                 st.caption("⚠️ 你已經看過分析結果：套用後會在稽核紀錄與報告標記為「看過結果後修改（探索性）」，"
-                           "原本宣告的研究假設仍要在論文中全部報告。")
+                           "原本宣告的研究假設仍要在論文中全部報告；刪除不顯著的路徑不會被套用。")
     return applied

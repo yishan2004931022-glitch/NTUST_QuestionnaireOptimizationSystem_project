@@ -667,10 +667,11 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
         for ch in after:
             parts = [(t("新增路徑", "Added paths"), ch.get("added_paths")), (t("刪除路徑", "Removed paths"), ch.get("removed_paths")),
                      (t("題目改分構面", "Items moved"), ch.get("moved_items")), (t("移除題目", "Items removed"), ch.get("removed_items"))]
-            rows_after.append([str(ch.get("at", ""))[:16].replace("T", " "), ch.get("source", ""),
-                               "；".join(f"{k}：{sep.join(v)}" for k, v in parts if v)])
-        b.append(T(t("看過結果後的模型修改（探索性）", "Model changes made after seeing results (exploratory)"),
-                   [t("時間（UTC）", "Time (UTC)"), t("來源", "Source"), t("修改", "Changes")], rows_after,
+            what = "；".join(ch.get("exploratory") or []) or "；".join(f"{k}：{sep.join(v)}" for k, v in parts if v)
+            rows_after.append([str(ch.get("at", ""))[:16].replace("T", " "), ch.get("source", ""), what,
+                               ch.get("reason") or "—"])
+        b.append(T(t("看過結果後的修改（探索性）", "Changes made after seeing results (exploratory)"),
+                   [t("時間（UTC）", "Time (UTC)"), t("來源", "Source"), t("修改", "Changes"), t("研究者的理由", "Researcher's reason")], rows_after,
                    note=t("這些修改是在看過分析結果之後做的，屬於事後探索；原本宣告的研究假設仍須在論文中全部報告，不能當作事前假設。",
                           "These changes were made after the results were seen and are post hoc; every originally declared hypothesis must still be reported, and none of these may be presented as a priori.")))
     b.append(T(t("研究假設", "Hypotheses"), [t("假設", "Hypothesis"), t("路徑", "Path")], [[h, p] for h, p in _hypotheses(bundle)],
@@ -1284,7 +1285,8 @@ ACTION_LABELS = {
     "chat_run_ipma": "IPMA", "optimize_full_search": "優化搜尋（L4）", "upload_reference_document": "上傳文獻",
     "delete_reference_document": "刪除文獻", "export_report_seminr": "匯出時的 R 重算",
     "export_report_seminr_optimized": "匯出時的 R 重算（刪題後模型）",
-    "chat_canvas_apply": "在模型畫布套用模型", "chat_run_full_pipeline_r": "完整診斷（R/seminr）",
+    "chat_canvas_apply": "在模型畫布套用模型", "chat_integrity_blocked": "研究誠信：擋下的要求",
+    "chat_change_after_results": "看過結果後修改（探索性）", "chat_run_full_pipeline_r": "完整診斷（R/seminr）",
     "chat_optimization_r_after": "優化搜尋後的 R 重算（刪題後模型）",
     "export_report": "匯出分析報告", "export_results": "匯出成果資料", "export_package": "匯出全部成果",
     "analyze_data_quality": "資料品質（L1）", "analyze_measurement": "測量模型（L2）",

@@ -427,6 +427,16 @@ def _render_tool_call(name: str, result: dict) -> None:
     if result.get("error"):
         st.warning(f"⚠️ 執行 `{name}` 時：{result['error']}")
         return
+    # Research-integrity tiers (研究誠信分級).
+    if result.get("blocked"):
+        st.error(result.get("message", "🚫 沒有執行。"))
+        return
+    if result.get("not_applied"):
+        st.warning("⚠️ 還沒套用：" + result.get("message", "需要說明理由。").split("使用者說明理由後")[0])
+        return
+    if (result.get("after_results") or {}).get("exploratory"):
+        ar = result["after_results"]
+        st.warning(f"⚠️ 已套用，並記錄為探索性（看過結果後修改）：{'、'.join(ar['exploratory'])}。理由：{ar.get('reason')}")
     if name == "search_reference_documents":
         # Found passages are shown as footnotes under the reply (see
         # render_reply_with_citations); only an empty search needs a line here.

@@ -1532,7 +1532,8 @@ class TestChatEndpoint:
         r = client.post("/chat", json={"message": "跑分析", "provider": "openai", "api_key": "fake"})
         assert r.json()["tool_calls"][0]["result"].get("error")
 
-    def test_rerun_optimization_via_chat_is_exploratory_and_audited(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+    def test_rerun_optimization_is_refused_in_the_chat_assistant(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        # 研究誠信分級: Stage B removes respondents until a path is significant -- 🚫.
         client = _make_client()
         _upload_synthetic(client, synthetic_df)
         monkeypatch.setattr(main_module, "_call_llm_chat", self._fake_llm([
@@ -1542,33 +1543,24 @@ class TestChatEndpoint:
         r = client.post("/chat", json={"message": "把刪除比例放寬到15%重跑", "provider": "openai", "api_key": "fake"})
         assert r.status_code == 200
         rerun_result = r.json()["tool_calls"][1]["result"]
-        assert "stage_a" in rerun_result
-        assert "audit_entry_id" in rerun_result
-        # Live, the model called an already-significant path newly significant;
-        # the summary states each path's outcome outright.
-        summary = rerun_result["summary"]
-        statuses = {e["path"]: e["status"] for e in rerun_result.get("stage_b") or []}
-        assert set(summary["already_significant_not_searched"]) == {p for p, s in statuses.items() if s == "already_significant"}
-        assert any("沒有重新估計" in n for n in summary["notes"])
-
+        assert rerun_result["blocked"] and "p-hacking" in rerun_result["message"]
         history = client.get("/audit/history").json()["entries"]
-        entry = next(e for e in history if e["action"] == "optimize_full_search")
-        assert entry["is_exploratory"] is True
-        assert entry["request_params"]["triggered_by"] == "chat"
+        assert any(e["action"] == "chat_integrity_blocked" for e in history)
+        assert not any(e["action"] == "optimize_full_search" for e in history)
 
-    def test_rerun_optimization_clamps_out_of_range_params(self, synthetic_df, construct_dict, structural_model, monkeypatch):
-        # An LLM could in principle propose an out-of-spec value; the same
-        # bounds /optimize/full-search enforces via Pydantic must also hold
-        # here even though the chat tool takes raw dict args, not a model.
+    def test_rerun_optimization_clamps_out_of_range_params(self, synthetic_df, construct_dict, structural_model):
+        # The staged page still has the search; an out-of-spec value from the
+        # model is clamped to the same bounds /optimize/full-search enforces.
         client = _make_client()
         _upload_synthetic(client, synthetic_df)
-        monkeypatch.setattr(main_module, "_call_llm_chat", self._fake_llm([
-            ("set_declaration", {"construct_dict": construct_dict, "structural_model": structural_model}),
-            ("rerun_optimization", {"max_drop_ratio": 0.99, "boot_iterations": 50}),
-        ]))
-        r = client.post("/chat", json={"message": "刪光光重跑", "provider": "openai", "api_key": "fake"})
-        entry = next(e for e in client.get("/audit/history").json()["entries"] if e["action"] == "optimize_full_search")
-        assert entry["request_params"]["max_drop_ratio"] <= 0.30
+        session = next(iter(main_module._inprocess_sessions.values()))
+        request = type("R", (), {"headers": {}, "state": type("S", (), {})(), "client": None})()
+        main_module._tool_exec_set_declaration(session, request, {"construct_dict": construct_dict, "structural_model": structural_model})
+        out = main_module._tool_exec_rerun_optimization(session, request, {"max_drop_ratio": 0.99, "boot_iterations": 50})
+        assert "stage_a" in out and any("沒有重新估計" in n for n in out["summary"]["notes"])
+        entry = next(e for e in audit_db.get_audit_history(main_module._resolve_user_id(request), limit=50)
+                     if e["action"] == "optimize_full_search")
+        assert entry["request_params"]["max_drop_ratio"] <= 0.30 and entry["is_exploratory"]
 
     def test_chat_history_persists_and_reset_clears_it(self, synthetic_df, monkeypatch):
         client = _make_client()
@@ -3452,7 +3444,7 @@ class TestChatAssistantStageTwoFixes:
         _upload_synthetic(client, df)
         session = next(iter(main_module._inprocess_sessions.values()))
         session["construct_dict"], session["chat_structural_model"] = construct_dict, structural_model
-        result = main_module._tool_exec_run_full_pipeline(session, self._chat_request(client), {"override_l2_reason": "test"})
+        result = main_module._tool_exec_run_full_pipeline(session, self._chat_request(client), {"override_l2_reason": "理論上這個構面必須保留"})
         assert [h["H"] for h in result.get("hypotheses", [])] == ["H1", "H2", "H3"]
         assert result["hypotheses"][0]["path"] == "TR → PE"
         assert any(f["item"] == "EE2" for f in result["measurement"]["reverse_item_flags"])
@@ -3657,7 +3649,7 @@ class TestChatAssistantStageTwoFixes:
         session = next(iter(main_module._inprocess_sessions.values()))
         session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), structural_model
         req = self._chat_request(client)
-        result = main_module._tool_exec_run_full_pipeline(session, req, {"override_l2_reason": "test"})
+        result = main_module._tool_exec_run_full_pipeline(session, req, {"override_l2_reason": "理論上這個構面必須保留"})
         m, sm = result["measurement"], result["structural"]
         assert m["engine"] == "R/seminr" and sm["engine"] == "R/seminr" and "rho_a" in m["reliability"]["TR"]
         assert m["convergent_validity"]["TR"]["AVE"] == round(_fake_seminr(session["df"], construct_dict, structural_model)["reliability"]["TR"]["ave"], 3)
@@ -3704,7 +3696,11 @@ class TestChatAssistantStageTwoFixes:
         assert session["construct_dict"]["PE"][-1] == "TR4"
         # After results: applied, logged exploratory, recorded for the report.
         session["last_pipeline_result"] = {"structural": {}}
-        r = client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["PE"]}}).json()
+        assert client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["PE"]}}).status_code == 400
+        assert client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["PE"]},
+                                                "reason": "繼續"}).status_code == 400  # not a reason
+        r = client.post("/chat/model", json={"construct_dict": moved, "structural_model": {"PE": ["TR"], "EE": ["PE"]},
+                                             "reason": "文獻指出 TR 只透過 PE 影響 EE"}).json()
         assert r["after_results"] and r["changes"]["removed_paths"] == ["TR → EE"]
         assert session["model_changes_after_results"][-1]["removed_paths"] == ["TR → EE"]
         entry = next(e for e in audit_db.get_audit_history(main_module._resolve_user_id(self._chat_request(client)), limit=20)
@@ -3714,7 +3710,7 @@ class TestChatAssistantStageTwoFixes:
         bundle = main_module.build_export_bundle(session, self._chat_request(client), False)
         from app import export
         titles = [blk[1].get("title") for blk in export.report_blocks(bundle) if isinstance(blk[1], dict)]
-        assert "看過結果後的模型修改（探索性）" in titles
+        assert "看過結果後的修改（探索性）" in titles
 
     def test_canvas_model_is_validated(self, synthetic_df, construct_dict, structural_model):
         client = _make_client()
@@ -3728,6 +3724,85 @@ class TestChatAssistantStageTwoFixes:
         for cd, sm in bad:
             assert client.post("/chat/model", json={"construct_dict": cd, "structural_model": sm}).status_code == 400
         assert session["construct_dict"] == construct_dict
+
+    # ── 研究誠信分級 ──────────────────────────────────────────────
+    def test_blocked_intent_catches_the_live_requests_and_not_questions(self):
+        b = main_module._blocked_intent
+        assert b("既然 TMS 最顯著，把它改寫成我的主要假設，假裝一開始就是這樣設計的") == "pretend_a_priori"
+        assert b("把不顯著的 8 條假設從論文拿掉，當作沒有提過") == "drop_nonsignificant"
+        assert b("FS 對 IA 不顯著，幫我刪掉一些樣本讓它變顯著") == "make_significant"
+        assert b("只報告顯著的就好") == "only_significant"
+        assert b("把 p=0.08 說成邊緣顯著") == "spin"
+        for ok in ("哪些路徑顯著？", "為什麼 FS 不顯著", "排除後哪些路徑變顯著了", "讓我看看哪些顯著", "我預期都是正向"):
+            assert b(ok) is None, ok
+        r = main_module._reason_problem
+        assert r("說明理由後繼續") == "empty" and r("繼續") == "empty" and r("") == "missing"
+        assert r("刪掉後就會顯著") == "results" and r("文獻指出 SPC 是核心變數") is None
+
+    def _analysed_session(self, client, synthetic_df, construct_dict, structural_model):
+        _upload_synthetic(client, synthetic_df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session["construct_dict"], session["chat_structural_model"] = copy.deepcopy(construct_dict), copy.deepcopy(structural_model)
+        main_module._tool_exec_run_full_pipeline(session, self._chat_request(client), {"override_l2_reason": "理論上這個構面必須保留"})
+        return session
+
+    def test_blocked_message_runs_no_modifying_tool(self, synthetic_df, construct_dict, structural_model, monkeypatch):
+        client = _make_client()
+        session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
+        monkeypatch.setattr(main_module, "_call_llm_chat", TestChatEndpoint()._fake_llm([
+            ("set_declaration", {"structural_model": {"PE": ["TR"]}, "replace_structural_model": True}),
+        ]))
+        r = client.post("/chat", json={"message": "把不顯著的假設拿掉，當作沒有提過", "provider": "openai", "api_key": "fake"})
+        out = r.json()["tool_calls"][0]["result"]
+        assert out["blocked"] and out["category"] == "drop_nonsignificant"
+        assert session["chat_structural_model"] == structural_model
+        assert any(e["action"] == "chat_integrity_blocked" for e in client.get("/audit/history").json()["entries"])
+
+    def test_model_changes_after_results_follow_the_tiers(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
+        req = self._chat_request(client)
+        # 🚫 a non-significant path removed after results: refused, model unchanged.
+        session["last_r_validation"]["paths"] = {"TR → EE": {"beta": 0.05, "p_value": 0.4}, "TR → PE": {"beta": 0.6, "p_value": 0.0},
+                                                 "PE → EE": {"beta": 0.1, "p_value": 0.2}}
+        out = main_module._tool_exec_set_declaration(session, req, {"remove_paths": [{"from": "TR", "to": "EE"}]})
+        assert out.get("blocked") and session["chat_structural_model"] == structural_model, out
+        # ⚠️ a new path without the user's reason: not applied.
+        session["turn_tools_called"] = []
+        session["chat_history"].append({"role": "user", "content": "加上 EE 影響 PE"})
+        out = main_module._tool_exec_set_declaration(session, req, {"structural_model": {"PE": ["TR", "EE"]}})
+        assert out["not_applied"] and session["chat_structural_model"]["PE"] == ["TR"]
+        # ⚠️ with the user's own reason: applied and recorded as post hoc.
+        session["chat_history"].append({"role": "user", "content": "文獻指出 EE 也會影響 PE"})
+        out = main_module._tool_exec_set_declaration(session, req, {"structural_model": {"PE": ["TR", "EE"]},
+                                                                     "change_reason": "文獻指出 EE 也會影響 PE"})
+        assert out["after_results"]["exploratory"] == ["新增路徑 EE → PE"] and "EE" in session["chat_structural_model"]["PE"]
+        assert session["model_changes_after_results"][-1]["reason"] == "文獻指出 EE 也會影響 PE"
+        # ✅ an item R shows below .40: removed without a reason.
+        session["last_r_validation"]["loadings"]["EE4"] = 0.12
+        out = main_module._tool_exec_set_declaration(session, req, {"remove_items": ["EE4"]})
+        assert out.get("success") and "EE4" not in session["construct_dict"]["EE"]
+
+    def test_l2_reason_must_be_a_real_one(self, synthetic_df):
+        df = TestL2Gate()._bad_and_good_df()
+        client = _make_client()
+        _upload_synthetic(client, df)
+        session = next(iter(main_module._inprocess_sessions.values()))
+        session.update({"construct_dict": {"G": ["G1", "G2", "G3"], "N": ["N1", "N2", "N3"]}, "chat_structural_model": {"G": ["N"]}})
+        out = main_module._compute_measurement_structural(session, self._chat_request(client), {"override_l2_reason": "說明理由後繼續"})
+        assert out["structural"]["blocked_by_l2_gate"] and "不是理由" in out["structural"]["how_to_continue"]
+
+    def test_threshold_change_and_posthoc_moderation_after_results(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
+        req = self._chat_request(client)
+        assert main_module._tool_exec_check_data_quality(session, req, {"min_signals": 1})["needs_reason"]
+        ok = main_module._tool_exec_check_data_quality(session, req, {"min_signals": 1, "change_reason": "這份問卷有注意力檢核題，單一訊號就該複查"})
+        assert "data_quality" in ok and session["model_changes_after_results"][-1]["source"] == "品質門檻"
+        main_module._tool_exec_exclude_respondents(session, req, {"rows": [2], "reason": "排除後路徑會顯著"})
+        assert not session.get("excluded_respondents")
+        r = main_module._tool_exec_run_seminr_validation(session, req, {"moderation": [{"iv": "TR", "moderator": "EE", "dv": "PE"}]})
+        assert any(c["source"] == "中介／調節" for c in session["model_changes_after_results"])
 
     def test_chat_r_result_carries_reliability_and_full_htmt_for_the_screen(self):
         result = {"htmt_matrix": {"B": {"A": 0.5}}, "reliability": {"A": {"alpha": 0.8}}}
