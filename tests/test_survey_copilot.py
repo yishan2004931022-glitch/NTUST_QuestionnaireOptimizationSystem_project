@@ -3763,8 +3763,8 @@ class TestChatAssistantStageTwoFixes:
         session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
         req = self._chat_request(client)
         # 🚫 a non-significant path removed after results: refused, model unchanged.
-        session["last_r_validation"]["paths"] = {"TR → EE": {"beta": 0.05, "p_value": 0.4}, "TR → PE": {"beta": 0.6, "p_value": 0.0},
-                                                 "PE → EE": {"beta": 0.1, "p_value": 0.2}}
+        main_module._remember_seen_paths(session, {"TR → EE": {"beta": 0.05, "p_value": 0.4}, "TR → PE": {"beta": 0.6, "p_value": 0.0},
+                                                   "PE → EE": {"beta": 0.1, "p_value": 0.2}})
         out = main_module._tool_exec_set_declaration(session, req, {"remove_paths": [{"from": "TR", "to": "EE"}]})
         assert out.get("blocked") and session["chat_structural_model"] == structural_model, out
         # ⚠️ a new path without the user's reason: not applied.
@@ -3782,6 +3782,27 @@ class TestChatAssistantStageTwoFixes:
         session["last_r_validation"]["loadings"]["EE4"] = 0.12
         out = main_module._tool_exec_set_declaration(session, req, {"remove_items": ["EE4"]})
         assert out.get("success") and "EE4" not in session["construct_dict"]["EE"]
+
+    def test_paths_are_only_added_and_seen_results_outlive_model_changes(self, synthetic_df, construct_dict, structural_model):
+        client = _make_client()
+        session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
+        req = self._chat_request(client)
+        main_module._remember_seen_paths(session, {"TR → EE": {"beta": 0.05, "p_value": 0.4}})
+        # 「加一條 PE 影響 TR」 sent as {"EE": ["PE"]}-style partial lists never drops a path.
+        session["turn_tools_called"] = []
+        session["chat_history"].append({"role": "user", "content": "文獻指出 EE 也會影響 PE，加這條"})
+        out = main_module._tool_exec_set_declaration(session, req, {"structural_model": {"PE": ["EE"]},
+                                                                     "change_reason": "文獻指出 EE 也會影響 PE"})
+        assert set(session["chat_structural_model"]["PE"]) == {"TR", "EE"}, out
+        assert out["after_results"]["exploratory"] == ["新增路徑 EE → PE"]
+        # The model changed, but TR → EE was seen non-significant: the canvas still refuses to drop it.
+        cd = session["construct_dict"]
+        r = client.post("/chat/model", json={"construct_dict": cd, "structural_model": {"PE": ["TR", "EE"], "EE": ["PE"]},
+                                             "reason": "文獻指出 TR 只透過 PE 影響 EE"})
+        assert r.status_code == 400 and "不顯著" in r.json()["detail"]
+        # A path never shown (gated or new) is ⚠️, not 🚫.
+        assert main_module._model_change_review(session, {"cd": cd, "sm": {"PE": ["TR", "EE"]}, "formative": [], "ho": {}},
+                                                {"cd": cd, "sm": {"PE": ["TR"]}, "formative": [], "ho": {}})["exploratory"] == ["刪除路徑 EE → PE"]
 
     def test_l2_reason_must_be_a_real_one(self, synthetic_df):
         df = TestL2Gate()._bad_and_good_df()

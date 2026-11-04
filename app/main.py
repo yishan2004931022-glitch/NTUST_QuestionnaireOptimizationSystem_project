@@ -2292,6 +2292,12 @@ _CHANGE_REASON = {"type": "string", "description": (
     "看過分析結果後才修改（改路徑、搬題、刪題、改形成性或二階、改品質門檻）時必帶：使用者自己說的理由，用他的原話"
     "（理論或文獻依據、題意、作答品質、設定錯誤）。使用者沒說理由就不要帶、也不要自己編，先問使用者。")}
 CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["change_reason"] = _CHANGE_REASON
+CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["structural_model"] = {
+    **CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["structural_model"],
+    "description": "依變數構面 -> 自變數構面名稱陣列（結構路徑假設，構面名稱要跟 construct_dict 裡的一致）。"
+                   "只會新增：帶進來的路徑加到既有路徑上，不會刪掉沒寫到的路徑；要刪路徑一定要用 remove_paths，"
+                   "而且只在使用者明確說要刪時才用。",
+}
 _check_dq = next(t for t in CHAT_TOOLS_OPENAI if t["function"]["name"] == "check_data_quality")
 _check_dq["function"]["parameters"]["properties"]["change_reason"] = _CHANGE_REASON
 assert CHAT_TOOLS_OPENAI[2]["function"]["name"] == "rerun_optimization"
@@ -2422,11 +2428,10 @@ def _tool_exec_set_declaration(session: Dict, request: Request, args: dict) -> d
         return _set_declaration_core(session, request, args)
     saved = {k: copy.deepcopy(session.get(k)) for k in _MODEL_KEYS}
     before = _model_state(session)
-    results_before, _ = _diagram_path_results(session)  # judged on the results of the model as it was
     result = _set_declaration_core(session, request, args)
     if result.get("error"):
         return result
-    review = _model_change_review(session, before, _model_state(session), results_before) if result.get("success") else None
+    review = _model_change_review(session, before, _model_state(session)) if result.get("success") else None
     if not review or not (review["blocked"] or review["exploratory"]):
         if review and review["normal"]:
             _record_after_results(session, request, "對話", review["diff"], None, [])
@@ -2623,7 +2628,18 @@ def _set_declaration_core(session: Dict, request: Request, args: dict) -> dict:
         updated["construct_dict"] = session["construct_dict"]
         updated["construct_dict_changed"] = _as_sets(session["construct_dict"]) != _as_sets(cd_before)
     if new_sm or removed.get("paths") or removed.get("constructs") or removed.get("higher_order_constructs"):
-        session["chat_structural_model"] = _merge_dict_of_lists({} if replace_sm else sm, new_sm)
+        if _chat_assistant_request(request) and not replace_sm:
+            # Added to what is there; a path goes only through remove_paths.
+            # Live, 「加一條 CP 影響 AU」 came as {"AU": ["CP"]} and replaced
+            # AU's list, deleting the significant IA → AU.
+            merged = {dv: list(ivs) for dv, ivs in (sm or {}).items()}
+            for dv, ivs in (new_sm or {}).items():
+                if isinstance(ivs, list):
+                    merged.setdefault(str(dv), [])
+                    merged[str(dv)] += [str(iv) for iv in ivs if str(iv) not in merged[str(dv)]]
+            session["chat_structural_model"] = merged
+        else:
+            session["chat_structural_model"] = _merge_dict_of_lists({} if replace_sm else sm, new_sm)
         if _chat_assistant_request(request):
             last_user = next((m["content"] for m in reversed(session.get("chat_history") or [])
                               if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
@@ -3414,6 +3430,18 @@ def _after_results(session: Dict) -> bool:
     return session.get("last_pipeline_result") is not None or session.get("last_r_validation") is not None
 
 
+def _remember_seen_paths(session: Dict, paths: Dict) -> None:
+    """Every path result the user was shown, latest per path, kept across
+    model changes: removing a path is judged on what they saw. Live, after
+    two edits the canvas no longer knew FS → IA had come out non-significant
+    and only asked for a reason before deleting it."""
+    seen = session.setdefault("seen_path_results", {})
+    now = datetime.now(timezone.utc).isoformat()
+    for p, v in (paths or {}).items():
+        if isinstance(v, dict) and v.get("p_value") is not None:
+            seen[path_key(p)] = {"beta": v.get("beta"), "p_value": v.get("p_value"), "at": now}
+
+
 def _model_change_review(session: Dict, before: Dict, after: Dict, results: Optional[Dict] = None) -> Dict:
     """What changed between two model states and which tier each change is,
     judged on the latest results for the data and model as they were before.
@@ -3431,8 +3459,7 @@ def _model_change_review(session: Dict, before: Dict, after: Dict, results: Opti
                                 if set(before["formative"] or []) != set(after["formative"] or []) else [])
                                + (["二階構面設定"] if (before["ho"] or {}) != (after["ho"] or {}) else []),
     }
-    if results is None:
-        results, _ = _diagram_path_results(session)
+    results = (session.get("seen_path_results") or {}) if results is None else results
     last_r = session.get("last_r_validation") or {}
     rel, loads = last_r.get("reliability") or {}, last_r.get("loadings") or {}
     blocked, exploratory, normal = [], [], []
@@ -4067,6 +4094,8 @@ def _tool_exec_run_seminr_validation(
         gated = bool(l2_blocked) and not l2_override
         session["last_r_validation"] = {"paths": {} if gated else trimmed.get("paths") or {}, "gated": gated,
                                         "n": int(len(df)), "key": _analysis_state_key(session)}
+        if not gated:
+            _remember_seen_paths(session, trimmed.get("paths") or {})
     if chat:
         # What a thesis reports from R, on screen: live, the R view had no
         # α / ρA / CR / AVE and only the HTMT pairs over the threshold, so
