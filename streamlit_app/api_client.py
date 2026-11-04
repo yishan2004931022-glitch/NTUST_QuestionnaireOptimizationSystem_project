@@ -846,13 +846,16 @@ def render_data_quality(dq: Optional[Dict]) -> None:
     cols[0].metric("總樣本", dq.get("total_respondents"))
     cols[1].metric("建議複查", dq.get("flagged_count"))
     for col, (sig, n) in zip(cols[2:], counts.items()):
-        col.metric(_DQ_SIGNAL_NAMES.get(sig, sig), n, help="觸發這個訊號的樣本數（單一訊號不代表要複查）")
+        col.metric(_DQ_SIGNAL_NAMES.get(sig, sig), n, help="觸發這個訊號的樣本數")
     crit = dq.get("criteria") or {}
     if crit:
         st.caption(
-            f"建議複查的條件：同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份／幾乎整份（90% 以上題目）答案相同"
-            + (f"（{dq.get('flagged_count', 0)} 筆中有 {dq.get('all_identical_count', 0) + dq.get('nearly_identical_count', 0)} 筆屬於後者）。"
-               if dq.get("flagged_count") else "。")
+            ("建議複查的條件：符合任一訊號（多變量離群、直線作答" + ("、作答過快" if crit.get("time_column") else "") + "），或整份／幾乎整份（90% 以上題目）答案相同。"
+             "只符合一個訊號的誤判較多，請逐筆檢查再決定是否排除。"
+             if dq.get("min_signals_required") == 1 else
+             f"建議複查的條件：同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份／幾乎整份（90% 以上題目）答案相同"
+             + (f"（{dq.get('flagged_count', 0)} 筆中有 {dq.get('all_identical_count', 0) + dq.get('nearly_identical_count', 0)} 筆屬於後者）。"
+                if dq.get("flagged_count") else "。"))
             + f"多變量離群：D² > {crit.get('mahalanobis_threshold')}；直線作答：連續 {crit.get('long_string_threshold')} 題以上相同"
             + (f"；作答過快：「{crit.get('time_column')}」最快 5%" if crit.get("time_column") else "；未指定作答時間欄位")
         )

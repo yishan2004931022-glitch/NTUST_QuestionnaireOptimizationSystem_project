@@ -730,10 +730,10 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
         share = flagged / max(total or 1, 1)
         crit = dq.get("criteria") or {}
         merged = crit.get("method") == "merged"
-        b.append(("p", t(f"以 {n_sig} 種獨立訊號檢查作答品質；同時符合 {need} 個以上訊號"
+        b.append(("p", t(f"以 {n_sig} 種獨立訊號檢查作答品質；" + ("符合任一訊號" if need == 1 else f"同時符合 {need} 個以上訊號")
                          + ("，或整份問卷答案完全相同" if merged else "") + f"的樣本列為建議複查，共 {flagged} / {total} 筆（{share:.1%}）。"
                          "系統只標記；是否排除由研究者依作答品質決定。",
-                         f"Response quality was screened with {n_sig} independent signals; respondents meeting {need} or more"
+                         f"Response quality was screened with {n_sig} independent signals; respondents meeting " + ("any one" if need == 1 else f"{need} or more")
                          + (", or giving the same answer to every item," if merged else "") + f" were flagged for review: {flagged} of {total} ({share:.1%}). "
                          "Flagging does not remove anyone; exclusion is the researcher's decision based on response quality.")))
         if merged:

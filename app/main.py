@@ -2112,7 +2112,7 @@ CHAT_TOOLS_OPENAI += [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "min_signals": {"type": "integer", "description": "選填，1–3，幾個獨立訊號同時成立才建議複查，預設 2。只在使用者要求調整時帶。"},
+                    "min_signals": {"type": "integer", "description": "選填，1–3，幾個獨立訊號同時成立才建議複查，預設 1（符合任一訊號就列入）。只在使用者要求調整時帶。"},
                     "time_column": {"type": "string", "description": "選填，作答時間（秒數）的欄位名稱，必須是資料裡的欄位；只在使用者指定時帶。"},
                 },
             },
@@ -2741,6 +2741,12 @@ def _declaration_guidance(session: Dict, request: Request, updated: Dict) -> Non
                  "exploratory": [f"看過結果後才記錄的預期：{updated['expected_outcome']}"]})
 
 
+# The 對話助手 lists any respondent with one quality signal for review: the
+# researcher asked not to miss any (C file: 10 → 29 of 211). Listing is not
+# excluding -- that stays the researcher's decision, with a reason.
+CHAT_DQ_MIN_SIGNALS = 1
+
+
 def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     """L1 only. Split out of the old run_full_pipeline body so it can be
     called either as part of that combined tool (unchanged behavior) or on
@@ -2758,7 +2764,7 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
             return detect_careless_responses(df, construct_dict)
         result = detect_careless_responses(
             df, construct_dict, merge_straightlining=True,
-            min_signals=int(session.get("dq_min_signals") or 2), time_column=session.get("dq_time_column"),
+            min_signals=int(session.get("dq_min_signals") or CHAT_DQ_MIN_SIGNALS), time_column=session.get("dq_time_column"),
         )
     except Exception as e:
         return {"error": str(e)}
@@ -2775,18 +2781,21 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     min_sig = result.get("min_signals_required") or 2
     for d in result["flagged_details"]:
         names = [report_export.SIGNAL_SHORT.get(x, x) for x in d["signals"]]
-        if len(d["signals"]) >= min_sig:
+        if len(d["signals"]) >= 2:
             d["reason"] = f"同時符合 {len(names)} 個訊號（{'、'.join(names)}）"
-        else:
+        elif d["all_identical"] or d["nearly_identical"]:
             d["reason"] = (("整份答案完全相同" if d["all_identical"] else "幾乎整份答案相同（90% 以上題目選同一個答案）")
                            + (f"；訊號只有{'、'.join(names)}" if names else ""))
-    multi = sum(1 for d in result["flagged_details"] if len(d["signals"]) >= min_sig)
+        else:
+            d["reason"] = f"符合 1 個訊號：{'、'.join(names)}"
+    multi = sum(1 for d in result["flagged_details"] if len(d["signals"]) >= 2)
     if result["flagged_details"]:
         result["flag_basis"] = {
             "multiple_signals": multi,
             "identical_or_nearly_only": len(result["flagged_details"]) - multi,
             "note": "說明為什麼列出時照每筆的 reason 講：只有 multiple_signals 筆是同時符合多個訊號，"
-                    "其餘是因整份或幾乎整份答案相同而單獨列出；不要說全部都同時符合多項指標。",
+                    "其餘只符合一個訊號（或整份、幾乎整份答案相同）；不要說全部都同時符合多項指標。"
+                    "只符合一個訊號的樣本誤判比較多（例如作答型態特別但認真的人），要提醒使用者逐筆檢查再決定。",
         }
     if session.get("excluded_respondents"):
         result["already_excluded"] = session["excluded_respondents"]
@@ -3645,7 +3654,7 @@ def _tool_exec_rerun_optimization(session: Dict, request: Request, args: dict) -
             df=df, construct_dict=construct_dict, structural_model=structural_model,
             max_drop_ratio=max_drop_ratio, boot_iterations=boot_iterations,
             require_data_quality_flag=require_dq,
-            **({"merge_straightlining": True, "min_signals": int(session.get("dq_min_signals") or 2),
+            **({"merge_straightlining": True, "min_signals": int(session.get("dq_min_signals") or CHAT_DQ_MIN_SIGNALS),
                 "time_column": session.get("dq_time_column")} if chat_mode else {}),
         )
     except Exception as e:
@@ -4234,7 +4243,7 @@ def _tool_exec_check_data_quality(session: Dict, request: Request, args: dict) -
         return {"error": "還沒有構面宣告，請先呼叫 set_declaration。"}
     if args.get("min_signals") is not None:
         new_min = min(max(int(args["min_signals"]), 1), 3)
-        old_min = int(session.get("dq_min_signals") or 2)
+        old_min = int(session.get("dq_min_signals") or CHAT_DQ_MIN_SIGNALS)
         if new_min != old_min and _chat_assistant_request(request) and _after_results(session):
             # Changes which respondents are flagged: ⚠️ once results are seen.
             reason = str(args.get("change_reason") or "").strip()
@@ -4260,7 +4269,7 @@ def _tool_exec_check_data_quality(session: Dict, request: Request, args: dict) -
     audit_db.log_action(
         _resolve_user_id(request), "chat_check_data_quality",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
-        request_params={"min_signals": session.get("dq_min_signals") or 2, "time_column": session.get("dq_time_column")},
+        request_params={"min_signals": session.get("dq_min_signals") or CHAT_DQ_MIN_SIGNALS, "time_column": session.get("dq_time_column")},
         result_summary={k: v for k, v in result["data_quality"].items() if k != "respondents"},
         is_exploratory=False,
     )

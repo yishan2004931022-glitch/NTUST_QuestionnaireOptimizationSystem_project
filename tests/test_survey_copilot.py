@@ -3054,12 +3054,23 @@ class TestChatDataQualityAndExclusion:
         assert "error" in ex(session, self.Req(), {"rows": [999], "reason": "x"})    # no such row
         ok = ex(session, self.Req(), {"rows": [5], "reason": "整份答案相同"})
         assert ok["rows_now"] == 119 and "warning" not in ok and len(session["df_original"]) == 120
-        unflagged = ex(session, self.Req(), {"rows": [20], "reason": "看起來怪"})
+        dq = main_module._compute_data_quality(session, chat=True)
+        flagged_rows = {d["file_row"] for d in dq["flagged_details"]}
+        row = next(r for r in range(6, 122) if r not in flagged_rows)  # any signal now lists a row
+        unflagged = ex(session, self.Req(), {"rows": [row], "reason": "看起來怪"})
         assert "warning" in unflagged and len(session["df"]) == 118
         entries = audit_db.get_audit_history("dq", limit=10)
         assert any(e["action"] == "chat_exclude_respondents" and e["is_exploratory"] for e in entries)
         back = ex(session, self.Req(), {"restore": True})
         assert back["rows_now"] == 120 and session["excluded_respondents"] == []
+
+    def test_one_signal_is_enough_and_each_row_says_why(self):
+        df = self._df()
+        dq = main_module._compute_data_quality(self._session(df), chat=True)
+        assert dq["min_signals_required"] == 1
+        single = [d for d in dq["flagged_details"] if len(d["signals"]) == 1 and not (d["all_identical"] or d["nearly_identical"])]
+        assert all(d["reason"].startswith("符合 1 個訊號") for d in single)
+        assert dq["single_signal_only"]["count"] == 0
 
     def test_exports_list_exclusions_and_keep_the_original_data(self, synthetic_df, construct_dict, structural_model):
         import io, openpyxl, docx
@@ -3821,8 +3832,8 @@ class TestChatAssistantStageTwoFixes:
         client = _make_client()
         session = self._analysed_session(client, synthetic_df, construct_dict, structural_model)
         req = self._chat_request(client)
-        assert main_module._tool_exec_check_data_quality(session, req, {"min_signals": 1})["needs_reason"]
-        ok = main_module._tool_exec_check_data_quality(session, req, {"min_signals": 1, "change_reason": "這份問卷有注意力檢核題，單一訊號就該複查"})
+        assert main_module._tool_exec_check_data_quality(session, req, {"min_signals": 2})["needs_reason"]
+        ok = main_module._tool_exec_check_data_quality(session, req, {"min_signals": 2, "change_reason": "依 Curran (2016) 要求多個訊號同時成立"})
         assert "data_quality" in ok and session["model_changes_after_results"][-1]["source"] == "品質門檻"
         main_module._tool_exec_exclude_respondents(session, req, {"rows": [2], "reason": "排除後路徑會顯著"})
         assert not session.get("excluded_respondents")
