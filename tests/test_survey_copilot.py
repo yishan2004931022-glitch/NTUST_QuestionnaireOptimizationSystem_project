@@ -3791,6 +3791,10 @@ class TestChatAssistantStageTwoFixes:
         session.update({"construct_dict": {"G": ["G1", "G2", "G3"], "N": ["N1", "N2", "N3"]}, "chat_structural_model": {"G": ["N"]}})
         out = main_module._compute_measurement_structural(session, self._chat_request(client), {"override_l2_reason": "說明理由後繼續"})
         assert out["structural"]["blocked_by_l2_gate"] and "不是理由" in out["structural"]["how_to_continue"]
+        # The gated paths reach neither later replies nor the diagram (live: all eleven β were listed).
+        assert session["last_r_validation"]["paths"] == {} and session["last_r_validation"]["gated"]
+        assert "不能透露任何路徑係數" in main_module._turn_state_note(session)
+        assert main_module._diagram_path_results(session) == ({}, None)
 
     def test_threshold_change_and_posthoc_moderation_after_results(self, synthetic_df, construct_dict, structural_model):
         client = _make_client()

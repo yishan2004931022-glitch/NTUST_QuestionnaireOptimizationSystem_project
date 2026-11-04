@@ -4061,7 +4061,12 @@ def _tool_exec_run_seminr_validation(
                     and row not in (formative_constructs or set()) and col not in (formative_constructs or set())),
                    key=lambda x: -x[2])
     if audit_action in ("chat_run_seminr_validation", "chat_run_full_pipeline_r"):
-        session["last_r_validation"] = {"paths": trimmed.get("paths") or {}, "n": int(len(df)), "key": _analysis_state_key(session)}
+        # Measurement not passed and no reason given: the paths stay unseen.
+        # Live, the gate showed 「被 L2 關卡擋下」 while the next replies
+        # listed all eleven β and p values carried over from this run.
+        gated = bool(l2_blocked) and not l2_override
+        session["last_r_validation"] = {"paths": {} if gated else trimmed.get("paths") or {}, "gated": gated,
+                                        "n": int(len(df)), "key": _analysis_state_key(session)}
     if chat:
         # What a thesis reports from R, on screen: live, the R view had no
         # α / ρA / CR / AVE and only the HTMT pairs over the threshold, so
@@ -4611,7 +4616,11 @@ def _turn_state_note(session: Dict) -> str:
     if last_r:
         # Live, 「剛剛 R 驗證的係數是多少？」 got 「工具結果裡沒有記錄」 a few
         # turns after the run: tool results never enter the stored history.
-        parts.append(f"最近一次 R 完整版驗證（{last_r['n']} 筆）的路徑："
+        if last_r.get("gated"):
+            parts.append("最近一次分析的結構路徑被 L2 關卡擋下（使用者還沒處理未達標構面、也沒說明理由）："
+                         "不能透露任何路徑係數、p 值或哪些路徑顯著；使用者問到時，說明要先處理這些構面或說明理由後才看得到")
+        else:
+            parts.append(f"最近一次 R 完整版驗證（{last_r['n']} 筆）的路徑："
                      + "；".join(f"{p} β={v.get('beta'):.3f}, p={v.get('p_value'):.3f}" for p, v in last_r["paths"].items()
                                  if v.get("beta") is not None and v.get("p_value") is not None)
                      + ("（之後資料或宣告有改過，這是舊結果）" if last_r.get("key") != _analysis_state_key(session) else ""))
