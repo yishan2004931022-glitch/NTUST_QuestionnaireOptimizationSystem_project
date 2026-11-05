@@ -830,7 +830,7 @@ def render_common_method_bias(result: Dict) -> None:
 
 
 _DQ_SIGNAL_NAMES = {"mahalanobis": "多變量離群", "straight_lining": "直線作答", "fast_response": "作答過快",
-                    "low_irv": "作答變異過低", "long_string": "連續相同答案"}
+                    "low_irv": "作答變異過低", "long_string": "連續相同答案", "reverse_inconsistent": "反向題作答不一致"}
 
 
 def render_data_quality(dq: Optional[Dict]) -> None:
@@ -850,7 +850,8 @@ def render_data_quality(dq: Optional[Dict]) -> None:
     crit = dq.get("criteria") or {}
     if crit:
         st.caption(
-            ("建議複查的條件：符合任一訊號（多變量離群、直線作答" + ("、作答過快" if crit.get("time_column") else "") + "），或整份／幾乎整份（90% 以上題目）答案相同。"
+            ("建議複查的條件：符合任一訊號（多變量離群、直線作答" + ("、作答過快" if crit.get("time_column") else "")
+             + (f"、反向題作答不一致（{'、'.join(crit['reverse_items'])}）" if crit.get("reverse_items") else "") + "），或整份／幾乎整份（90% 以上題目）答案相同。"
              "只符合一個訊號的誤判較多，請逐筆檢查再決定是否排除。"
              if dq.get("min_signals_required") == 1 else
              f"建議複查的條件：同時符合 {dq.get('min_signals_required')} 個以上獨立訊號，或整份／幾乎整份（90% 以上題目）答案相同"

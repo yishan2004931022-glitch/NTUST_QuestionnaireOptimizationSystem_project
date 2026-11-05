@@ -3072,6 +3072,22 @@ class TestChatDataQualityAndExclusion:
         assert all(d["reason"].startswith("符合 1 個訊號") for d in single)
         assert dq["single_signal_only"]["count"] == 0
 
+    def test_reverse_item_answered_like_its_construct_is_a_signal(self):
+        from app.stats_engine import detect_careless_responses
+        rng = np.random.default_rng(3)
+        cols = [f"A{i}" for i in range(1, 6)] + [f"B{i}" for i in range(1, 6)]
+        df = pd.DataFrame(rng.integers(1, 8, size=(60, 10)).astype(float), columns=cols)
+        df.loc[0] = 6.0
+        df.loc[0, ["B1", "B2"]] = [2.0, 3.0]  # 80% alike, reverse item A5 answered like A1–A4
+        cd = {"A": cols[:5], "B": cols[5:]}
+        raw = detect_careless_responses(df, cd, merge_straightlining=True, min_signals=1, reverse_items={"A5": False})
+        assert "reverse_inconsistent" in raw["respondents"][0]["signals_triggered"]
+        recoded = df.copy(); recoded["A5"] = 8 - recoded["A5"]  # the file already reverse-scored it
+        r2 = detect_careless_responses(recoded, cd, merge_straightlining=True, min_signals=1, reverse_items={"A5": True})
+        assert "reverse_inconsistent" in r2["respondents"][0]["signals_triggered"]
+        none = detect_careless_responses(df, cd, merge_straightlining=True, min_signals=1)
+        assert "reverse_inconsistent" not in none["signals_used"]
+
     def test_exports_list_exclusions_and_keep_the_original_data(self, synthetic_df, construct_dict, structural_model):
         import io, openpyxl, docx
         client = TestExports()._client_after_optimization(synthetic_df, construct_dict, structural_model)

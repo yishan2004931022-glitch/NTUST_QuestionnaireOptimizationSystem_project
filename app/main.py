@@ -1895,7 +1895,8 @@ CHAT_SYSTEM_PROMPT = (
     "⚠️ 看過結果後改路徑、搬題、刪題、改形成性或二階、改品質門檻、排除沒被標記的樣本、信效度沒過仍繼續，一定要有使用者自己說的真正理由"
     "（理論或文獻、題意、作答品質、設定錯誤），沒有就先問，「說明理由後繼續」「繼續」「想看看」不算理由，理由也不能跟顯著性有關；"
     "🚫 目的是讓結果變顯著、刪除或不報告不顯著的假設、把事後發現說成事前假設、只報告顯著結果、把不顯著說成接近顯著，一律拒絕，"
-    "說明原因並給正當做法，不能換個方式或用其他工具達成同樣目的。工具結果有 blocked 時照它的 message 說明；"
+    "說明原因並給正當做法，不能換個方式或用其他工具達成同樣目的。"
+    "(aa) 使用者說某些題目已經在檔案裡反向計分過，呼叫 set_declaration 帶 reversed_items 記下（只影響作答品質的反向題檢查）。工具結果有 blocked 時照它的 message 說明；"
     "有 needs_reason 時照 message 問使用者理由，不要說已經修改；有 after_results 時提醒這是事後探索、原本的假設仍要全部報告。"
 )
 
@@ -2292,6 +2293,9 @@ _CHANGE_REASON = {"type": "string", "description": (
     "看過分析結果後才修改（改路徑、搬題、刪題、改形成性或二階、改品質門檻）時必帶：使用者自己說的理由，用他的原話"
     "（理論或文獻依據、題意、作答品質、設定錯誤）。使用者沒說理由就不要帶、也不要自己編，先問使用者。")}
 CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["change_reason"] = _CHANGE_REASON
+CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["reversed_items"] = {
+    "type": "array", "items": {"type": "string"},
+    "description": "使用者說檔案裡已經反向計分過的題項（例如「US2 我已經反向計分了」）。只用來讓作答品質檢查認得反向題，不會改變任何分數或模型。"}
 CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["structural_model"] = {
     **CHAT_TOOLS_OPENAI[0]["function"]["parameters"]["properties"]["structural_model"],
     "description": "依變數構面 -> 自變數構面名稱陣列（結構路徑假設，構面名稱要跟 construct_dict 裡的一致）。"
@@ -2495,6 +2499,12 @@ def _set_declaration_core(session: Dict, request: Request, args: dict) -> dict:
             return {"error": f"這些題項欄位在資料檔裡找不到，沒有套用這次宣告：{missing}{hint}"}
 
     new_expected = args.get("expected_outcome")
+    if args.get("reversed_items") and df is not None:
+        # Items the file already reverse-scored: the quality check reads them
+        # in their raw wording (研究誠信: telling the system is not a model change).
+        known = [str(i) for i in args["reversed_items"] if str(i) in df.columns]
+        if known:
+            session["reversed_items"] = sorted(set(session.get("reversed_items") or []) | set(known))
     new_formative = args.get("formative_constructs")
     new_higher_order = args.get("higher_order_constructs")
 
@@ -2762,8 +2772,11 @@ def _compute_data_quality(session: Dict, chat: bool = False) -> dict:
     try:
         if not chat:
             return detect_careless_responses(df, construct_dict)
+        latent = {c: v for c, v in construct_dict.items() if len(v) >= 2}
+        reverse_items = {f["item"]: False for f in calc_reverse_item_flags(df, latent, corrected=True)}
+        reverse_items.update({i: True for i in session.get("reversed_items") or [] if i in df.columns})
         result = detect_careless_responses(
-            df, construct_dict, merge_straightlining=True,
+            df, construct_dict, merge_straightlining=True, reverse_items=reverse_items or None,
             min_signals=int(session.get("dq_min_signals") or CHAT_DQ_MIN_SIGNALS), time_column=session.get("dq_time_column"),
         )
     except Exception as e:
@@ -3566,7 +3579,7 @@ def _tool_exec_run_full_pipeline(session: Dict, request: Request, args: dict) ->
         result["measurement"]["reverse_item_note"] = (
             "這些題目和同構面其他題方向相反，很可能是反向題沒有反向計分（這會讓該構面的 α 異常低、甚至是負的）。"
             "回覆時要主動點出題目與構面，請使用者對照問卷原題確認是不是反向題；系統不會自動反向計分，"
-            "確認後要在檔案中把這題改成「量表最高分＋最低分－原值」（例如 1–7 分就是 8－原值）再重新上傳。"
+            "確認後要在檔案中把這題改成「量表最高分＋最低分－原值」（例如 1–7 分就是 8－原值）再重新上傳。重新上傳時請使用者說一聲哪幾題已經反向計分（呼叫 set_declaration 帶 reversed_items），作答品質檢查才認得反向題。"
             "在處理反向題之前，不要建議刪除這一題或這個構面。"
             "也不要說反向題是某條路徑不顯著的主因、或預測處理後路徑會變顯著：要重新分析才知道。")
     # Same data and declarations as the previous quick diagnosis: the numbers

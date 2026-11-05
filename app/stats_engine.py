@@ -829,6 +829,7 @@ MIN_ITEMS_STRAIGHT_LINING = 6
 # A respondent giving one answer to at least this share of items (but not
 # all) is reviewed on that alone, like an all-identical one.
 NEARLY_IDENTICAL_SHARE = 0.9
+REVERSE_INCONSISTENT_SHARE = 0.7  # with a reverse item answered like its construct
 
 
 def detect_careless_responses(
@@ -841,6 +842,7 @@ def detect_careless_responses(
     long_string_ratio: float = 0.5,
     fast_response_percentile: float = 5.0,
     merge_straightlining: bool = False,
+    reverse_items: Optional[Dict[str, bool]] = None,
 ) -> dict:
     """
     Multi-signal careless-responding detection:
@@ -907,6 +909,27 @@ def detect_careless_responses(
         signals["low_irv"] = (irv <= irv_cutoff).fillna(False)
         signals["long_string"] = runs >= long_string_threshold
 
+    # Reverse-item inconsistency: a reverse-worded item answered exactly like
+    # the rest of its construct (read in its raw wording), by someone who
+    # gave one answer to most items. On the 2024 FL thesis data, 14 of the
+    # 23 respondents the authors removed did this, against 4 of 188 kept.
+    # reverse_items: item -> True when the file already reverse-scored it.
+    reverse_inconsistent = pd.Series(False, index=sub.index)
+    if reverse_items and straight_lining_judged:
+        vals = sub.stack()
+        lo, hi = (float(vals.min()), float(vals.max())) if len(vals) else (0.0, 0.0)
+        hits = []
+        for item, recoded in reverse_items.items():
+            construct = next((c for c, items in construct_dict.items() if item in items), None)
+            others = [i for i in (construct_dict.get(construct) or []) if i != item and i in sub.columns]
+            if item not in sub.columns or not others:
+                continue
+            raw = (lo + hi - sub[item]) if recoded else sub[item]
+            hits.append(sub[others].eq(raw, axis=0).all(axis=1))
+        if hits:
+            reverse_inconsistent = (pd.concat(hits, axis=1).any(axis=1) & (modal_share >= REVERSE_INCONSISTENT_SHARE)).fillna(False)
+            signals["reverse_inconsistent"] = reverse_inconsistent
+
     if time_column and time_column in df.columns:
         times = pd.to_numeric(df[time_column], errors="coerce")
         if times.notna().any():
@@ -960,6 +983,8 @@ def detect_careless_responses(
             "time_column": time_column if "fast_response" in flag_df.columns else None,
             "straight_lining_judged": straight_lining_judged,
             "min_items_straight_lining": MIN_ITEMS_STRAIGHT_LINING,
+            "reverse_items": sorted(reverse_items or {}) if "reverse_inconsistent" in flag_df.columns else [],
+            "reverse_inconsistent_share": REVERSE_INCONSISTENT_SHARE,
         },
     }
 

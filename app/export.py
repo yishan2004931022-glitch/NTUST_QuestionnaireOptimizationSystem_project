@@ -129,9 +129,10 @@ SIGNAL_LABELS = {
     "long_string": "連續多題選同一個選項（long string）",
     "fast_response": "作答時間明顯短於其他人",
     "straight_lining": "連續多題選同一個選項，或整份答案完全相同（作答變異過低與連續相同答案合併為一個訊號）",
+    "reverse_inconsistent": "反向題答得跟同構面其他題一模一樣（沒注意到題意相反），且 70% 以上題目選同一個答案",
 }
 SIGNAL_SHORT = {"mahalanobis": "多變量離群", "low_irv": "作答變異過低", "long_string": "連續相同答案", "fast_response": "作答過快",
-                "straight_lining": "直線作答"}
+                "straight_lining": "直線作答", "reverse_inconsistent": "反向題作答不一致"}
 
 
 def _hypotheses(bundle: Dict[str, Any]) -> List[Tuple[str, str]]:
@@ -379,13 +380,14 @@ F2_EN = {"大": "large", "中": "medium", "小": "small", "無": "none"}
 STATUS_TEXT_EN = {"already_significant": "Already significant (not searched)", "success": "Significant after removal",
                   "failed": "Still not significant within the cap"}
 SIGNAL_SHORT_EN = {"straight_lining": "Straight-lining", "mahalanobis": "Multivariate outlier", "low_irv": "Low response variability",
-                   "long_string": "Long string", "fast_response": "Speeding"}
+                   "long_string": "Long string", "fast_response": "Speeding", "reverse_inconsistent": "Reverse-item inconsistency"}
 SIGNAL_LABELS_EN = {
     "straight_lining": "The same option for many consecutive items, or the same answer to every item (low variability and long string merged into one signal)",
     "mahalanobis": "Overall response pattern far from the rest (Mahalanobis distance)",
     "low_irv": "Almost no variation across items (low intra-individual response variability)",
     "long_string": "The same option chosen for many consecutive items",
     "fast_response": "Completion time much shorter than others",
+    "reverse_inconsistent": "A reverse-worded item answered exactly like the rest of its construct, with 70% or more of all items given one answer",
 }
 EXPLORATORY_NOTE_EN = (
     "The following results are exploratory: they were obtained after seeing the data, by removing items or a small number "
