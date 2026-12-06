@@ -4512,8 +4512,8 @@ def _tool_exec_analysis_module(module, session: Dict, request: Request, args: di
         _resolve_user_id(request), f"chat_{module.name}",
         dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
         request_params=args or None,
-        result_summary={k: result.get(k) for k in ("error", "precondition_failed", "report", "warnings", "flags") if result.get(k)},
-        is_exploratory=False,
+        result_summary={k: result.get(k) for k in ("error", "precondition_failed", "report", "warnings", "flags", "method_switch_note") if result.get(k)},
+        is_exploratory=bool(result.get("exploratory")),
     )
     return result
 

@@ -3,9 +3,12 @@ The existing PLS-SEM tools still live in app/main.py; new methods register
 here and the 對話助手 picks them up (tool schemas, dispatch, integrity
 rules, progress labels). The 客服式助手 does not use this registry."""
 from .base import AnalysisModule, IntegrityRule  # noqa: F401
+from .group_comparison import COMPARE_GROUPS, TEST_ASSOCIATION
 from .measurement import EFA, RELIABILITY
 from .registry import ModuleRegistry
 
 MODULES = ModuleRegistry()
 MODULES.register(RELIABILITY)
 MODULES.register(EFA)
+MODULES.register(COMPARE_GROUPS)
+MODULES.register(TEST_ASSOCIATION)

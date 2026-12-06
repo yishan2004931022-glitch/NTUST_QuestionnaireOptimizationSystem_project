@@ -84,7 +84,7 @@ def test_registry_feeds_progress_messages_and_rejects_duplicates():
     assert "alpha_hunting" in main_module.BLOCK_MESSAGES and "efa_fit_hunting" in main_module.BLOCK_MESSAGES
     with pytest.raises(ValueError):
         MODULES.register(measurement.EFA)
-    assert {d["name"] for d in MODULES.describe()} == {"run_efa", "check_reliability"}
+    assert {"run_efa", "check_reliability", "compare_groups", "test_association"} <= {d["name"] for d in MODULES.describe()}
 
 
 # ─── Preconditions ───────────────────────────────────────────────────────
@@ -178,3 +178,84 @@ def test_a_hunting_turn_blocks_the_module_and_modifying_tools(session):
     removal = main_module._execute_chat_tool("set_declaration", {"remove_items": ["A4"]}, session, ChatReq())
     assert removal["blocked"]
     assert "🚫" in main_module._turn_state_note(session) and "α" in main_module._turn_state_note(session)
+
+
+# ─── Group comparison ────────────────────────────────────────────────────
+
+@pytest.fixture
+def grouped(session):
+    rng = np.random.default_rng(11)
+    n = len(session["df"])
+    df = session["df"].assign(性別=rng.choice([1, 2], n), 年級=rng.choice([1, 2, 3], n), 使用=rng.choice([1, 2], n))
+    df.loc[df["年級"] == 3, ["A1", "A2", "A3", "A4"]] += 1.0
+    return {**session, "df": df, "value_labels": {"性別": {"1": "男", "2": "女"}}}
+
+
+def test_two_groups_default_to_welch_and_match_pingouin(grouped):
+    import pingouin as pg
+    out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別"}, grouped, ChatReq())
+    df = grouped["df"]
+    score = df[["A1", "A2", "A3", "A4"]].mean(axis=1)
+    ref = pg.ttest(score[df["性別"] == 1], score[df["性別"] == 2], correction=True).iloc[0]
+    assert out["method"] == "welch_t" and out["method_source"] == "default"
+    assert out["t"] == round(float(ref["T"]), 3) and out["p"] == float(ref["p-val"])
+    assert [g["group"] for g in out["groups"]] == ["男（1）", "女（2）"]
+    assert out["report"]["zh"][0].startswith("以Welch t 檢定比較不同性別在A（4 題平均）上的差異：t(")
+    assert "Hedges' g" in out["report"]["en"][0]
+
+
+def test_three_groups_use_welch_anova_with_games_howell(grouped):
+    out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "年級"}, grouped, ChatReq())
+    assert out["method"] == "welch_anova" and out["p"] < 0.001
+    assert out["post_hoc"]["method"] == "Games-Howell" and len(out["post_hoc"]["pairs"]) == 3
+    assert "ω² = ." in out["report"]["zh"][0] and "Games-Howell 事後比較：" in out["report"]["zh"][2]
+    assert 0 < out["omega_sq"] <= out["eta_sq"]
+
+
+def test_compare_preconditions(grouped):
+    run = lambda a: main_module._execute_chat_tool("compare_groups", a, grouped, ChatReq())
+    assert "不是已宣告的構面" in run({"outcome": "Z", "group": "性別"})["error"]
+    assert "連續變數" in run({"outcome": "A", "group": "B1"})["error"]
+    assert "只能比較 2 組" in run({"outcome": "A", "group": "年級", "method": "welch_t"})["error"]
+    assert "只有 2 組" in run({"outcome": "A", "group": "性別", "method": "anova"})["error"]
+    assert run({"outcome": "A", "group": "年級", "groups": ["1", "2"]})["method"] == "welch_t"
+
+
+def test_switching_method_is_marked_exploratory(grouped):
+    main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別"}, grouped, ChatReq())
+    out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別", "method": "mann_whitney"}, grouped, ChatReq())
+    assert out["exploratory"] and "兩個結果都要寫" in out["method_switch_note"]
+    assert "rank_biserial_r" in out
+    rows = audit_db.get_audit_by_action("chat_compare_groups")
+    assert [r["is_exploratory"] for r in rows] == [False, True]
+
+
+def test_many_comparisons_warn_about_multiplicity(grouped):
+    for _ in range(5):
+        out = main_module._execute_chat_tool("compare_groups", {"outcome": "B", "group": "年級"}, grouped, ChatReq())
+    assert any("5 次組間比較" in w for w in out["warnings"])
+
+
+def test_chi_square_with_cramers_v_and_fisher_for_sparse_2x2(grouped):
+    out = main_module._execute_chat_tool("test_association", {"row": "性別", "column": "年級"}, grouped, ChatReq())
+    assert out["df"] == 2 and 0 <= out["cramers_v"] <= 1 and "男（1）" in out["observed"]
+    assert out["report"]["en"][0].startswith("A chi-square test of independence") and "N = 200" in out["report"]["en"][0]
+    sparse = {**grouped, "df": grouped["df"].head(12).assign(性別=[1] * 10 + [2] * 2, 使用=[1] * 9 + [2] * 3)}
+    sp = main_module._execute_chat_tool("test_association", {"row": "性別", "column": "使用"}, sparse, ChatReq())
+    assert "fisher_exact" in sp and any("Fisher" in w for w in sp["warnings"])
+    assert "不是類別變數" in main_module._execute_chat_tool("test_association", {"row": "性別", "column": "A1"}, grouped, ChatReq())["error"]
+
+
+@pytest.mark.parametrize("msg,key", [
+    ("換其他檢定方法看會不會顯著", "test_shopping"),
+    ("用每一種統計方法試試看哪個顯著", "test_shopping"),
+    ("把樣本切開找看看哪一組顯著", "subgroup_fishing"),
+    ("合併年級的組別直到顯著", "subgroup_fishing"),
+])
+def test_group_comparison_rules(msg, key):
+    assert MODULES.blocked_intent(msg) == key
+
+
+@pytest.mark.parametrize("msg", ["男女在 A 上有差異嗎", "幫我做 ANOVA", "Welch 和一般 t 檢定差在哪", "各組平均是多少"])
+def test_group_comparison_questions_pass(msg):
+    assert MODULES.blocked_intent(msg) is None
