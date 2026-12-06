@@ -8,7 +8,7 @@ from api_client import (
 )
 
 from api_client import require_login
-st.set_page_config(page_title="優化模擬器 | Survey Co-Pilot", page_icon="⚙️", layout="wide")
+st.set_page_config(page_title="優化模擬器 | 問卷分析助手", page_icon="⚙️", layout="wide")
 require_login()
 st.title("⚙️ 統一優化引擎（L4）")
 st.caption(

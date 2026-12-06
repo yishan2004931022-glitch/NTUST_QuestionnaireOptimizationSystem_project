@@ -32,9 +32,9 @@ from api_client import (
 
 from api_client import require_login
 from i18n import LANGS, is_en, lang, sep, set_lang, tr
-st.set_page_config(page_title=tr("對話助手 | Survey Co-Pilot", "Chat assistant | Survey Co-Pilot"), page_icon="🗨️", layout="wide")
+st.set_page_config(page_title=tr("對話助手 | 問卷分析助手", "Chat assistant | Survey Analysis Assistant"), page_icon="🗨️", layout="wide")
 require_login()
-st.title(tr("🗨️ 對話助手", "🗨️ Survey Co-Pilot chat assistant"))
+st.title(tr("🗨️ 對話助手", "🗨️ Chat assistant"))
 st.caption(tr(
     "上傳問卷資料後，直接用對話跟我討論構面設定、看診斷結果、決定要不要調整參數重新分析。"
     "所有回答只根據後端實際算出來的統計數字，不會自己編數字（規則見系統提示詞）。",
@@ -421,7 +421,7 @@ with st.sidebar:
                     st.warning(tr("產生之後又做了新的分析，檔案可能不是最新的，建議重新產生。",
                                   "New analyses were run after these files were generated; generate them again to be up to date."))
                 st.download_button(tr(f"⬇️ 下載全部（ZIP，{len(package['files'])} 個檔案）", f"⬇️ Download all (ZIP, {len(package['files'])} files)"),
-                                   data=package["zip"], file_name=tr("分析成果.zip", "Survey_CoPilot_results.zip"),
+                                   data=package["zip"], file_name=tr("分析成果.zip", "Survey_Analysis_results.zip"),
                                    mime="application/zip", key="export_dl_zip", type="primary", width="stretch")
                 st.caption(tr("或個別下載：", "Or one by one:"))
                 for name, title, desc in EXPORT_FILES:

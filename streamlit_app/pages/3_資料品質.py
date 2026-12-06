@@ -6,7 +6,7 @@ import streamlit as st
 from api_client import has_uploaded_data, is_error, post_json, show_error
 
 from api_client import require_login
-st.set_page_config(page_title="資料品質 | Survey Co-Pilot", page_icon="🔍", layout="wide")
+st.set_page_config(page_title="資料品質 | 問卷分析助手", page_icon="🔍", layout="wide")
 require_login()
 st.title("🔍 資料品質診斷（L1）")
 st.caption("多訊號收斂偵測：Mahalanobis 距離、IRV、Long-string，至少兩個獨立訊號同時亮起才建議複查。這一層只診斷、不刪除任何資料。")

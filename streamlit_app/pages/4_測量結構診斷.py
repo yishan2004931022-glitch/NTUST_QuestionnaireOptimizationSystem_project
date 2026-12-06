@@ -6,7 +6,7 @@ import streamlit as st
 from api_client import has_uploaded_data, is_error, parse_line_dict, post_json, show_diagram, show_error
 
 from api_client import require_login
-st.set_page_config(page_title="測量／結構診斷 | Survey Co-Pilot", page_icon="📊", layout="wide")
+st.set_page_config(page_title="測量／結構診斷 | 問卷分析助手", page_icon="📊", layout="wide")
 require_login()
 st.title("📊 測量／結構模型診斷（L2 / L3）")
 

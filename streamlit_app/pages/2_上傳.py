@@ -5,7 +5,7 @@ import streamlit as st
 from api_client import is_error, parse_line_dict, post_file, post_json, show_diagram, show_error
 
 from api_client import require_login
-st.set_page_config(page_title="上傳 | Survey Co-Pilot", page_icon="📤", layout="wide")
+st.set_page_config(page_title="上傳 | 問卷分析助手", page_icon="📤", layout="wide")
 require_login()
 st.title("📤 上傳問卷資料")
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Survey Co-Pilot — Test Suite
+Survey Analysis Assistant — Test Suite
 Tests stats engine + all API endpoints with synthetic data, including multi-user isolation.
 """
 

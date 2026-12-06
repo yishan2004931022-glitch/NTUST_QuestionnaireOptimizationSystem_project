@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Survey Co-Pilot dashboard — entry point / landing page."""
+"""Survey Analysis Assistant dashboard — entry point / landing page."""
 import streamlit as st
 
 from api_client import BACKEND_URL, get, session_id
 from components.ai_assistant import render_ai_assistant
 
 from api_client import require_login
-st.set_page_config(page_title="Survey Co-Pilot", page_icon="📋", layout="wide")
+st.set_page_config(page_title="問卷分析助手", page_icon="📋", layout="wide")
 require_login()
 
-st.title("📋 Survey Co-Pilot")
+st.title("📋 問卷分析助手")
 st.caption("PLS-SEM 問卷診斷與優化系統")
 
 col1, col2 = st.columns(2)

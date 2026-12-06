@@ -1066,9 +1066,9 @@ def report_blocks(bundle: Dict[str, Any], lang: str = "zh") -> List[Block]:
     software = meta.get("software") or {}
     if software:
         b.append(T(t("軟體版本", "Software versions"), [t("軟體", "Software"), t("版本", "Version")],
-                   [[k, v] for k, v in software.items()],
-                   note=t("重現分析時請使用相同版本；Survey Co-Pilot 的版本為程式的 commit 編號。R/seminr 的 bootstrap 使用固定亂數種子（123）。",
-                          "Use the same versions to reproduce the analysis; the Survey Co-Pilot version is the code commit. R/seminr bootstrapping uses a fixed seed (123).")))
+                   [[t("問卷分析助手", "Survey Analysis Assistant") if k == "問卷分析助手" else k, v] for k, v in software.items()],
+                   note=t("重現分析時請使用相同版本；問卷分析助手的版本為程式的 commit 編號。R/seminr 的 bootstrap 使用固定亂數種子（123）。",
+                          "Use the same versions to reproduce the analysis; the Survey Analysis Assistant version is the code commit. R/seminr bootstrapping uses a fixed seed (123).")))
     if lang == "en":
         b.append(("note", "Construct names, item wording and other text entered by the researcher are shown as entered."))
     # Number the sections in order; optional ones (進階分析, 文獻依據 ...) may be absent.
@@ -1700,7 +1700,7 @@ def render_docx(blocks: List[Block], doc_title: str = "", lang: str = "zh") -> b
             for _ in range(5):
                 doc.add_paragraph()
             band = doc.add_paragraph()
-            set_fonts(band.add_run("SURVEY CO-PILOT"), size=10, bold=True, color=accent)
+            set_fonts(band.add_run("SURVEY ANALYSIS ASSISTANT" if lang == "en" else "問卷分析助手"), size=10, bold=True, color=accent)
             title = doc.add_paragraph()
             set_fonts(title.add_run(payload["title"]), size=26, bold=True, color=accent)
             sub = doc.add_paragraph()
@@ -2045,7 +2045,7 @@ def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str
     story: List[Any] = []
     for kind, payload in blocks:
         if kind == "cover":
-            story += [Spacer(1, 55 * mm), para("SURVEY CO-PILOT", "cover_band"), para(payload["title"], "cover_title"),
+            story += [Spacer(1, 55 * mm), para("SURVEY ANALYSIS ASSISTANT" if lang == "en" else "問卷分析助手", "cover_band"), para(payload["title"], "cover_title"),
                       para(payload.get("subtitle", ""), "cover_sub"), info_table(payload["info"])]
             if payload.get("note"):
                 story += [Spacer(1, 6), para(payload["note"], "note")]
@@ -2181,7 +2181,7 @@ def render_pdf(blocks: List[Block], landscape_page: bool = False, doc_title: str
 
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=pagesize, leftMargin=margin, rightMargin=margin,
-                      topMargin=18 * mm, bottomMargin=18 * mm, title=doc_title, author="Survey Co-Pilot").build(
+                      topMargin=18 * mm, bottomMargin=18 * mm, title=doc_title, author="Survey Analysis Assistant" if lang == "en" else "問卷分析助手").build(
         story, onFirstPage=furniture, onLaterPages=furniture)
     return buf.getvalue()
 
@@ -2377,7 +2377,7 @@ def _write_guide(ws, meta: Dict[str, Any], present: List[str]) -> None:
     ws.column_dimensions["D"].width = 44
     ws["B2"] = "分析成果資料"
     ws["B2"].font = Font(bold=True, size=18, color=ACCENT)
-    ws["B3"] = "Survey Co-Pilot 問卷診斷與優化系統匯出"
+    ws["B3"] = "問卷分析助手匯出"
     ws["B3"].font = Font(color=MUTED)
     r = 5
     for k, v in [("資料檔", meta.get("filename") or "—"), ("有效樣本數", meta.get("rows")),

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Survey Co-Pilot — Statistics Engine
+Survey Analysis Assistant — Statistics Engine
 PLS-SEM computation + AI Optimization Engine (Two-Tier Loop)
 """
 

@@ -1,4 +1,4 @@
-# Dockerfile for Survey Co-Pilot API
+# Dockerfile for the Survey Analysis Assistant API
 FROM python:3.10-slim
 
 # System deps + R

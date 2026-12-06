@@ -11,7 +11,7 @@ import streamlit as st
 from api_client import get, is_error, show_error
 
 from api_client import require_login
-st.set_page_config(page_title="情境比較 | Survey Co-Pilot", page_icon="🧪", layout="wide")
+st.set_page_config(page_title="情境比較 | 問卷分析助手", page_icon="🧪", layout="wide")
 require_login()
 st.title("🧪 情境並列比較（L4）")
 st.caption(

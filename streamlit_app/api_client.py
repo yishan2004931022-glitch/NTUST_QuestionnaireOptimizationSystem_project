@@ -124,7 +124,7 @@ def require_login() -> None:
         if st.query_params.get("k") != token:
             st.query_params["k"] = token
         return
-    st.title("📋 Survey Co-Pilot")
+    st.title("📋 問卷分析助手")
     st.caption("PLS-SEM 問卷診斷與優化系統")
     with st.form("login"):
         password = st.text_input("使用密碼", type="password")

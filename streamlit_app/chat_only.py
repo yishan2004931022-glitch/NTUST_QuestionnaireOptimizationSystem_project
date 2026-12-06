@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Survey Co-Pilot, chat assistant only -- the deployment given to users.
+"""Survey Analysis Assistant, chat assistant only -- the deployment given to users.
 
 Run `streamlit run chat_only.py` instead of app.py: st.navigation with a
 single page turns off Streamlit's automatic pages/ discovery, so the

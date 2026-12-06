@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-R Bridge for Survey Co-Pilot.
+R Bridge for the Survey Analysis Assistant.
 
 Currently used for Stage 1 EFA + Parallel Analysis via Rscript.
 Callers should not import R-specific exceptions outside this module.

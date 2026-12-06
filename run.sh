@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Start Survey Co-Pilot API server
+# Start the Survey Analysis Assistant API server
 # Usage: bash run.sh [port]
 
 PORT=${1:-8000}
-echo "🚀 Survey Co-Pilot API starting on http://localhost:$PORT"
+echo "🚀 Survey Analysis Assistant API starting on http://localhost:$PORT"
 echo "📖 Swagger docs: http://localhost:$PORT/docs"
 echo ""
 

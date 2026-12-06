@@ -42,7 +42,7 @@ from api_client import (
 )
 
 from api_client import require_login
-st.set_page_config(page_title="客服式助手 | Survey Co-Pilot", page_icon="🤖", layout="wide")
+st.set_page_config(page_title="客服式助手 | 問卷分析助手", page_icon="🤖", layout="wide")
 require_login()
 st.title("🤖 客服式助手（進階，實驗版）")
 st.caption(

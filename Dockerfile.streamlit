@@ -1,4 +1,4 @@
-# Dockerfile for Survey Co-Pilot Streamlit dashboard (Phase 5a)
+# Dockerfile for the Survey Analysis Assistant Streamlit dashboard (Phase 5a)
 FROM python:3.10-slim
 
 WORKDIR /app/streamlit_app

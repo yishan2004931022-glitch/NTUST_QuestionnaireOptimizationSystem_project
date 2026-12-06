@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Survey Co-Pilot — Minimal multi-user / multi-session isolation.
+Survey Analysis Assistant — Minimal multi-user / multi-session isolation.
 
 Session identification (preferred order):
 1. request.state.user/bearer token -> per-user session key / storage dir
@@ -71,7 +71,7 @@ from app import db as audit_db
 from app import export as report_export
 
 app = FastAPI(
-    title="Survey Co-Pilot API",
+    title="Survey Analysis Assistant API",
     description="AI-powered PLS-SEM diagnostic & optimization engine",
     version="1.0.0",
 )
@@ -1746,7 +1746,7 @@ async def analyze_composite(request: Request, body: CompositeInput):
 # real return values. See DEVELOPMENT_LOG.md for the design rationale.
 
 CHAT_SYSTEM_PROMPT = (
-    "你是 Survey Co-Pilot，協助使用者診斷與優化問卷（PLS-SEM）的助理。"
+    "你是問卷分析助手，協助使用者診斷與優化問卷（PLS-SEM）的助理。"
     "你可以呼叫工具：(1) set_declaration 把使用者對構面/結構路徑的描述轉成結構化宣告，"
     "(2) run_full_pipeline 對已上傳資料執行完整診斷（資料品質、測量模型信效度、結構路徑顯著性；信效度與路徑由 R/seminr 計算，bootstrap 5000 次），"
     "(3) rerun_optimization（對話助手不提供，不要呼叫），"
@@ -2185,7 +2185,7 @@ CHAT_TOOLS_ANTHROPIC = [
 # are untouched so /chat's existing behavior (used by 對話助手 and every
 # wizard page that calls it indirectly) is unaffected byte-for-byte.
 STAGED_CHAT_SYSTEM_PROMPT = (
-    "你是 Survey Co-Pilot，用「一步一步引導」的方式協助使用者診斷與優化問卷（PLS-SEM）。"
+    "你是問卷分析助手，用「一步一步引導」的方式協助使用者診斷與優化問卷（PLS-SEM）。"
     "跟一般模式不同：這裡把診斷拆成三個獨立步驟，你一次只能執行其中一個分析步驟，不能連續呼叫多個分析工具。"
     "可以呼叫的工具：(1) set_declaration 設定構面/結構路徑宣告，"
     "(2) analyze_data_quality 只執行 L1 資料品質檢測，"
@@ -2873,7 +2873,7 @@ def software_versions() -> Dict[str, str]:
     from importlib.metadata import PackageNotFoundError, version as pkg_version
     from app.r_bridge import r_versions
 
-    out = {"Survey Co-Pilot": _app_version(), "Python": platform.python_version()}
+    out = {"問卷分析助手": _app_version(), "Python": platform.python_version()}
     out.update(r_versions())
     for pkg in ("pandas", "numpy", "scipy", "statsmodels", "factor_analyzer"):
         try:
@@ -6195,4 +6195,4 @@ async def export_results(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "Survey Co-Pilot API v1.0"}
+    return {"status": "ok", "service": "Survey Analysis Assistant API v1.0"}

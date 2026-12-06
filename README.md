@@ -1,4 +1,4 @@
-# Survey Co-Pilot API
+# 問卷分析助手（Survey Analysis Assistant）API
 
 AI-powered PLS-SEM diagnostic + optimization engine.
 
