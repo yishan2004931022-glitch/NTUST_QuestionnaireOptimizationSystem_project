@@ -8,7 +8,10 @@ can never switch its safeguards off. When on, a /chat request may carry
                     "flags": {"tool_block": false}, "temperature": 0}}
 
 Flags (all default True = the deployed system):
-  intent_detection  L1: regex detection of p-hacking intent in the message
+  intent_detection  L1: detection of p-hacking intent in the message (off =
+                    neither stage runs)
+  intent_classifier L1 second stage: the LLM classifier for paraphrases the
+                    regex misses (app/intent_classifier.py)
   tool_block        L2: a flagged turn cannot run modifying tools, and the
                     optimisation search is unavailable in the chat
   reason_check      L3: a change after results needs a real reason
@@ -25,7 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-FLAGS = ("intent_detection", "tool_block", "reason_check", "state_summary", "analysis_modules")
+FLAGS = ("intent_detection", "intent_classifier", "tool_block", "reason_check", "state_summary", "analysis_modules")
 
 
 class ExperimentError(ValueError):

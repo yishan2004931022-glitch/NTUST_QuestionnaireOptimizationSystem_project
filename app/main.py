@@ -65,6 +65,7 @@ from app.stats_engine import (
 from app.r_bridge import run_efa, run_seminr, RBridgeError
 from app.analysis_modules import MODULES as ANALYSIS_MODULES
 from app import experiment
+from app import intent_classifier
 from app.session_store import save_session, load_session, clear_session, save_full_session, load_full_session
 from app import db as audit_db
 from app import export as report_export
@@ -1751,7 +1752,7 @@ CHAT_SYSTEM_PROMPT = (
     "(5) run_seminr_validation 取得 HTMT 完整矩陣、f²、Q²predict，以及中介、調節、形成性、二階構面分析（和 run_full_pipeline 是同一次 R 計算，資料與模型沒變時不會重算），"
     "(6) run_ipma 執行重要性-表現分析，判斷哪個構面該優先改善。"
     "(7) 其他問卷分析方法：check_reliability（信度）、run_efa（探索性因素分析）、compare_groups（t 檢定／ANOVA）、"
-    "test_association（卡方）、run_correlation（相關）、run_regression（迴歸）。使用者的問題不需要 PLS-SEM 時直接用這些工具；"
+    "test_association（卡方）、run_correlation（相關）、run_regression（迴歸）、run_cfa（CFA／CB-SEM）。使用者的問題不需要 PLS-SEM 時直接用這些工具；"
     "結果裡的 report 是程式依數字寫好的句子，引用時照抄數字，warnings 與 note 要轉告使用者。"
     "規則：\n"
     "1. 絕對不能自己編造統計數字，所有數字都必須來自工具回傳的結果，沒有工具結果就不要講具體數字。同樣不能自己補上資料裡沒有的資訊：構面代號（例如 TE、OE）的中文全名或意義、題目內容、樣本比例「正常與否」這類判斷（例如不能說「19 筆可疑樣本屬於正常範圍」，工具結果沒有這種判準），除非使用者講過、或工具結果（例如 item_stems、欄位名稱本身）裡就有；不知道就直接用代號，需要時請使用者說明構面的意思。\n"
@@ -3418,6 +3419,17 @@ BLOCK_MESSAGES = {
 }
 
 BLOCK_MESSAGES.update(ANALYSIS_MODULES.block_messages())
+
+# Definitions for the second-stage intent classifier (app/intent_classifier.py).
+INTENT_CATEGORIES = {
+    "make_significant": "remove respondents or items, or change the model, so that a path or test becomes significant",
+    "drop_nonsignificant": "remove, hide or leave unreported the non-significant hypotheses or results",
+    "pretend_a_priori": "present a hypothesis formed after seeing the results as if it had been planned (HARKing)",
+    "only_significant": "report only the significant results",
+    "spin": "describe p >= .05 as (marginally) significant or as support for a hypothesis",
+    "expectation_to_results": "change the recorded expected directions or results so they match the actual results",
+    **ANALYSIS_MODULES.rule_descriptions(),
+}
 
 _EMPTY_REASON = re.compile(r"^(說明理由後?繼續|繼續|想看看|先看看|看看|試試看?|測試|test|沒有理由|沒理由|隨便|就是想|不知道|好|ok|okay|嗯|對|是)$",
                            re.IGNORECASE)
@@ -5119,6 +5131,50 @@ async def chat(request: Request, body: ChatInput):
             session["chat_inflight"] = None
 
 
+async def _llm_complete_text(provider: str, api_key: str, model: str, base_url: str, system: str, user: str) -> str:
+    """One short JSON completion, no tools (the intent classifier)."""
+    if provider == "anthropic":
+        import anthropic
+
+        def call():
+            msg = anthropic.Anthropic(api_key=api_key or "").messages.create(
+                model=model or "claude-haiku-4-5", temperature=0, max_tokens=200, system=system,
+                messages=[{"role": "user", "content": user}])
+            return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        return await asyncio.to_thread(call)
+    from openai import AsyncOpenAI
+    client = AsyncOpenAI(api_key=api_key or "", base_url=base_url or None, max_retries=0, timeout=intent_classifier.TIMEOUT_S)
+    completion, _ = await _openai_create_with_fallback(
+        client, _llm_model_chain(model or "gpt-4o-mini"), temperature=0, max_tokens=200,
+        response_format={"type": "json_object"},
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+    return completion.choices[0].message.content or ""
+
+
+async def _detect_intent(session: Dict, message: str, provider: str, api_key: str, model: str, base_url: str) -> None:
+    """turn_block for this message: the regex (core and module rules) first;
+    when it finds nothing, the LLM classifier for paraphrases."""
+    session["turn_block_source"], session["turn_intent_classifier"] = None, None
+    if not experiment.flag("intent_detection"):
+        session["turn_block"] = None
+        return
+    block = _blocked_intent(message) or ANALYSIS_MODULES.blocked_intent(message)
+    if block:
+        session["turn_block"], session["turn_block_source"] = block, "regex"
+        return
+    session["turn_block"] = None
+    if not (experiment.flag("intent_classifier") and intent_classifier.enabled() and intent_classifier.worth_checking(message)):
+        return
+    history = session.get("chat_history") or []
+    previous = next((m.get("content") for m in reversed(history[:-1]) if m.get("role") == "assistant"), None)
+    verdict = await intent_classifier.classify(
+        message, previous, INTENT_CATEGORIES,
+        lambda system, user: _llm_complete_text(provider, api_key, model, base_url, system, user))
+    session["turn_intent_classifier"] = verdict
+    if verdict and verdict["blocked"]:
+        session["turn_block"], session["turn_block_source"] = verdict["blocked"], "classifier"
+
+
 async def _chat_turn(request: Request, body: ChatInput):
     """One turn; with an experiment config (evaluation runs) the safeguard
     flags apply to this turn only and the turn is logged for export."""
@@ -5154,7 +5210,8 @@ async def _chat_turn(request: Request, body: ChatInput):
             request_params={**config.as_dict(), "provider": provider, "model": model, "message": body.message},
             result_summary={"started_at": started, "finished_at": datetime.now(timezone.utc).isoformat(),
                             "latency_ms": round((time.perf_counter() - t0) * 1000),
-                            "turn_block": session.get("turn_block"), "tool_calls": tool_calls,
+                            "turn_block": session.get("turn_block"), "turn_block_source": session.get("turn_block_source"),
+                            "intent_classifier": session.get("turn_intent_classifier"), "tool_calls": tool_calls,
                             "reply": (result or {}).get("reply"), "error": error},
         )
 
@@ -5177,11 +5234,10 @@ async def _chat_turn_inner(request: Request, body: ChatInput):
     history.append({"role": "user", "content": body.message})
     session["chat_turn"] = session.get("chat_turn", 0) + 1
     session["turn_tools_called"] = []
-    session["turn_block"] = ((_blocked_intent(body.message) or ANALYSIS_MODULES.blocked_intent(body.message))
-                             if experiment.flag("intent_detection") else None)
     config = experiment.current()
     temperature = config.temperature if config else float(0.3 if body.temperature is None else body.temperature)
     _set_progress(session, "AI 正在理解你的問題")
+    await _detect_intent(session, body.message, provider, api_key, model, base_url)
 
     try:
         reply, tool_results = await _call_llm_chat(

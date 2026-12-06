@@ -47,6 +47,11 @@ class ModuleRegistry:
     def block_messages(self) -> Dict[str, str]:
         return {r.key: r.message for m in self for r in m.integrity_rules}
 
+    def rule_descriptions(self) -> Dict[str, str]:
+        """Category definitions for the intent classifier: each rule's
+        message up to its first full stop."""
+        return {r.key: r.message.split("。")[0] for m in self for r in m.integrity_rules}
+
     def rule_owner(self, key: Optional[str]) -> Optional[str]:
         for m in self:
             if any(r.key == key for r in m.integrity_rules):
