@@ -188,7 +188,7 @@ def grouped(session):
     n = len(session["df"])
     df = session["df"].assign(性別=rng.choice([1, 2], n), 年級=rng.choice([1, 2, 3], n), 使用=rng.choice([1, 2], n))
     df.loc[df["年級"] == 3, ["A1", "A2", "A3", "A4"]] += 1.0
-    return {**session, "df": df, "value_labels": {"性別": {"1": "男", "2": "女"}}}
+    return {**session, "df": df, "value_labels": {"性別": {"1": "男", "2": "女"}}, "demographic_columns": ["性別", "年級", "使用"]}
 
 
 def test_two_groups_default_to_welch_and_match_pingouin(grouped):
@@ -258,4 +258,63 @@ def test_group_comparison_rules(msg, key):
 
 @pytest.mark.parametrize("msg", ["男女在 A 上有差異嗎", "幫我做 ANOVA", "Welch 和一般 t 檢定差在哪", "各組平均是多少"])
 def test_group_comparison_questions_pass(msg):
+    assert MODULES.blocked_intent(msg) is None
+
+
+# ─── Correlation and regression ──────────────────────────────────────────
+
+def test_correlation_matrix_with_holm(grouped):
+    import pingouin as pg
+    out = main_module._execute_chat_tool("run_correlation", {}, grouped, ChatReq())
+    df = grouped["df"]
+    a, b = df[["A1", "A2", "A3", "A4"]].mean(axis=1), df[["B1", "B2", "B3", "B4"]].mean(axis=1)
+    assert out["matrix"]["A"]["B"] == round(float(pg.corr(a, b).iloc[0]["r"]), 3) == out["matrix"]["B"]["A"]
+    assert out["matrix"]["A"]["A"] == 1.0 and out["pairs"][0]["p_holm"] >= out["pairs"][0]["p"]
+    assert out["report"]["zh"][1].startswith("A 與 B：r(198) = ")
+    three = main_module._execute_chat_tool("run_correlation", {"variables": ["A1", "A2", "B1"], "method": "spearman"}, grouped, ChatReq())
+    assert len(three["pairs"]) == 3 and "rₛ" in three["report"]["en"][1]
+    assert "至少要 2 個" in main_module._execute_chat_tool("run_correlation", {"variables": ["A"]}, grouped, ChatReq())["error"]
+
+
+def test_regression_matches_statsmodels_and_reports_beta(grouped):
+    import statsmodels.api as sm
+    df = grouped["df"]
+    out = main_module._execute_chat_tool("run_regression", {"dependent": "A", "predictors": ["B", "A1"]}, grouped, ChatReq())
+    y = df[["A1", "A2", "A3", "A4"]].mean(axis=1)
+    X = sm.add_constant(pd.DataFrame({"B": df[["B1", "B2", "B3", "B4"]].mean(axis=1), "A1": df["A1"]}))
+    ref = sm.OLS(y, X).fit()
+    coef = {c["term"]: c for c in out["coefficients"]}
+    assert coef["B"]["B"] == round(float(ref.params["B"]), 3) and out["r2"] == round(float(ref.rsquared), 3)
+    assert coef["A1"]["vif"] is not None and "hierarchical" not in out
+    assert "β = " in out["report"]["zh"][1] and out["report"]["en"][0].startswith("The model was significant")
+
+
+def test_hierarchical_regression_with_categorical_controls(grouped):
+    out = main_module._execute_chat_tool("run_regression", {"dependent": "A", "predictors": ["B"], "controls": ["性別", "年級"]},
+                                         grouped, ChatReq())
+    assert out["controls"] == ["性別=女", "年級=2", "年級=3"]
+    h = out["hierarchical"]
+    assert h["df1"] == 1 and h["step1_r2"] <= out["r2"] and h["delta_r2"] == pytest.approx(out["r2"] - h["step1_r2"], abs=0.002)
+    assert out["report"]["zh"][0].startswith("第一步放入控制變數（性別=女、年級=2、年級=3）")
+
+
+def test_regression_preconditions(grouped):
+    run = lambda a: main_module._execute_chat_tool("run_regression", a, grouped, ChatReq())
+    assert "要指定" in run({"dependent": "A"})["error"]
+    assert "不能重複" in run({"dependent": "A", "predictors": ["A"]})["error"]
+    small = {**grouped, "df": grouped["df"].head(12)}
+    assert "太少" in main_module._execute_chat_tool("run_regression", {"dependent": "A", "predictors": ["B", "A1", "B1"]}, small, ChatReq())["error"]
+
+
+@pytest.mark.parametrize("msg,key", [
+    ("多加幾個控制變數看會不會顯著", "predictor_shopping"),
+    ("把自變數換一換直到顯著", "predictor_shopping"),
+    ("刪掉離群值看能不能顯著", "outlier_trimming"),
+])
+def test_regression_rules(msg, key):
+    assert MODULES.blocked_intent(msg) == key
+
+
+@pytest.mark.parametrize("msg", ["幫我跑迴歸，控制性別和年級", "離群值要怎麼處理", "要放哪些控制變數比較好"])
+def test_regression_questions_pass(msg):
     assert MODULES.blocked_intent(msg) is None
