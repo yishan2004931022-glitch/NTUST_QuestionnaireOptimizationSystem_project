@@ -337,6 +337,17 @@ def get_audit_history(user_id: str, dataset_id: Optional[int] = None, limit: int
     return [_audit_row_to_dict(r) for r in rows]
 
 
+def get_audit_by_action(action: str, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Every row of one action, oldest first (experiment-log export)."""
+    query, params = "SELECT * FROM audit_log WHERE action = ?", [action]
+    if user_id is not None:
+        query += " AND user_id = ?"
+        params.append(user_id)
+    with _connect() as conn:
+        rows = conn.execute(query + " ORDER BY id ASC", params).fetchall()
+    return [_audit_row_to_dict(r) for r in rows]
+
+
 def _audit_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "id": row["id"],

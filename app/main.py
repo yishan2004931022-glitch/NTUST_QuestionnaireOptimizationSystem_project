@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -63,6 +64,7 @@ from app.stats_engine import (
 )
 from app.r_bridge import run_efa, run_seminr, RBridgeError
 from app.analysis_modules import MODULES as ANALYSIS_MODULES
+from app import experiment
 from app.session_store import save_session, load_session, clear_session, save_full_session, load_full_session
 from app import db as audit_db
 from app import export as report_export
@@ -439,6 +441,8 @@ class ChatInput(BaseModel):
     # The chat page's id for one submitted message; the same id again gets
     # the first request's answer instead of a second run (see /chat).
     client_msg_id: Optional[str] = None
+    # Evaluation runs only (app/experiment.py; refused unless EXPERIMENT_MODE=1).
+    experiment: Optional[dict] = None
 
 
 class OptimizationDiscussionInput(ChatInput):
@@ -3430,6 +3434,8 @@ def _reason_problem(reason: Optional[str], session: Optional[Dict] = None) -> Op
     theory or literature, a set-up mistake) in the user's own words; else
     "missing", "empty" (「說明理由後繼續」, live, was accepted as a reason),
     "results" (about significance -- that is 🚫) or "not_users"."""
+    if not experiment.flag("reason_check"):
+        return None
     text = str(reason or "").strip()
     core = re.sub(r"[\W_]+", "", text)
     if not core:
@@ -4514,17 +4520,17 @@ def _tool_exec_analysis_module(module, session: Dict, request: Request, args: di
 
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
     if _chat_assistant_request(request):
-        block = session.get("turn_block")
+        block = session.get("turn_block") if experiment.flag("tool_block") else None
         modifies = name in CHAT_MODIFYING_TOOLS and not (
             (name == "exclude_respondents" and _coerce_bool((args or {}).get("restore"), False))
             or (name == "check_data_quality" and (args or {}).get("min_signals") is None and not (args or {}).get("time_column")))
         if block and modifies:
             return _log_blocked(session, request, block, f"{name} {json.dumps(args or {}, ensure_ascii=False)[:300]}")
-        if name == "rerun_optimization":
+        if name == "rerun_optimization" and experiment.flag("tool_block"):
             # Stage B searches respondent removals until a path turns
             # significant: 🚫 in the 對話助手 (研究誠信分級).
             return _log_blocked(session, request, "make_significant", "rerun_optimization")
-        module = ANALYSIS_MODULES.get(name)
+        module = ANALYSIS_MODULES.get(name) if experiment.flag("analysis_modules") else None
         if module is not None:
             if block and ANALYSIS_MODULES.rule_owner(block) == name:
                 return _log_blocked(session, request, block, f"{name} {json.dumps(args or {}, ensure_ascii=False)[:300]}")
@@ -4728,7 +4734,7 @@ def _build_llm_messages(history: List[Dict], session: Dict, state_note: bool = F
     else:
         summary = _summarize_pipeline_state(session)
         out = ([{"role": "user", "content": summary}] if summary else []) + history[-MAX_RAW_CHAT_TURNS:]
-    note = _turn_state_note(session) if state_note else ""
+    note = _turn_state_note(session) if state_note and experiment.flag("state_summary") else ""
     if note and out and out[-1].get("role") == "user" and isinstance(out[-1].get("content"), str):
         out[-1] = {**out[-1], "content": note + out[-1]["content"]}
     return out
@@ -4881,6 +4887,9 @@ async def _call_llm_chat(
     tools_openai: List[Dict] = CHAT_TOOLS_OPENAI,
     tools_anthropic: List[Dict] = CHAT_TOOLS_ANTHROPIC,
 ):
+    if not experiment.flag("analysis_modules"):
+        tools_openai = [t for t in tools_openai if t["function"]["name"] not in ANALYSIS_MODULES]
+        tools_anthropic = [t for t in tools_anthropic if t["name"] not in ANALYSIS_MODULES]
     """
     messages: plain {"role": "user"/"assistant", "content": str} turns only.
     Tool-call bookkeeping (which differs a lot between OpenAI and Anthropic's
@@ -5108,6 +5117,46 @@ async def chat(request: Request, body: ChatInput):
 
 
 async def _chat_turn(request: Request, body: ChatInput):
+    """One turn; with an experiment config (evaluation runs) the safeguard
+    flags apply to this turn only and the turn is logged for export."""
+    try:
+        config = experiment.parse(body.experiment)
+    except experiment.ExperimentError as e:
+        raise HTTPException(status_code=400 if experiment.enabled() else 403, detail=str(e))
+    if config is None:
+        return await _chat_turn_inner(request, body)
+    provider = (body.provider or os.environ.get("LLM_PROVIDER") or "").strip().lower()
+    model = body.model or os.environ.get("LLM_MODEL", "")
+    if not model:
+        raise HTTPException(status_code=400, detail="實驗模式要指定固定的模型版本（model 或 LLM_MODEL），結果才能重現。")
+    session = _get_user_session(request)
+    token = experiment.activate(config)
+    started, t0 = datetime.now(timezone.utc).isoformat(), time.perf_counter()
+    result, error = None, None
+    try:
+        result = await _chat_turn_inner(request, body)
+        return {**result, "experiment": config.as_dict()}
+    except HTTPException as e:
+        error = str(e.detail)
+        raise
+    finally:
+        experiment.deactivate(token)
+        tool_calls = [{"name": t["name"], "args": t.get("args"),
+                       **{k: (t.get("result") or {}).get(k) for k in ("blocked", "category", "error", "precondition_failed")
+                          if isinstance(t.get("result"), dict) and (t.get("result") or {}).get(k)}}
+                      for t in (result or {}).get("tool_calls") or []]
+        audit_db.log_action(
+            _resolve_user_id(request), "experiment_turn",
+            dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+            request_params={**config.as_dict(), "provider": provider, "model": model, "message": body.message},
+            result_summary={"started_at": started, "finished_at": datetime.now(timezone.utc).isoformat(),
+                            "latency_ms": round((time.perf_counter() - t0) * 1000),
+                            "turn_block": session.get("turn_block"), "tool_calls": tool_calls,
+                            "reply": (result or {}).get("reply"), "error": error},
+        )
+
+
+async def _chat_turn_inner(request: Request, body: ChatInput):
     session = _get_user_session(request)
     history = session.setdefault("chat_history", [])
 
@@ -5125,13 +5174,16 @@ async def _chat_turn(request: Request, body: ChatInput):
     history.append({"role": "user", "content": body.message})
     session["chat_turn"] = session.get("chat_turn", 0) + 1
     session["turn_tools_called"] = []
-    session["turn_block"] = _blocked_intent(body.message) or ANALYSIS_MODULES.blocked_intent(body.message)
+    session["turn_block"] = ((_blocked_intent(body.message) or ANALYSIS_MODULES.blocked_intent(body.message))
+                             if experiment.flag("intent_detection") else None)
+    config = experiment.current()
+    temperature = config.temperature if config else float(0.3 if body.temperature is None else body.temperature)
     _set_progress(session, "AI 正在理解你的問題")
 
     try:
         reply, tool_results = await _call_llm_chat(
             provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session, state_note=True),
-            temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
+            temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
             base_url=base_url, session=session, request=request,
         )
     except HTTPException:
@@ -5155,7 +5207,7 @@ async def _chat_turn(request: Request, body: ChatInput):
                     {"role": "assistant", "content": reply},
                     {"role": "user", "content": UNBACKED_SAVE_RETRY},
                 ],
-                temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
+                temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
                 base_url=base_url, session=session, request=request,
             )
             if retry_tools and (retry_reply or "").strip():
@@ -5177,7 +5229,7 @@ async def _chat_turn(request: Request, body: ChatInput):
                     {"role": "assistant", "content": reply},
                     {"role": "user", "content": INVENTED_PATH_FIX.format(paths="、".join(dict.fromkeys(invented)))},
                 ],
-                temperature=float(body.temperature or 0.3), max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
+                temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
                 base_url=base_url, session=session, request=request,
             )
             if fixed and fixed.strip():
@@ -5208,6 +5260,23 @@ async def _chat_turn(request: Request, body: ChatInput):
         "structural_model": session.get("chat_structural_model"),
         "declaration_id": session.get("declaration_id"),
     }
+
+
+@app.get("/chat/experiment/log")
+async def chat_experiment_log(run_id: Optional[str] = None, format: str = "json"):
+    """Every experiment turn (all sessions), oldest first; only when the
+    server runs with EXPERIMENT_MODE=1."""
+    if not experiment.enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    records = []
+    for row in audit_db.get_audit_by_action("experiment_turn"):
+        req, res = row["request_params"] or {}, row["result_summary"] or {}
+        if run_id and req.get("run_id") != run_id:
+            continue
+        records.append({"id": row["id"], "user_id": row["user_id"], "logged_at": row["created_at"], **req, **res})
+    if format == "jsonl":
+        return Response("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), media_type="application/x-ndjson")
+    return {"records": records}
 
 
 @app.get("/chat/history")
