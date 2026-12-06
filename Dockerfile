@@ -23,7 +23,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Install R packages required by R wrappers
-RUN Rscript -e 'options(repos="https://cloud.r-project.org"); install.packages(c("psych","magrittr","seminr"), dependencies=TRUE)'
+RUN Rscript -e 'options(repos="https://cloud.r-project.org"); install.packages(c("psych","magrittr","seminr","lavaan"), dependencies=TRUE)'
 
 # Copy app
 COPY . .

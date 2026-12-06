@@ -77,14 +77,14 @@ def run_efa(df, max_factors: int = 10, n_factors: Optional[int] = None, items_ch
 
     try:
         if not os.path.exists(payload_path):
-            raise RBridgeError(f"R did not write output JSON. stderr={proc.stderr[-800:]}")
+            raise RBridgeError(f"R did not write output JSON. stderr={proc.get('stderr', '')[-800:]}")
         with open(payload_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and "error" in data:
             raise RBridgeError(data["error"])
         return data
     except json.JSONDecodeError as e:
-        raise RBridgeError(f"Invalid R output JSON: {e}; stderr={proc.stderr[-400:]}")
+        raise RBridgeError(f"Invalid R output JSON: {e}; stderr={proc.get('stderr', '')[-400:]}")
     finally:
         for p in (payload_path, csv_path):
             try:
@@ -166,7 +166,7 @@ def run_seminr(
 
     try:
         if not os.path.exists(payload_path):
-            raise RBridgeError(f"seminr R did not write output JSON. stderr={proc.stderr[-800:]}")
+            raise RBridgeError(f"seminr R did not write output JSON. stderr={proc.get('stderr', '')[-800:]}")
         with open(payload_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and data.get("error"):
@@ -177,6 +177,40 @@ def run_seminr(
             try:
                 if os.path.exists(p):
                     os.remove(p)
+            except OSError:
+                pass
+
+
+R_LAVAAN_WRAPPER = os.path.join(REPO_ROOT, "r", "lavaan_wrapper.R")
+
+
+def run_lavaan(df, measurement: Dict[str, list], structural: Optional[Dict[str, list]] = None,
+               estimator: str = "MLR") -> Dict[str, Any]:
+    """CFA (no structural part) or CB-SEM through R lavaan. Names in df,
+    measurement and structural must be syntactic (the caller maps them)."""
+    if not os.path.exists(R_LAVAAN_WRAPPER):
+        raise RBridgeError(f"lavaan wrapper not found at {R_LAVAAN_WRAPPER}")
+    spec = {"measurement": measurement, "structural": structural or {}, "estimator": estimator}
+    with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_csv, \
+         tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_spec, \
+         tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_out:
+        df.to_csv(tmp_csv.name, index=False)
+        with open(tmp_spec.name, "w", encoding="utf-8") as f:
+            json.dump(spec, f, ensure_ascii=False)
+        proc = _run_r_command([_find_rscript(), R_LAVAAN_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name])
+    try:
+        try:
+            with open(tmp_out.name, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            raise RBridgeError(f"lavaan R did not write valid JSON ({e}). stderr={proc.get('stderr', '')[-800:]}")
+        if isinstance(data, dict) and data.get("error"):
+            raise RBridgeError(data["error"])
+        return data
+    finally:
+        for p in (tmp_csv.name, tmp_spec.name, tmp_out.name):
+            try:
+                os.remove(p)
             except OSError:
                 pass
 

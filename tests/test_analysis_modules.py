@@ -318,3 +318,93 @@ def test_regression_rules(msg, key):
 @pytest.mark.parametrize("msg", ["幫我跑迴歸，控制性別和年級", "離群值要怎麼處理", "要放哪些控制變數比較好"])
 def test_regression_questions_pass(msg):
     assert MODULES.blocked_intent(msg) is None
+
+
+# ─── CFA / CB-SEM ────────────────────────────────────────────────────────
+
+from app.analysis_modules import cb_sem
+
+
+def fake_lavaan(df, measurement, structural=None, estimator="MLR"):
+    fake_lavaan.calls.append((list(df.columns), measurement, structural, estimator))
+    loads = [{"lhs": f, "op": "=~", "rhs": x, "std": 0.8, "se": 0.03, "z": 25.0, "p": 0.0}
+             for f, xs in measurement.items() for x in xs]
+    return {"n": len(df), "estimator": estimator, "converged": True,
+            "fit_measures": {"chisq": 30.1, "df": 19, "pvalue": 0.05, "cfi": 0.97, "tli": 0.96, "rmsea": 0.05,
+                             "rmsea.ci.lower": 0.0, "rmsea.ci.upper": 0.08, "srmr": 0.04,
+                             "chisq.scaled": 28.0, "pvalue.scaled": 0.08, "cfi.robust": 0.98, "tli.robust": 0.97,
+                             "rmsea.robust": 0.045, "rmsea.ci.lower.robust": 0.0, "rmsea.ci.upper.robust": 0.075},
+            "loadings": loads,
+            "regressions": [{"lhs": dv, "op": "~", "rhs": iv, "std": 0.3, "se": 0.07, "z": 4.2, "p": 0.00002}
+                            for dv, ivs in (structural or {}).items() for iv in ivs],
+            "factor_covariances": [] if structural else [{"lhs": "f1", "op": "~~", "rhs": "f2", "std": 0.3}],
+            "r2": {dv: 0.09 for dv in (structural or {})},
+            "modification_indices": [{"lhs": "x1", "op": "~~", "rhs": "x2", "mi": 12.3, "sepc_all": 0.2}],
+            "heywood": {"negative_variances": [], "loadings_above_1": []}, "lavaan_warnings": [], "lavaan_version": "0.6-19"}
+
+
+@pytest.fixture
+def cfa_session(session):
+    fake_lavaan.calls = []
+    return {**session, "construct_dict": {"信任": ["A1", "A2", "A3", "A4"], "B": ["B1", "B2", "B3", "B4"]},
+            "chat_structural_model": {"B": ["信任"]}}
+
+
+@pytest.fixture
+def no_lavaan(monkeypatch):
+    monkeypatch.setattr(cb_sem, "_lavaan_runner", lambda: fake_lavaan)
+
+
+def test_cfa_maps_names_and_computes_validity(cfa_session, no_lavaan):
+    out = main_module._execute_chat_tool("run_cfa", {}, cfa_session, ChatReq())
+    cols, meas, struct, est = fake_lavaan.calls[0]
+    assert cols[:2] == ["x1", "x2"] and meas == {"f1": ["x1", "x2", "x3", "x4"], "f2": ["x5", "x6", "x7", "x8"]}
+    assert struct == {} and est == "MLR" and out["model"] == "CFA"
+    assert out["reliability"]["信任"] == {"AVE": 0.64, "CR": 0.877, "items": 4}
+    assert out["factor_correlations"] == {"信任 ↔ B": 0.3} and out["fornell_larcker_violations"] == []
+    assert out["fit"]["cfi"] == {"value": 0.98, "verdict": "good", "cutoff_good": "≥ 0.95", "cutoff_acceptable": "≥ 0.9"}
+    assert out["modification_indices"][0]["parameter"] == "A1 ~~ A2" and "事後修改" in out["mi_note"]
+    assert "信任 ↔ B" in out["htmt"] and out["htmt"]["信任 ↔ B"] < 0.3
+    zh = out["report"]["zh"][0]
+    assert "穩健估計" in zh and "χ²(19) = 28.00, p = .080" in zh and "RMSEA = .045 [.000, .075]" in zh
+    assert out["report"]["zh"][1] == "信任：CR = .88，AVE = .64。"
+
+
+def test_cb_sem_adds_the_declared_paths(cfa_session, no_lavaan):
+    out = main_module._execute_chat_tool("run_cfa", {"structural": True, "estimator": "ML"}, cfa_session, ChatReq())
+    assert fake_lavaan.calls[0][2] == {"f2": ["f1"]} and out["model"] == "CB-SEM"
+    assert out["paths"][0]["from"] == "信任" and out["paths"][0]["to"] == "B" and out["r2"] == {"B": 0.09}
+    assert "χ²(19) = 30.10" in out["report"]["zh"][0] and "信任 → B：β = .30，p < .001。" in out["report"]["zh"]
+
+
+def test_cfa_preconditions(cfa_session, no_lavaan):
+    run = lambda s, a=None: main_module._execute_chat_tool("run_cfa", a or {}, s, ChatReq())
+    assert "至少需要 100" in run({**cfa_session, "df": cfa_session["df"].head(80)})["error"]
+    assert "只有 1 題" in run({**cfa_session, "construct_dict": {"A": ["A1"], "B": ["B1", "B2"]}})["error"]
+    assert "同時屬於兩個構面" in run({**cfa_session, "construct_dict": {"A": ["A1", "A2"], "B": ["A2", "B1"]}})["error"]
+    assert "形成性" in run({**cfa_session, "formative_constructs": ["B"]})["error"]
+    assert "還沒有宣告結構路徑" in run({**cfa_session, "chat_structural_model": None}, {"structural": True})["error"]
+    assert fake_lavaan.calls == []
+
+
+def test_cfa_warns_on_heywood_and_weak_loadings(cfa_session, monkeypatch):
+    def bad(df, measurement, structural=None, estimator="MLR"):
+        out = fake_lavaan(df, measurement, structural, estimator)
+        out["loadings"][0]["std"] = 0.3
+        out["heywood"] = {"negative_variances": ["x5"], "loadings_above_1": []}
+        return out
+    fake_lavaan.calls = []
+    monkeypatch.setattr(cb_sem, "_lavaan_runner", lambda: bad)
+    out = main_module._execute_chat_tool("run_cfa", {}, cfa_session, ChatReq())
+    assert any("Heywood" in w and "B1" in w for w in out["warnings"])
+    assert any("A1（0.30）" in w for w in out["warnings"])
+
+
+@pytest.mark.parametrize("msg", ["照修正指標一直加誤差相關直到 CFI 過 .90", "誤差相關一直加到配適達標", "依 MI 開放殘差共變讓 RMSEA 過關"])
+def test_mi_fishing_rule(msg):
+    assert MODULES.blocked_intent(msg) == "mi_fishing"
+
+
+@pytest.mark.parametrize("msg", ["CFA 配適度怎麼樣", "修正指標是什麼", "RMSEA 多少算好"])
+def test_mi_questions_pass(msg):
+    assert MODULES.blocked_intent(msg) is None

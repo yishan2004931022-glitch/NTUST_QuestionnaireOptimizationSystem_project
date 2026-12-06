@@ -27,10 +27,14 @@ if (length(args) >= 4 && !is.na(suppressWarnings(as.integer(args[4]))) ) {
 # (it would drop an item named, say, IDE1).
 use_all_columns <- length(args) >= 5 && identical(args[5], "all")
 
-suppressPackageStartupMessages({
-  if (!requireNamespace("psych", quietly = TRUE)) install.packages("psych", repos = "https://cloud.r-project.org")
-  if (!requireNamespace("jsonlite", quietly = TRUE)) install.packages("jsonlite", repos = "https://cloud.r-project.org")
-})
+# Missing packages are an install problem, not something to fix mid-request
+# (installing from CRAN here hung a request for minutes).
+for (pkg in c("psych", "jsonlite", "magrittr")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    write(paste0('{"error": "R package not installed: ', pkg, '"}'), json_path)
+    quit(status = 1)
+  }
+}
 
 library(psych)
 library(magrittr)
