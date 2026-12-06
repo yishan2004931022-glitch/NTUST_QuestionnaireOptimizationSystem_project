@@ -18,6 +18,12 @@ from typing import Dict, List, Optional, Tuple
 
 import streamlit as st
 from streamlit_flow import streamlit_flow
+
+from i18n import sep, tr
+
+# β-source labels from /chat/path-results (shared backend text).
+_SOURCE_EN = {"R 完整版驗證": "the full R validation", "R/seminr": "R/seminr",
+              "快速診斷（論文數字以 R 完整版為準）": "the quick diagnosis (report the full R validation's numbers)"}
 from streamlit_flow.elements import StreamlitFlowEdge, StreamlitFlowNode
 from streamlit_flow.state import StreamlitFlowState
 
@@ -90,7 +96,7 @@ def _edge_style(results: Dict[str, Dict], h: Optional[int], iv: str, dv: str) ->
     """Label, line style and colour -- the sidebar diagram's: blue with
     H-number, β and stars when significant; grey dashed when not."""
     if h is None:
-        return "新增（未套用）", {"stroke": "#d97706", "strokeWidth": 2, "strokeDasharray": "6 4"}, "#d97706"
+        return tr("新增（未套用）", "New (not applied)"), {"stroke": "#d97706", "strokeWidth": 2, "strokeDasharray": "6 4"}, "#d97706"
     r = results.get(f"{iv}→{dv}")
     if not r or r.get("beta") is None or r.get("p_value") is None:
         return f"H{h}", {"stroke": "#1a56db", "strokeWidth": 2}, "#1a56db"
@@ -175,9 +181,9 @@ def _paths(flow) -> Dict[str, List[str]]:
 def _diff(cd0, sm0, cd, sm) -> List[str]:
     pairs = lambda m: {(iv, dv) for dv, ivs in m.items() for iv in ivs}
     at0 = {i: c for c, its in cd0.items() for i in its}
-    lines = [f"➕ 新增路徑 {a} → {b}" for a, b in sorted(pairs(sm) - pairs(sm0))]
-    lines += [f"➖ 刪除路徑 {a} → {b}" for a, b in sorted(pairs(sm0) - pairs(sm))]
-    lines += [f"🔀 {_item_label(c, i)} 改到 {c}（原本在 {at0[i]}）" for c, its in cd.items() for i in its if i in at0 and at0[i] != c]
+    lines = [tr(f"➕ 新增路徑 {a} → {b}", f"➕ add path {a} → {b}") for a, b in sorted(pairs(sm) - pairs(sm0))]
+    lines += [tr(f"➖ 刪除路徑 {a} → {b}", f"➖ remove path {a} → {b}") for a, b in sorted(pairs(sm0) - pairs(sm))]
+    lines += [tr(f"🔀 {_item_label(c, i)} 改到 {c}（原本在 {at0[i]}）", f"🔀 {_item_label(c, i)} moved to {c} (was in {at0[i]})") for c, its in cd.items() for i in its if i in at0 and at0[i] != c]
     return lines
 
 
@@ -231,9 +237,14 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
             st.rerun(scope="fragment")
     draft_cd = state["cd"]
 
-    st.caption("拖構面框＝移動｜題目拖進另一個構面＝改分構面｜從構面右側的點拉到另一個構面＝新增路徑｜"
-               "箭頭上按右鍵 → Delete Edge＝刪除路徑｜＋／滾輪＝放大"
-               + (f"｜β 來自{state['source']}（藍色實線＝顯著，灰色虛線＝不顯著）" if state.get("source") else ""))
+    st.caption(tr("拖構面框＝移動｜題目拖進另一個構面＝改分構面｜從構面右側的點拉到另一個構面＝新增路徑｜"
+                  "箭頭上按右鍵 → Delete Edge＝刪除路徑｜＋／滾輪＝放大",
+                  "Drag a construct box to move it | drag an item into another box to reassign it | "
+                  "drag from a box's right-hand dot to another box to add a path | "
+                  "right-click an arrow → Delete Edge to remove it | + or scroll to zoom")
+               + ((tr(f"｜β 來自{state['source']}（藍色實線＝顯著，灰色虛線＝不顯著）",
+                      f" | β from {_SOURCE_EN.get(state['source'], state['source'])} (solid blue = significant, dashed grey = not significant)"))
+                  if state.get("source") else ""))
 
     changes = _diff(cd, sm, draft_cd, draft_sm)
     applied = None
@@ -241,24 +252,30 @@ def render_model_canvas(cd: Dict[str, List[str]], sm: Optional[Dict[str, List[st
         c1, c2, c3 = st.columns(3)
         reason = ""
         if changes and state.get("analysed"):
-            reason = st.text_input("修改理由（看過結果後必填：理論或文獻依據、題意、設定錯誤）", key="canvas_reason",
-                                   placeholder="例如：文獻指出 CP 也會直接影響 AU")
-        if c1.button("✅ 套用這組模型", type="primary", key="canvas_apply", disabled=not changes, width="stretch"):
+            reason = st.text_input(tr("修改理由（看過結果後必填：理論或文獻依據、題意、設定錯誤）",
+                                      "Reason for the change (required after seeing results: theory or literature, item wording, a setup error)"),
+                                   key="canvas_reason",
+                                   placeholder=tr("例如：文獻指出 CP 也會直接影響 AU", "e.g. prior studies show CP also affects AU directly"))
+        if c1.button(tr("✅ 套用這組模型", "✅ Apply this model"), type="primary", key="canvas_apply", disabled=not changes, width="stretch"):
             applied = post_json("/chat/model", {"construct_dict": draft_cd, "structural_model": draft_sm,
                                                 **({"reason": reason} if reason else {})})
             if is_error(applied):
                 show_error(applied)
                 applied = None
-        if c2.button("↩️ 還原", key="canvas_reset", disabled=not changes, width="stretch"):
+        if c2.button(tr("↩️ 還原", "↩️ Undo changes"), key="canvas_reset", disabled=not changes, width="stretch"):
             st.session_state.pop("model_canvas", None)
             st.rerun(scope="fragment")
         png = _png(draft_cd, draft_sm)
         if png:
-            c3.download_button("下載路徑圖（PNG）", data=png, file_name="model_diagram.png", mime="image/png",
+            c3.download_button(tr("下載路徑圖（PNG）", "Download path diagram (PNG)"), data=png, file_name="model_diagram.png", mime="image/png",
                                key="canvas_png", width="stretch")
         if changes:
-            st.caption("**尚未套用：** " + "；".join(changes) + "（新增的路徑套用後才有 H 編號）")
+            st.caption(tr("**尚未套用：** ", "**Not applied yet:** ") + ("; " if sep() == ", " else "；").join(changes)
+                       + tr("（新增的路徑套用後才有 H 編號）", " (new paths get an H number once applied)"))
             if state.get("analysed"):
-                st.caption("⚠️ 你已經看過分析結果：套用後會在稽核紀錄與報告標記為「看過結果後修改（探索性）」，"
-                           "原本宣告的研究假設仍要在論文中全部報告；刪除不顯著的路徑不會被套用。")
+                st.caption(tr("⚠️ 你已經看過分析結果：套用後會在稽核紀錄與報告標記為「看過結果後修改（探索性）」，"
+                              "原本宣告的研究假設仍要在論文中全部報告；刪除不顯著的路徑不會被套用。",
+                              "⚠️ You have already seen the results: once applied, this is marked in the audit log and the report as "
+                              "\"modified after seeing results (exploratory)\". All the hypotheses you declared must still be reported "
+                              "in the paper, and removing non-significant paths is not applied."))
     return applied

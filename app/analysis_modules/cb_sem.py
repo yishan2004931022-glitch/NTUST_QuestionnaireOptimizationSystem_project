@@ -233,7 +233,9 @@ RUN_CFA = AnalysisModule(
                    r"|(誤差|殘差).{0,4}(相關|共變).{0,6}(一直加|加到|都加|一直連|全部加)).{0,16}"
                    r"(直到|讓|使|到|才會).{0,10}(配適|fit|CFI|TLI|RMSEA|SRMR|達標|過關|通過)", re.IGNORECASE),
         "依修正指標一路加誤差相關或改模型，直到配適指標達標，是資料驅動的模型修改，結果無法類推。"
-        "只有理論上說得通的修改（例如兩題措辭幾乎相同）才可以，每一項都要在報告中揭露，並同時報告修改前的配適度。")],
+        "只有理論上說得通的修改（例如兩題措辭幾乎相同）才可以，每一項都要在報告中揭露，並同時報告修改前的配適度。",
+            message_en="Adding error covariances or changing the model from modification indices until the fit indices pass is data-driven model modification whose results do not generalise. Only theoretically justified changes (such as two items with near-identical wording) are acceptable; disclose each one and report the fit before the change as well.")],
     report=report_cfa,
     progress="正在用 R/lavaan 估計驗證性因素分析",
+    progress_en="Estimating the CFA in R/lavaan",
 )

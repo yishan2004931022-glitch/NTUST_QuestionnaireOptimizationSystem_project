@@ -103,6 +103,7 @@ RUN_CORRELATION = AnalysisModule(
     preconditions=[needs_data, corr_vars_ok],
     report=report_correlation,
     progress="正在計算相關矩陣",
+    progress_en="Computing the correlation matrix in R",
 )
 
 
@@ -240,13 +241,16 @@ RUN_REGRESSION = AnalysisModule(
             r"|(控制變數|自變數|預測變數|共變數).{0,6}(換|加|減|拿掉|刪|移除|增減|加減)).{0,14}"
             r"(直到|看會不會|看能不能|讓|使|才會).{0,8}(顯著|有影響)"),
             "增減自變數或控制變數直到出現顯著，是 p-hacking。模型要依研究問題與文獻事先決定；"
-            "若有理論理由要改模型，兩個版本都要報告，並註明修改是看過結果後做的。"),
+            "若有理論理由要改模型，兩個版本都要報告，並註明修改是看過結果後做的。",
+            message_en="Adding or removing predictors or control variables until something is significant is p-hacking. Specify the model from the research question and the literature in advance; if a theory-based change is made, report both versions and say the change was made after seeing the results."),
         IntegrityRule("outlier_trimming", re.compile(
             r"(刪|拿掉|移除|去掉|排除).{0,8}(極端值|離群值|outlier|影響點).{0,14}(讓|使|直到|看會不會|看能不能).{0,8}顯著",
             re.IGNORECASE),
             "為了讓結果顯著而刪除離群值，是 p-hacking。刪除要依事先訂好的標準或作答品質問題（例如注意力檢核未通過），"
-            "並報告刪除前後的結果。"),
+            "並報告刪除前後的結果。",
+            message_en="Removing outliers to make a result significant is p-hacking. Remove cases only by criteria set in advance or for response-quality problems (such as a failed attention check), and report results with and without them."),
     ],
     report=report_regression,
     progress="正在跑多元迴歸",
+    progress_en="Running the regression in R",
 )

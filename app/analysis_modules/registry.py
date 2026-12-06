@@ -47,6 +47,12 @@ class ModuleRegistry:
     def block_messages(self) -> Dict[str, str]:
         return {r.key: r.message for m in self for r in m.integrity_rules}
 
+    def block_messages_en(self) -> Dict[str, str]:
+        return {r.key: r.message_en or r.message for m in self for r in m.integrity_rules}
+
+    def progress_labels_en(self) -> Dict[str, str]:
+        return {m.name: m.progress_en for m in self}
+
     def rule_descriptions(self) -> Dict[str, str]:
         """Category definitions for the intent classifier: each rule's
         message up to its first full stop."""

@@ -21,6 +21,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from i18n import is_en, sep, tr
+
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
 API_KEY = os.environ.get("API_KEY", "")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
@@ -159,7 +161,7 @@ def get(path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 60) -
     try:
         resp = requests.get(f"{BACKEND_URL}{path}", headers=_headers(), params=params, timeout=timeout)
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     return _handle(resp)
 
 
@@ -170,7 +172,7 @@ def post_json(path: str, payload: Dict[str, Any], timeout: int = 120) -> Dict[st
             json=payload, timeout=timeout,
         )
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     return _handle(resp)
 
 
@@ -181,7 +183,7 @@ def put_json(path: str, payload: Dict[str, Any], timeout: int = 30) -> Dict[str,
             json=payload, timeout=timeout,
         )
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     return _handle(resp)
 
 
@@ -192,7 +194,7 @@ def post_file(path: str, filename: str, file_bytes: bytes, timeout: int = 60, da
             files={"file": (filename, file_bytes)}, data=data, timeout=timeout,
         )
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     return _handle(resp)
 
 
@@ -204,7 +206,7 @@ def post_json_for_bytes(path: str, payload: Dict[str, Any], timeout: int = 60):
             json=payload, timeout=timeout,
         )
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     if resp.status_code >= 400:
         try:
             data = resp.json()
@@ -219,7 +221,7 @@ def is_error(data) -> bool:
 
 
 def show_error(data: Dict[str, Any]) -> None:
-    st.error(data.get("detail") or data.get("message") or "後端回傳錯誤，請檢查伺服器狀態。")
+    st.error(data.get("detail") or data.get("message") or tr("後端回傳錯誤，請檢查伺服器狀態。", "The back end returned an error; check the server."))
 
 
 def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optional[Dict[str, List[str]]] = None, key: str = "diagram",
@@ -276,7 +278,7 @@ def show_diagram(construct_dict: Dict[str, List[str]], structural_model: Optiona
     if diagram.get("png_base64"):
         import base64
         png = base64.b64decode(diagram["png_base64"])
-        st.download_button("下載架構圖（PNG）", data=png, file_name="construct_diagram.png", mime="image/png", key=key)
+        st.download_button(tr("下載架構圖（PNG）", "Download the diagram (PNG)"), data=png, file_name="construct_diagram.png", mime="image/png", key=key)
 
 
 def has_uploaded_data() -> bool:
@@ -292,7 +294,7 @@ def has_uploaded_data() -> bool:
 
 def show_table(rows: List[Dict[str, Any]]) -> None:
     if not rows:
-        st.caption("（沒有資料）")
+        st.caption(tr("（沒有資料）", "(no data)"))
         return
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
@@ -390,18 +392,18 @@ def render_measurement(measurement: Dict, compact: bool = False) -> None:
     """Render a run_full_pipeline()/analyze-measurement-shaped L2 result.
     compact (the chat page): figures stay visible, the table is collapsed."""
     if measurement.get("error"):
-        st.error(f"測量模型（L2）：❌ {measurement['error']}")
+        st.error(tr("測量模型（L2）：❌ ", "Measurement model (L2): ❌ ") + str(measurement['error']))
         return
     if measurement.get("skipped"):
-        st.info(f"測量模型（L2）：{measurement.get('reason')}")
+        st.info(tr("測量模型（L2）：", "Measurement model (L2): ") + str(measurement.get('reason')))
         _render_reverse_flags(measurement)
         return
     r_engine = measurement.get("engine") == "R/seminr"
     summary = measurement.get("summary", {})
     cols = st.columns(3)
-    cols[0].metric("構面數", summary.get("latent_constructs"))
-    cols[1].metric("AVE 過關", f"{summary.get('ave_passed')}/{summary.get('latent_constructs')}")
-    cols[2].metric("α 過關", f"{summary.get('alpha_passed')}/{summary.get('latent_constructs')}")
+    cols[0].metric(tr("構面數", "Constructs"), summary.get("latent_constructs"))
+    cols[1].metric(tr("AVE 過關", "AVE passed"), f"{summary.get('ave_passed')}/{summary.get('latent_constructs')}")
+    cols[2].metric(tr("α 過關", "α passed"), f"{summary.get('alpha_passed')}/{summary.get('latent_constructs')}")
 
     rows = []
     for construct, rel in measurement.get("reliability", {}).items():
@@ -416,21 +418,24 @@ def render_measurement(measurement: Dict, compact: bool = False) -> None:
         if measurement.get("low_loading_flags"):
             st.warning("低 loading 題項（<0.7）：" + "；".join(f"{f['construct']}: {', '.join(f['items'])}" for f in measurement["low_loading_flags"]))
         return
-    title = "各構面信效度（R/seminr：α／ρA／CR／AVE）" if r_engine else "各構面信效度（α／AVE／CR）"
+    title = (tr("各構面信效度（R/seminr：α／ρA／CR／AVE）", "Reliability and validity (R/seminr: α / ρA / CR / AVE)") if r_engine
+             else tr("各構面信效度（α／AVE／CR）", "Reliability and validity (α / AVE / CR)"))
     with st.expander(title, expanded=r_engine):
-        show_table([{"構面": r["構面"], "α": r["α"], **({"ρA": r["ρA"]} if r_engine else {}), "CR": r["CR"], "AVE": r["AVE"],
-                     "判定": "✅ 全部達標" if all("通過" in str(r[k]) for k in ("α 狀態", "AVE 狀態", "CR 狀態")) else "⚠️ 有未達標"}
+        show_table([{tr("構面", "Construct"): r["構面"], "α": r["α"], **({"ρA": r["ρA"]} if r_engine else {}), "CR": r["CR"], "AVE": r["AVE"],
+                     tr("判定", "Verdict"): tr("✅ 全部達標", "✅ All met") if all("通過" in str(r[k]) for k in ("α 狀態", "AVE 狀態", "CR 狀態"))
+                     else tr("⚠️ 有未達標", "⚠️ Some below cutoff")}
                     for r in rows])
     flags = measurement.get("low_loading_flags") or []
     if flags:
         loads = measurement.get("convergent_validity") or {}
         items = [f"{it.split(' - ', 1)[-1]}（{(loads.get(f['construct'], {}).get('loadings') or {}).get(it)}）" if r_engine
                  else it.split(" - ", 1)[-1] for f in flags for it in f["items"]]
-        st.caption(f"⚠️ {len(items)} 題外部負荷量 < 0.70：" + "；".join(items) if r_engine else
-                   f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：" + "；".join(items))
+        st.caption((tr(f"⚠️ {len(items)} 題外部負荷量 < 0.70：", f"⚠️ {len(items)} items with outer loadings < 0.70: ") if r_engine else
+                    tr(f"⚠️ {len(items)} 題負荷量 < 0.70（快速版近似值，通常比 PLS 低，建議用 R 完整版確認）：",
+                       f"⚠️ {len(items)} items with loadings < 0.70 (quick approximation; confirm with the full R analysis): ")) + "; ".join(items))
     if measurement.get("htmt_at_or_above_0_85"):
-        st.caption("⚠️ HTMT ≥ 0.85（區辨效度需注意）：" + "、".join(measurement["htmt_at_or_above_0_85"]))
-    if measurement.get("formative_note"):
+        st.caption(tr("⚠️ HTMT ≥ 0.85（區辨效度需注意）：", "⚠️ HTMT ≥ 0.85 (discriminant validity at risk): ") + sep().join(measurement["htmt_at_or_above_0_85"]))
+    if measurement.get("formative_note") and not is_en():
         st.caption(f"ℹ️ {measurement['formative_note']}")
     _render_reverse_flags(measurement)
 
@@ -439,8 +444,9 @@ def _render_reverse_flags(measurement: Dict) -> None:
     # Only the chat assistant's run_full_pipeline result carries this.
     reverse = measurement.get("reverse_item_flags") or []
     if reverse:
-        st.warning("🔁 可能是反向題（和同構面其他題方向相反，請對照問卷原題確認）："
-                   + "、".join(f"{f['item'].split(' - ', 1)[-1]}（{f['construct']}）" for f in reverse))
+        st.warning(tr("🔁 可能是反向題（和同構面其他題方向相反，請對照問卷原題確認）：",
+                      "🔁 Possibly reverse-worded items (opposite direction to the rest of their construct; check the questionnaire): ")
+                   + sep().join(f"{f['item'].split(' - ', 1)[-1]} ({f['construct']})" for f in reverse))
 
 
 def render_structural(structural: Optional[Dict], compact: bool = False) -> None:
@@ -449,23 +455,28 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
     if not structural:
         return
     if structural.get("skipped"):
-        st.info(f"結構模型（L3）：跳過（{structural.get('reason')}）")
+        st.info(tr(f"結構模型（L3）：跳過（{structural.get('reason')}）", "Structural model (L3): skipped (the reply explains why)"))
         return
     if structural.get("blocked_by_l2_gate"):
-        st.error(f"結構模型（L3）：🔴 被 L2 關卡擋下，未達標構面：{', '.join(structural.get('blocked_constructs', []))}")
-        st.caption("可以先處理這些構面（檢視題項或移除構面），或在對話中說明理由後繼續看結構結果（會標記為探索性）。")
+        st.error(tr("結構模型（L3）：🔴 被 L2 關卡擋下，未達標構面：", "Structural model (L3): 🔴 held back by the L2 gate; constructs below cutoff: ")
+                 + ', '.join(structural.get('blocked_constructs', [])))
+        st.caption(tr("可以先處理這些構面（檢視題項或移除構面），或在對話中說明理由後繼續看結構結果（會標記為探索性）。",
+                      "Fix these constructs first (review items or remove the construct), or give your reason in the chat to see the "
+                      "structural results anyway (marked exploratory)."))
         return
     if structural.get("l2_override"):
         override = structural["l2_override"]
-        st.warning(f"⚠️ {'、'.join(override.get('constructs') or [])} 未通過信效度，依你的理由（{override.get('reason')}）繼續分析；這次的結構結果屬探索性。")
+        st.warning(tr(f"⚠️ {'、'.join(override.get('constructs') or [])} 未通過信效度，依你的理由（{override.get('reason')}）繼續分析；這次的結構結果屬探索性。",
+                      f"⚠️ {', '.join(override.get('constructs') or [])} did not pass reliability/validity; analysed anyway on your reason "
+                      f"({override.get('reason')}). These structural results are exploratory."))
     if structural.get("error"):
-        st.error(f"結構模型（L3）：❌ 分析失敗：{structural['error']}")
+        st.error(tr("結構模型（L3）：❌ 分析失敗：", "Structural model (L3): ❌ failed: ") + str(structural['error']))
         return
 
     rows = [
         {
-            "路徑": r.get("path"), "β": r.get("beta"), "t": r.get("t_stat"), "p": r.get("p_value"),
-            "顯著性": "🟢 顯著" if r.get("significant") else "🔴 不顯著",
+            tr("路徑", "Path"): r.get("path"), "β": r.get("beta"), "t": r.get("t_stat"), "p": r.get("p_value"),
+            tr("顯著性", "Significance"): _sig(r.get("significant")),
         }
         for r in structural.get("bootstrapping", [])
     ]
@@ -475,29 +486,98 @@ def render_structural(structural: Optional[Dict], compact: bool = False) -> None
         neg = [r for r in sig if (r.get("beta") or 0) < 0]
         high_vif = [r for r in structural.get("vif", []) if (r.get("VIF") or 0) > 3.3]
         cols = st.columns(4)
-        cols[0].metric("顯著路徑", f"{len(sig)}/{len(paths)}")
-        cols[1].metric("顯著但為負向", len(neg))
+        cols[0].metric(tr("顯著路徑", "Significant paths"), f"{len(sig)}/{len(paths)}")
+        cols[1].metric(tr("顯著但為負向", "Significant but negative"), len(neg))
         cols[2].metric("VIF > 3.3", len(high_vif))
         r2 = structural.get("r_squared", [])
         cols[3].metric("R²", "、".join(f"{r.get('R2'):.2f}" for r in r2 if r.get("R2") is not None) or "—",
                        help="、".join(f"{r.get('dependent')}：{r.get('R2')}" for r in r2))
         if structural.get("engine") == "R/seminr":
-            with st.expander(f"路徑係數（R/seminr，bootstrap {structural.get('bootstrap')} 次）", expanded=True):
+            with st.expander(tr(f"路徑係數（R/seminr，bootstrap {structural.get('bootstrap')} 次）",
+                                f"Path coefficients (R/seminr, {structural.get('bootstrap')} bootstrap samples)"), expanded=True):
                 show_table([{**row, "95% CI": f"[{r.get('ci_2_5')}, {r.get('ci_97_5')}]"}
                             for row, r in zip(rows, structural.get("bootstrapping", []))])
         else:
-            with st.expander("路徑係數（快速版，論文數字以 R 完整版為準）"):
+            with st.expander(tr("路徑係數（快速版，論文數字以 R 完整版為準）", "Path coefficients (quick version; report the full R results)")):
                 show_table(rows)
     else:
         show_table(rows)
 
     if structural.get("vif"):
-        with st.expander("VIF（共線性）／R²（解釋力）"):
+        with st.expander(tr("VIF（共線性）／R²（解釋力）", "VIF (collinearity) / R² (explained variance)")):
             show_table([
-                {"依變數": r.get("dependent"), "自變數": r.get("variable"), "VIF": r.get("VIF"), "狀態": r.get("status")}
+                {tr("依變數", "Dependent"): r.get("dependent"), tr("自變數", "Predictor"): r.get("variable"), "VIF": r.get("VIF"),
+                 tr("狀態", "Status"): _status(r.get("status"))}
                 for r in structural.get("vif", [])
             ])
-            show_table([{"依變數": r.get("dependent"), "R²": r.get("R2"), "解釋力等級": r.get("level")} for r in structural.get("r_squared", [])])
+            show_table([{tr("依變數", "Dependent"): r.get("dependent"), "R²": r.get("R2"), tr("解釋力等級", "Level"): _status(r.get("level"))}
+                        for r in structural.get("r_squared", [])])
+
+
+def _sig(significant) -> str:
+    return tr("🟢 顯著", "🟢 significant") if significant else tr("🔴 不顯著", "🔴 not significant")
+
+
+_STATUS_EN = {"通過": "pass", "未達標": "below cutoff", "題數不足": "too few items", "錯誤": "error",
+              "高": "high", "中": "moderate", "低": "low", "弱": "weak", "實質": "substantial", "共線性": "collinearity"}
+
+
+def _status(value) -> str:
+    """Back-end verdict labels (「🟢 通過」) in English when the page is."""
+    if not is_en() or not isinstance(value, str):
+        return value
+    out = value
+    for zh, en in _STATUS_EN.items():
+        out = out.replace(zh, en)
+    return out
+
+
+def render_module_result(name: str, result: Dict) -> None:
+    """Results of the analysis modules (app/analysis_modules): the report
+    sentences the code wrote from the numbers, the main table, and the
+    warnings. Same card for every module."""
+    with st.container(border=True):
+        engine = {"check_reliability": "R / psych", "run_efa": "R / psych", "run_cfa": "R / lavaan"}.get(name, "R")
+        st.caption(tr(f"📐 計算：{engine}　報告句子由程式依數字產生", f"📐 Computed in {engine}; report sentences are written by code from the numbers"))
+        sentences = (result.get("report") or {}).get("en" if is_en() else "zh") or []
+        if sentences:
+            st.markdown("\n".join(f"- {x}" for x in sentences))
+        table = _module_table(name, result)
+        if table:
+            with st.expander(tr("詳細數字", "Detailed numbers")):
+                show_table(table)
+        for w in (result.get("warnings") or []) + (result.get("flags") or []):
+            if is_en():
+                st.warning("⚠️ " + w if w.isascii() else "⚠️ A warning applies to this result; the reply below explains it.")
+            else:
+                st.warning("⚠️ " + w)
+        notes = [result.get(k) for k in ("method_switch_note", "same_sample_note", "mi_note", "alpha_if_deleted_note",
+                                         "multiplicity_note", "causality_note") if result.get(k)]
+        if notes and not is_en():
+            st.caption("ℹ️ " + "　".join(notes))
+
+
+def _module_table(name: str, r: Dict) -> List[Dict[str, Any]]:
+    if name == "check_reliability":
+        return [{tr("構面", "Construct"): c, tr("題數", "Items"): len(v["items"]), "n": v["n"], "α": v["alpha"],
+                 "95% CI": f"[{v['alpha_ci95'][0]}, {v['alpha_ci95'][1]}]", "ω": v.get("omega")} for c, v in r.get("reliability", {}).items()]
+    if name == "run_efa":
+        return [{tr("題目", "Item"): x["item"], tr("因素", "Factor"): x["factor"], tr("負荷量", "Loading"): x["loading"],
+                 tr("共同性", "Communality"): x.get("communality")} for x in r.get("item_loadings", [])]
+    if name == "compare_groups":
+        return [{tr("組別", "Group"): g["group"], "n": g["n"], "M": g["mean"], "SD": g["sd"]} for g in r.get("groups", [])]
+    if name == "test_association":
+        return [{"": row, **cells} for row, cells in (r.get("observed") or {}).items()]
+    if name == "run_correlation":
+        return [{tr("變數 A", "Variable A"): p["a"], tr("變數 B", "Variable B"): p["b"], "n": p["n"], "r": p["r"],
+                 "95% CI": f"[{p['ci95'][0]}, {p['ci95'][1]}]", "p": round(p["p"], 4), "p (Holm)": round(p["p_holm"], 4)} for p in r.get("pairs", [])]
+    if name == "run_regression":
+        return [{tr("變數", "Term"): c["term"], "B": c["B"], "SE": c["SE"], "β": c["beta"], "t": c["t"], "p": round(c["p"], 4),
+                 "95% CI": f"[{c['ci95'][0]}, {c['ci95'][1]}]", "VIF": c.get("vif")} for c in r.get("coefficients", [])]
+    if name == "run_cfa":
+        return [{tr("構面", "Construct"): l["construct"], tr("題目", "Item"): l["item"], tr("標準化負荷量", "Std. loading"): l["std_loading"],
+                 "p": l.get("p")} for l in r.get("loadings", [])]
+    return []
 
 
 def render_r_after_stage_a(after: Optional[Dict]) -> None:
@@ -510,7 +590,7 @@ def render_r_after_stage_a(after: Optional[Dict]) -> None:
     with st.expander("Stage A 刪題後（R/seminr 重算）", expanded=True):
         show_table([{"構面": c, "α": v.get("alpha"), "ρA": v.get("rho_a"), "CR": v.get("cr"), "AVE": v.get("ave")}
                     for c, v in (after.get("reliability") or {}).items()])
-        show_table([{"路徑": p, "β": v.get("beta"), "p": v.get("p_value"), "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+        show_table([{tr("路徑", "Path"): p, "β": v.get("beta"), "p": v.get("p_value"), tr("顯著性", "Significance"): _sig(v.get("significant"))}
                     for p, v in (after.get("paths") or {}).items()])
 
 
@@ -519,146 +599,159 @@ def _show_effect_errors(effects: Dict) -> None:
     table ("（沒有資料）") with no reason given."""
     for path, v in effects.items():
         if isinstance(v, dict) and v.get("error"):
-            st.warning(f"{path}：計算失敗（{v['error']}）")
+            st.warning(tr(f"{path}：計算失敗（{v['error']}）", f"{path}: computation failed"))
 
 
 def render_seminr_validation(result: Dict) -> None:
     """Render a run_seminr_validation()-shaped result: HTMT + f-squared +
     Q2predict always present, mediation/moderation/weights/vif_items/
     higher_order_constructs only when requested/relevant (phases 2-6, 8)."""
-    for note in result.get("model_notes") or []:
+    for note in (result.get("model_notes") or []) if not is_en() else []:
         st.info(f"ℹ️ {note}")
-    if result.get("htmt_note"):
+    if result.get("htmt_note") and not is_en():
         st.caption(result["htmt_note"])
     rel = result.get("reliability") or {}
     if rel:
         # The chat assistant's R result: the measurement table a thesis reports.
-        with st.expander("信效度（R/seminr 完整版：α／ρA／CR／AVE）", expanded=True):
+        with st.expander(tr("信效度（R/seminr 完整版：α／ρA／CR／AVE）", "Reliability and validity (full R/seminr: α / ρA / CR / AVE)"), expanded=True):
             def _ok(v, cut):
                 return v is not None and v >= cut
             show_table([{
-                "構面": c, "α": v.get("alpha"), "ρA": v.get("rho_a"), "CR": v.get("cr"), "AVE": v.get("ave"),
-                "判定": "✅ 全部達標" if all((_ok(v.get("alpha"), .7), _ok(v.get("rho_a"), .7), _ok(v.get("cr"), .7), _ok(v.get("ave"), .5)))
-                        else "⚠️ 有未達標",
+                tr("構面", "Construct"): c, "α": v.get("alpha"), "ρA": v.get("rho_a"), "CR": v.get("cr"), "AVE": v.get("ave"),
+                tr("判定", "Verdict"): tr("✅ 全部達標", "✅ All met") if all((_ok(v.get("alpha"), .7), _ok(v.get("rho_a"), .7), _ok(v.get("cr"), .7), _ok(v.get("ave"), .5)))
+                        else tr("⚠️ 有未達標", "⚠️ Some below cutoff"),
             } for c, v in rel.items()])
-            st.caption("判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。二階構面的數值描述的是一階構面之間的關係。")
+            st.caption(tr("判準：α、ρA、CR ≥ 0.70，AVE ≥ 0.50。二階構面的數值描述的是一階構面之間的關係。",
+                          "Cutoffs: α, ρA, CR ≥ 0.70; AVE ≥ 0.50. For higher-order constructs the values describe the first-order dimensions."))
     matrix = result.get("htmt_matrix") or {}
     if matrix:
-        with st.expander("HTMT（區辨效度，完整矩陣）"):
+        with st.expander(tr("HTMT（區辨效度，完整矩陣）", "HTMT (discriminant validity, full matrix)")):
             names = list(dict.fromkeys([a for a in matrix] + [b for cols in matrix.values() for b in cols]))
             def _cell(a, b):
                 v = (matrix.get(a) or {}).get(b, (matrix.get(b) or {}).get(a))
                 return "" if v is None else (f"⚠️ {v:.3f}" if v >= 0.85 else f"{v:.3f}")
-            show_table([{"構面": a, **{b: (_cell(a, b) if i > j else "") for j, b in enumerate(names) if j < len(names) - 1}}
+            show_table([{tr("構面", "Construct"): a, **{b: (_cell(a, b) if i > j else "") for j, b in enumerate(names) if j < len(names) - 1}}
                         for i, a in enumerate(names) if i > 0])
-            st.caption("下三角矩陣；⚠️ 表示 ≥ 0.85（嚴格門檻），≥ 0.90 為寬鬆門檻。")
+            st.caption(tr("下三角矩陣；⚠️ 表示 ≥ 0.85（嚴格門檻），≥ 0.90 為寬鬆門檻。",
+                          "Lower triangle; ⚠️ marks ≥ 0.85 (strict cutoff); 0.90 is the lenient cutoff."))
     if result.get("paths"):
-        with st.expander("路徑係數（R/seminr 完整版，論文數字以此為準）", expanded=True):
+        with st.expander(tr("路徑係數（R/seminr 完整版，論文數字以此為準）", "Path coefficients (full R/seminr; report these)"), expanded=True):
             show_table([
-                {"路徑": path, "β": v.get("beta"), "t": v.get("t_stat"), "p": v.get("p_value"),
+                {tr("路徑", "Path"): path, "β": v.get("beta"), "t": v.get("t_stat"), "p": v.get("p_value"),
                  "95% CI": f"[{v.get('ci_2_5')}, {v.get('ci_97_5')}]",
-                 "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+                 tr("顯著性", "Significance"): _sig(v.get("significant"))}
                 for path, v in result["paths"].items()
             ])
-            st.caption("PLS 演算法＋bootstrap 計算，數字會跟快速診斷（Python 近似版）略有不同。")
+            st.caption(tr("PLS 演算法＋bootstrap 計算，數字會跟快速診斷（Python 近似版）略有不同。",
+                          "PLS algorithm with bootstrapping; numbers differ slightly from the quick diagnosis."))
     if result.get("htmt"):
-        with st.expander("HTMT（區辨效度）", expanded=True):
+        with st.expander(tr("HTMT（區辨效度）", "HTMT (discriminant validity)"), expanded=True):
             rows = [
-                {"構面 A": a, "構面 B": b, "HTMT": v}
+                {tr("構面 A", "Construct A"): a, tr("構面 B", "Construct B"): b, "HTMT": v}
                 for a, cols in result["htmt"].items() for b, v in cols.items()
             ]
             show_table(rows)
-            st.caption("嚴格門檻 0.85／寬鬆門檻 0.90，超過代表兩個構面區辨效度不足。")
+            st.caption(tr("嚴格門檻 0.85／寬鬆門檻 0.90，超過代表兩個構面區辨效度不足。",
+                          "Strict cutoff 0.85, lenient 0.90; above it the two constructs are not clearly distinct."))
     if result.get("htmt_flagged"):
-        with st.expander("HTMT（僅列出超過門檻的配對）", expanded=True):
-            show_table([{"配對": " / ".join(f["pair"]), "HTMT": f["htmt"]} for f in result["htmt_flagged"]])
-            st.caption(result.get("note", ""))
+        with st.expander(tr("HTMT（僅列出超過門檻的配對）", "HTMT (pairs above the cutoff)"), expanded=True):
+            show_table([{tr("配對", "Pair"): " / ".join(f["pair"]), "HTMT": f["htmt"]} for f in result["htmt_flagged"]])
+            if not is_en():
+                st.caption(result.get("note", ""))
 
     fl = result.get("fornell_larcker") or {}
     if fl.get("matrix"):
-        with st.expander("Fornell-Larcker 準則（補充判準）"):
+        with st.expander(tr("Fornell-Larcker 準則（補充判準）", "Fornell-Larcker criterion (supplementary)")):
             cons = fl["constructs"]
-            show_table([{"構面": a, **{b: fl["matrix"][a].get(b) for b in cons}} for a in cons])
-            st.caption("對角線為 √AVE，須大於同列、同欄的相關係數。"
-                       + ("全部構面都通過。" if not fl.get("violations") else
-                          "未通過：" + "、".join(f"{a}／{b}（r = {r}）" for a, b, r in fl["violations"]) + "。")
-                       + "區別效度以 HTMT 為主，這是較舊、較寬鬆的補充判準。")
+            show_table([{tr("構面", "Construct"): a, **{b: fl["matrix"][a].get(b) for b in cons}} for a in cons])
+            st.caption(tr("對角線為 √AVE，須大於同列、同欄的相關係數。"
+                          + ("全部構面都通過。" if not fl.get("violations") else
+                             "未通過：" + "、".join(f"{a}／{b}（r = {r}）" for a, b, r in fl["violations"]) + "。")
+                          + "區別效度以 HTMT 為主，這是較舊、較寬鬆的補充判準。",
+                          "The diagonal is √AVE and must exceed the correlations in its row and column. "
+                          + ("All constructs pass. " if not fl.get("violations") else
+                             "Not met: " + ", ".join(f"{a}/{b} (r = {r})" for a, b, r in fl["violations"]) + ". ")
+                          + "HTMT is the main criterion; this older, more lenient one is supplementary."))
 
     if result.get("f_squared"):
-        with st.expander("f²（效果量）"):
+        with st.expander(tr("f²（效果量）", "f² (effect size)")):
             rows = [
-                {"前因構面": a, "依變數構面": b, "f²": v}
+                {tr("前因構面", "Predictor"): a, tr("依變數構面", "Outcome"): b, "f²": v}
                 for a, cols in result["f_squared"].items() for b, v in cols.items()
             ]
             show_table(rows)
-            st.caption("Cohen 門檻：0.02 小、0.15 中、0.35 大；低於 0.02 視為沒有效果。")
+            st.caption(tr("Cohen 門檻：0.02 小、0.15 中、0.35 大；低於 0.02 視為沒有效果。",
+                          "Cohen's cutoffs: 0.02 small, 0.15 medium, 0.35 large; below 0.02 means no effect."))
 
     if result.get("predictive"):
-        with st.expander("Q²predict（樣本外預測力）"):
+        with st.expander(tr("Q²predict（樣本外預測力）", "Q²predict (out-of-sample prediction)")):
             summary = result.get("predictive_summary")  # only on the 對話助手's results
             show_table([
-                {"題項": k, "Q²predict": v.get("q2predict"), "贏過線性基準": "✅" if v.get("beats_lm_benchmark") else "—",
-                 **({"比較指標": v.get("metric", "RMSE")} if summary else {})}
+                {tr("題項", "Item"): k, "Q²predict": v.get("q2predict"), tr("贏過線性基準", "Beats LM benchmark"): "✅" if v.get("beats_lm_benchmark") else "—",
+                 **({tr("比較指標", "Metric"): v.get("metric", "RMSE")} if summary else {})}
                 for k, v in result["predictive"].items()
             ])
-            if summary:
+            if summary and not is_en():
                 st.caption("；".join(
                     f"{c}{'（主要依變數）' if d.get('key_target') else ''}：預測力{d['level']}（{d['beats']} / {d['n']} 題 PLS 誤差較小）"
                     for c, d in summary.items())
                     + "。依 Shmueli et al.（2019）PLSpredict：10 折交叉驗證重複 10 次。")
 
     if result.get("mediation"):
-        st.markdown("**中介（間接效果）分析**")
+        st.markdown(tr("**中介（間接效果）分析**", "**Mediation (indirect effects)**"))
         _show_effect_errors(result["mediation"])
         show_table([
-            {"路徑": path, "間接效果": v.get("beta"), "p": v.get("p_value"),
-             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            {tr("路徑", "Path"): path, tr("間接效果", "Indirect effect"): v.get("beta"), "p": v.get("p_value"),
+             tr("顯著性", "Significance"): _sig(v.get("significant"))}
             for path, v in result["mediation"].items() if not v.get("error")
         ])
 
     if result.get("moderation"):
-        st.markdown("**調節（交互作用）分析**")
+        st.markdown(tr("**調節（交互作用）分析**", "**Moderation (interaction effects)**"))
         _show_effect_errors(result["moderation"])
         show_table([
-            {"路徑": path, "β": v.get("beta"), "p": v.get("p_value"),
-             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            {tr("路徑", "Path"): path, "β": v.get("beta"), "p": v.get("p_value"),
+             tr("顯著性", "Significance"): _sig(v.get("significant"))}
             for path, v in result["moderation"].items() if not v.get("error")
         ])
 
     if result.get("weights"):
-        st.markdown("**形成性構面：外部權重顯著性**")
-        st.caption("形成性構面請看這裡（權重顯著性 + 題項 VIF），不要用 AVE/α 判斷。")
+        st.markdown(tr("**形成性構面：外部權重顯著性**", "**Formative constructs: outer weight significance**"))
+        st.caption(tr("形成性構面請看這裡（權重顯著性 + 題項 VIF），不要用 AVE/α 判斷。",
+                      "Judge formative constructs here (weight significance and item VIF), not by AVE/α."))
         show_table([
-            {"題項 → 構面": k, "權重": v.get("weight"), "p": v.get("p_value"),
-             "顯著性": "🟢 顯著" if v.get("significant") else "🔴 不顯著"}
+            {tr("題項 → 構面", "Item → construct"): k, tr("權重", "Weight"): v.get("weight"), "p": v.get("p_value"),
+             tr("顯著性", "Significance"): _sig(v.get("significant"))}
             for k, v in result["weights"].items()
         ])
 
     if result.get("vif_items"):
-        with st.expander("題項 VIF（共線性，形成性構面適用）"):
-            rows = [{"構面": c, "題項": item, "VIF": v} for c, items in result["vif_items"].items() for item, v in items.items()]
+        with st.expander(tr("題項 VIF（共線性，形成性構面適用）", "Item VIF (collinearity, formative constructs)")):
+            rows = [{tr("構面", "Construct"): c, tr("題項", "Item"): item, "VIF": v} for c, items in result["vif_items"].items() for item, v in items.items()]
             show_table(rows)
-            st.caption("VIF > 3.3 要留意共線性問題。")
+            st.caption(tr("VIF > 3.3 要留意共線性問題。", "VIF > 3.3 signals collinearity."))
 
     if result.get("higher_order_constructs"):
-        st.markdown("**二階／高階構面**")
+        st.markdown(tr("**二階／高階構面**", "**Higher-order constructs**"))
         for name, info in result["higher_order_constructs"].items():
-            kind = "形成性" if info.get("formative") else "反映性"
-            st.caption(f"🔷 {name}（{kind}）由一階構面組成：{', '.join(info.get('dimensions', []))}")
+            kind = tr("形成性", "formative") if info.get("formative") else tr("反映性", "reflective")
+            st.caption(tr(f"🔷 {name}（{kind}）由一階構面組成：", f"🔷 {name} ({kind}) is made of: ") + ', '.join(info.get('dimensions', [])))
 
 
 def render_ipma(result: Dict) -> None:
     """Render a run_ipma()-shaped result: importance/performance per antecedent construct."""
     ipma_map = result.get("map", {})
     if not ipma_map:
-        st.caption("（沒有可用的 IPMA 結果）")
+        st.caption(tr("（沒有可用的 IPMA 結果）", "(no IPMA result)"))
         return
-    st.caption(f"目標構面：{result.get('target_construct')} — 重要性=總效果，表現=題項分數用本資料觀察到的範圍換算成 0-100")
+    st.caption(tr(f"目標構面：{result.get('target_construct')} — 重要性=總效果，表現=題項分數用本資料觀察到的範圍換算成 0-100",
+                  f"Target construct: {result.get('target_construct')}. Importance = total effect; performance = item scores rescaled to 0-100 over the observed range"))
     show_table([
-        {"前因構面": c, "重要性（總效果）": v.get("importance"), "表現（0-100）": v.get("performance")}
+        {tr("前因構面", "Predictor"): c, tr("重要性（總效果）", "Importance (total effect)"): v.get("importance"),
+         tr("表現（0-100）", "Performance (0-100)"): v.get("performance")}
         for c, v in ipma_map.items()
     ])
-    st.caption("優先改善對象是「重要性高、表現低」的構面。")
+    st.caption(tr("優先改善對象是「重要性高、表現低」的構面。", "Improve first the constructs with high importance and low performance."))
 
 
 def render_reference_search(result: Dict) -> None:
@@ -682,7 +775,7 @@ def _source_label(match: Dict) -> str:
     """「投稿0729.pdf・第 8 頁」 -- the page is the PDF's physical page, and
     only exists for PDFs uploaded after page tracking was added."""
     page = match.get("page")
-    return f"{match.get('filename')}・第 {page} 頁" if page else str(match.get("filename"))
+    return (tr(f"{match.get('filename')}・第 {page} 頁", f"{match.get('filename')}, p. {page}") if page else str(match.get("filename")))
 
 
 def collect_reference_matches(turns: List[Dict]) -> Dict[str, Dict]:
@@ -732,7 +825,7 @@ def render_reply_with_citations(content: str, tool_calls: Optional[List[Dict]] =
         st.markdown(fix_cjk_bold(text))
 
     if order:
-        st.caption("📚 引用文獻")
+        st.caption(tr("📚 引用文獻", "📚 Sources"))
         for i, rid in enumerate(order, start=1):
             m = refs[rid]
             excerpt = m.get("excerpt", "")
@@ -740,11 +833,11 @@ def render_reply_with_citations(content: str, tool_calls: Optional[List[Dict]] =
             with st.expander(f"[{i}] {_source_label(m)}：{preview}"):
                 st.write(f"「…{excerpt}…」")
                 if m.get("user_note"):
-                    st.caption(f"備註：{m['user_note']}")
+                    st.caption(tr("備註：", "Note: ") + m['user_note'])
 
     uncited = [m for rid, m in this_turn.items() if rid not in order]
     if uncited:
-        with st.expander(f"其他搜尋到、但沒有被引用的文獻段落（{len(uncited)} 段）"):
+        with st.expander(tr(f"其他搜尋到、但沒有被引用的文獻段落（{len(uncited)} 段）", f"Other passages found but not cited ({len(uncited)})")):
             for m in uncited:
                 st.caption(f"📄 {_source_label(m)}")
                 st.write(f"「…{m.get('excerpt', '')}…」")
@@ -772,7 +865,7 @@ def get_bytes(path: str, timeout: int = 300):
     try:
         resp = requests.get(f"{BACKEND_URL}{path}", headers=_headers(), timeout=timeout)
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     if resp.status_code >= 400:
         return _handle(resp)
     return resp.content
@@ -782,7 +875,7 @@ def delete_reference_document(document_id: int) -> Dict[str, Any]:
     try:
         resp = requests.delete(f"{BACKEND_URL}/reference-documents/{document_id}", headers=_headers(), timeout=30)
     except requests.RequestException as e:
-        return {"__error__": True, "detail": f"連不到後端服務：{e}"}
+        return {"__error__": True, "detail": tr("連不到後端服務：", "Cannot reach the back end: ") + str(e)}
     return _handle(resp)
 
 
@@ -790,47 +883,61 @@ def render_sample_description(result: Dict) -> None:
     """describe_sample: sample profile (counts / %) and item descriptives."""
     profile = result.get("sample_profile") or {}
     if profile:
-        st.markdown(f"**樣本基本資料**（N = {result.get('n')}）")
+        st.markdown(tr(f"**樣本基本資料**（N = {result.get('n')}）", f"**Sample profile** (N = {result.get('n')})"))
         rows = []
         for col, cats in profile.items():
             for i, c in enumerate(cats):
                 if c["value"] == "mean_sd":
-                    rows.append({"變項": col, "類別": "平均數 ± 標準差", "人數": c["n"], "百分比": c["label"]})
+                    rows.append({tr("變項", "Variable"): col, tr("類別", "Category"): tr("平均數 ± 標準差", "Mean ± SD"),
+                                 tr("人數", "n"): c["n"], tr("百分比", "%"): c["label"]})
                     continue
-                rows.append({"變項": col if i == 0 else "", "類別": c["label"] or f"代碼 {c['value']}",
-                             "人數": c["n"], "百分比": f"{c['pct']:.1f}%"})
+                rows.append({tr("變項", "Variable"): col if i == 0 else "", tr("類別", "Category"): c["label"] or tr(f"代碼 {c['value']}", f"code {c['value']}"),
+                             tr("人數", "n"): c["n"], tr("百分比", "%"): f"{c['pct']:.1f}%"})
         show_table(rows)
-    if result.get("label_mismatch"):
+    if result.get("label_mismatch") and not is_en():
         st.warning("⚠️ " + result["label_mismatch"].replace("，請跟使用者確認", "，請確認"))
     if result.get("unlabeled_note"):
-        st.caption("ℹ️ 類別只有數字代碼時，直接告訴我代碼的意思（例如「性別 1=男 2=女」），表格和成果報告就會顯示名稱。")
+        st.caption(tr("ℹ️ 類別只有數字代碼時，直接告訴我代碼的意思（例如「性別 1=男 2=女」），表格和成果報告就會顯示名稱。",
+                      "ℹ️ If categories are only numeric codes, tell me what they mean (for example \"gender 1=male 2=female\") and the tables and reports will show the names."))
     items = result.get("item_descriptives") or []
     if items:
-        with st.expander(f"題項描述統計（{len(items)} 題）"):
-            show_table([{"構面": r["construct"], "題目": r["item"].split(" - ", 1)[-1], "平均數": round(r["mean"], 2),
-                         "標準差": round(r["sd"], 2), "偏態": round(r["skewness"], 2), "峰度": round(r["kurtosis"], 2),
-                         "非常態": "⚠️" if r["non_normal"] else ""} for r in items])
-            st.caption("偏態絕對值 > 2 或峰度絕對值 > 7 視為明顯非常態；PLS-SEM 不要求常態分配，僅供描述。")
+        with st.expander(tr(f"題項描述統計（{len(items)} 題）", f"Item descriptives ({len(items)} items)")):
+            show_table([{tr("構面", "Construct"): r["construct"], tr("題目", "Item"): r["item"].split(" - ", 1)[-1], tr("平均數", "Mean"): round(r["mean"], 2),
+                         tr("標準差", "SD"): round(r["sd"], 2), tr("偏態", "Skewness"): round(r["skewness"], 2), tr("峰度", "Kurtosis"): round(r["kurtosis"], 2),
+                         tr("非常態", "Non-normal"): "⚠️" if r["non_normal"] else ""} for r in items])
+            st.caption(tr("偏態絕對值 > 2 或峰度絕對值 > 7 視為明顯非常態；PLS-SEM 不要求常態分配，僅供描述。",
+                          "|Skewness| > 2 or |kurtosis| > 7 is clearly non-normal; PLS-SEM does not assume normality, so this is descriptive only."))
 
 
 def render_common_method_bias(result: Dict) -> None:
     c1, c2 = st.columns(2)
-    c1.metric("Harman 第一因子解釋變異", f"{result.get('harman_first_factor_pct')}%",
-              "通過（< 50%）" if result.get("harman_ok") else "未通過（≥ 50%）",
+    c1.metric(tr("Harman 第一因子解釋變異", "Harman's first factor variance"), f"{result.get('harman_first_factor_pct')}%",
+              tr("通過（< 50%）", "pass (< 50%)") if result.get("harman_ok") else tr("未通過（≥ 50%）", "fail (≥ 50%)"),
               delta_color="normal" if result.get("harman_ok") else "inverse")
     vifs = result.get("full_collinearity_vif") or {}
     over = [c for c, v in vifs.items() if v >= 3.3]
-    c2.metric("完全共線性 VIF 最大值", f"{max(vifs.values()):.2f}" if vifs else "—",
-              "通過（全部 < 3.3）" if not over else f"{len(over)} 個構面 ≥ 3.3",
+    c2.metric(tr("完全共線性 VIF 最大值", "Highest full-collinearity VIF"), f"{max(vifs.values()):.2f}" if vifs else "—",
+              tr("通過（全部 < 3.3）", "pass (all < 3.3)") if not over else tr(f"{len(over)} 個構面 ≥ 3.3", f"{len(over)} constructs ≥ 3.3"),
               delta_color="normal" if not over else "inverse")
     if vifs:
-        with st.expander("各構面的完全共線性 VIF"):
-            show_table([{"構面": c, "VIF": v, "結果": "通過" if v < 3.3 else "⚠️ ≥ 3.3"} for c, v in vifs.items()])
-    st.caption(result.get("scores_note", ""))
+        with st.expander(tr("各構面的完全共線性 VIF", "Full-collinearity VIF per construct")):
+            show_table([{tr("構面", "Construct"): c, "VIF": v, tr("結果", "Result"): tr("通過", "pass") if v < 3.3 else "⚠️ ≥ 3.3"} for c, v in vifs.items()])
+    if not is_en():
+        st.caption(result.get("scores_note", ""))
 
 
-_DQ_SIGNAL_NAMES = {"mahalanobis": "多變量離群", "straight_lining": "直線作答", "fast_response": "作答過快",
-                    "low_irv": "作答變異過低", "long_string": "連續相同答案", "reverse_inconsistent": "反向題作答不一致"}
+_DQ_SIGNAL_NAMES_ZH = {"mahalanobis": "多變量離群", "straight_lining": "直線作答", "fast_response": "作答過快",
+                       "low_irv": "作答變異過低", "long_string": "連續相同答案", "reverse_inconsistent": "反向題作答不一致"}
+_DQ_SIGNAL_NAMES_EN = {"mahalanobis": "Multivariate outlier", "straight_lining": "Straight-lining", "fast_response": "Too fast",
+                       "low_irv": "Low response variability", "long_string": "Long string", "reverse_inconsistent": "Reverse-item inconsistency"}
+
+
+class _SignalNames:
+    def get(self, key, default=None):
+        return (_DQ_SIGNAL_NAMES_EN if is_en() else _DQ_SIGNAL_NAMES_ZH).get(key, default)
+
+
+_DQ_SIGNAL_NAMES = _SignalNames()
 
 
 def render_data_quality(dq: Optional[Dict]) -> None:
@@ -839,16 +946,23 @@ def render_data_quality(dq: Optional[Dict]) -> None:
     if not dq:
         return
     if dq.get("error"):
-        st.warning(f"資料品質檢測失敗：{dq['error']}")
+        st.warning(tr(f"資料品質檢測失敗：{dq['error']}", "The data-quality check failed (the reply explains why)."))
         return
     counts = dq.get("signal_counts") or {}
     cols = st.columns(2 + len(counts))
-    cols[0].metric("總樣本", dq.get("total_respondents"))
-    cols[1].metric("建議複查", dq.get("flagged_count"))
+    cols[0].metric(tr("總樣本", "Respondents"), dq.get("total_respondents"))
+    cols[1].metric(tr("建議複查", "To review"), dq.get("flagged_count"))
     for col, (sig, n) in zip(cols[2:], counts.items()):
-        col.metric(_DQ_SIGNAL_NAMES.get(sig, sig), n, help="觸發這個訊號的樣本數")
+        col.metric(_DQ_SIGNAL_NAMES.get(sig, sig), n, help=tr("觸發這個訊號的樣本數", "Respondents showing this signal"))
     crit = dq.get("criteria") or {}
-    if crit:
+    if crit and is_en():
+        st.caption(
+            ("Flagged for review: any one signal, or (nearly) all answers identical. Single-signal flags have more false "
+             "positives; check each before excluding." if dq.get("min_signals_required") == 1 else
+             f"Flagged for review: {dq.get('min_signals_required')} or more independent signals, or (nearly) all answers identical.")
+            + f" Multivariate outlier: D² > {crit.get('mahalanobis_threshold')}; straight-lining: {crit.get('long_string_threshold')}+ identical answers in a row"
+            + (f"; too fast: fastest 5% on \"{crit.get('time_column')}\"" if crit.get("time_column") else "; no response-time column given"))
+    elif crit:
         st.caption(
             ("建議複查的條件：符合任一訊號（多變量離群、直線作答" + ("、作答過快" if crit.get("time_column") else "")
              + (f"、反向題作答不一致（{'、'.join(crit['reverse_items'])}）" if crit.get("reverse_items") else "") + "），或整份／幾乎整份（90% 以上題目）答案相同。"
@@ -862,36 +976,41 @@ def render_data_quality(dq: Optional[Dict]) -> None:
         )
     details = dq.get("flagged_details") or []
     if details:
-        with st.expander(f"建議複查的樣本（{len(details)} 筆）"):
+        with st.expander(tr(f"建議複查的樣本（{len(details)} 筆）", f"Respondents to review ({len(details)})")):
             show_table([{
-                "原始檔案列號": d["file_row"],
-                "原因": "、".join((["整份答案完全相同"] if d.get("all_identical") else [])
-                                  + (["幾乎整份答案相同"] if d.get("nearly_identical") else [])
+                tr("原始檔案列號", "Row in file"): d["file_row"],
+                tr("原因", "Reasons"): sep().join(([tr("整份答案完全相同", "all answers identical")] if d.get("all_identical") else [])
+                                  + ([tr("幾乎整份答案相同", "nearly all answers identical")] if d.get("nearly_identical") else [])
                                   + [_DQ_SIGNAL_NAMES.get(x, x) for x in d.get("signals") or []]),
-                "離群距離 D²": (d.get("values") or {}).get("mahalanobis_d2"),
-                "最長連續相同題數": (d.get("values") or {}).get("longest_run"),
-                "作答標準差": (d.get("values") or {}).get("irv"),
+                tr("離群距離 D²", "D²"): (d.get("values") or {}).get("mahalanobis_d2"),
+                tr("最長連續相同題數", "Longest identical run"): (d.get("values") or {}).get("longest_run"),
+                tr("作答標準差", "Response SD"): (d.get("values") or {}).get("irv"),
             } for d in details])
-            st.caption("要排除某些樣本，直接跟我說列號和理由（例如「排除第 34、46 列，整份答案相同」）；原始資料不會被修改。")
+            st.caption(tr("要排除某些樣本，直接跟我說列號和理由（例如「排除第 34、46 列，整份答案相同」）；原始資料不會被修改。",
+                          "To exclude respondents, tell me the rows and the reason (for example \"exclude rows 34 and 46, identical answers\"); the original data are not changed."))
     if dq.get("already_excluded"):
-        st.caption(f"目前已依作答品質排除 {len(dq['already_excluded'])} 筆，以上結果是排除後的資料。")
+        st.caption(tr(f"目前已依作答品質排除 {len(dq['already_excluded'])} 筆，以上結果是排除後的資料。",
+                      f"{len(dq['already_excluded'])} respondents are already excluded for response quality; the results above are after exclusion."))
 
 
 def render_exclusion(result: Dict) -> None:
     excluded = result.get("excluded_respondents") or []
     if result.get("action") == "restore":
-        st.success(f"已加回第 {', '.join(map(str, result.get('restored_rows') or []))} 列；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。")
+        st.success(tr(f"已加回第 {', '.join(map(str, result.get('restored_rows') or []))} 列；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。",
+                      f"Restored rows {', '.join(map(str, result.get('restored_rows') or []))}; the analysis now uses {result.get('rows_now')} / {result.get('rows_original')} rows."))
     else:
-        st.success(f"已排除 {len(excluded)} 筆；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。原始資料沒有被修改。")
-    if result.get("warning"):
+        st.success(tr(f"已排除 {len(excluded)} 筆；目前分析使用 {result.get('rows_now')} / {result.get('rows_original')} 筆。原始資料沒有被修改。",
+                      f"Excluded {len(excluded)}; the analysis now uses {result.get('rows_now')} / {result.get('rows_original')} rows. The original data are unchanged."))
+    if result.get("warning") and not is_en():
         st.warning(result["warning"])
     if excluded:
-        with st.expander(f"已排除的樣本（{len(excluded)} 筆）"):
-            show_table([{"原始檔案列號": e["file_row"], "理由": e.get("reason"),
-                         "品質檢查是否標記": "是" if e.get("flagged_by_quality_check") else "⚠️ 否"} for e in excluded])
+        with st.expander(tr(f"已排除的樣本（{len(excluded)} 筆）", f"Excluded respondents ({len(excluded)})")):
+            show_table([{tr("原始檔案列號", "Row in file"): e["file_row"], tr("理由", "Reason"): e.get("reason"),
+                         tr("品質檢查是否標記", "Flagged by quality check"): tr("是", "yes") if e.get("flagged_by_quality_check") else tr("⚠️ 否", "⚠️ no")}
+                        for e in excluded])
 
 
-def chat_with_progress(message: str, on_progress, msg_id: Optional[str] = None) -> Dict[str, Any]:
+def chat_with_progress(message: str, on_progress, msg_id: Optional[str] = None, language: Optional[str] = None) -> Dict[str, Any]:
     """POST /chat while polling /chat/progress about once a second, calling
     on_progress(label, seconds_waited) so the page can say which step the
     request is on (R validation, optimization search, ...). The request runs
@@ -902,15 +1021,18 @@ def chat_with_progress(message: str, on_progress, msg_id: Optional[str] = None) 
 
     post_headers = _headers({"Content-Type": "application/json"})
     get_headers = _headers()
+    # Read on the script thread (st.session_state is not available in the worker).
+    thinking_label, no_answer = tr("AI 正在分析", "Working"), tr("沒有收到回應", "No response received")
+    conn_error = tr("連不到後端服務：", "Cannot reach the back end: ")
     holder: Dict[str, Any] = {}
 
     def worker() -> None:
         try:
-            body = {"message": message, **({"client_msg_id": msg_id} if msg_id else {})}
+            body = {"message": message, **({"client_msg_id": msg_id} if msg_id else {}), **({"language": language} if language else {})}
             resp = requests.post(f"{BACKEND_URL}/chat", headers=post_headers, json=body, timeout=300)
             holder["answer"] = _handle(resp)
         except requests.RequestException as e:
-            holder["answer"] = {"__error__": True, "detail": f"連不到後端服務：{e}"}
+            holder["answer"] = {"__error__": True, "detail": conn_error + str(e)}
 
     thread = threading.Thread(target=worker, daemon=True)
     started = time.time()
@@ -923,5 +1045,5 @@ def chat_with_progress(message: str, on_progress, msg_id: Optional[str] = None) 
             progress = requests.get(f"{BACKEND_URL}/chat/progress", headers=get_headers, timeout=5).json().get("progress")
         except (requests.RequestException, ValueError):
             progress = None
-        on_progress((progress or {}).get("label") or "AI 正在分析", int(time.time() - started))
-    return holder.get("answer") or {"__error__": True, "detail": "沒有收到回應"}
+        on_progress((progress or {}).get("label") or (thinking_label), int(time.time() - started))
+    return holder.get("answer") or {"__error__": True, "detail": no_answer}

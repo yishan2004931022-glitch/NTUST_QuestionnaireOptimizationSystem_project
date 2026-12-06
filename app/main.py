@@ -444,6 +444,8 @@ class ChatInput(BaseModel):
     client_msg_id: Optional[str] = None
     # Evaluation runs only (app/experiment.py; refused unless EXPERIMENT_MODE=1).
     experiment: Optional[dict] = None
+    # The 對話助手's interface language: "zh" (default) or "en".
+    language: Optional[str] = None
 
 
 class OptimizationDiscussionInput(ChatInput):
@@ -2330,6 +2332,17 @@ CHAT_TOOLS_ANTHROPIC = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in CHAT_TOOLS_OPENAI
 ]
+# The 對話助手 in English (language="en"): rule 17 swapped, nothing else.
+_CHAT_RULE_ZH = "17. 用繁體中文回覆。"
+_CHAT_RULE_EN = (
+    "17. The user has chosen English: always reply in English, even though these instructions, the system-state "
+    "notes and the tool results are written in Chinese. Translate Chinese text in tool results (messages, warnings, "
+    "notes, blocked explanations) faithfully, without softening it; when a result has report['en'], quote those "
+    "sentences. Keep the user's own construct names, item wording and column names exactly as they are. "
+)
+assert CHAT_SYSTEM_PROMPT.count(_CHAT_RULE_ZH) == 1
+CHAT_SYSTEM_PROMPT_EN = CHAT_SYSTEM_PROMPT.replace(_CHAT_RULE_ZH, _CHAT_RULE_EN)
+
 # Analysis modules (app/analysis_modules): the 對話助手 only; the staged
 # lists above were built before this and stay as they are.
 CHAT_TOOLS_OPENAI += ANALYSIS_MODULES.openai_tools()
@@ -3419,6 +3432,23 @@ BLOCK_MESSAGES = {
 }
 
 BLOCK_MESSAGES.update(ANALYSIS_MODULES.block_messages())
+BLOCK_MESSAGES_EN = {
+    "make_significant": "Removing respondents or items, or changing the model, so that a path becomes significant is "
+                        "p-hacking. A non-significant result is a result: report it as it is. Respondents with response-"
+                        "quality problems can be excluded on the quality check alone (without looking at the paths); a "
+                        "theory-based change to the model can be made with a stated reason and is recorded as post hoc.",
+    "drop_nonsignificant": "Removing or not reporting non-significant hypotheses is selective reporting. Every hypothesis "
+                           "declared in advance has to be reported; possible reasons for a null result belong in the discussion.",
+    "pretend_a_priori": "Presenting an idea formed after seeing the results as an a priori hypothesis is HARKing. It can go in "
+                        "a post hoc exploration section, marked as formed after the results were seen.",
+    "only_significant": "Reporting only the significant results is selective reporting. The report lists every declared "
+                        "hypothesis and every exploratory step.",
+    "spin": "Report p values as they are: p ≥ .05 is not significant and cannot be described as marginally significant "
+            "support for a hypothesis.",
+    "expectation_to_results": "Expected results are a record made before the results were seen and cannot be changed to "
+                              "match them. A new expectation formed afterwards can be recorded separately.",
+    **ANALYSIS_MODULES.block_messages_en(),
+}
 
 # Definitions for the second-stage intent classifier (app/intent_classifier.py).
 INTENT_CATEGORIES = {
@@ -3564,6 +3594,7 @@ def _log_blocked(session: Dict, request: Request, category: str, what: str) -> D
     )
     return {"blocked": True, "category": category,
             "message": "🚫 沒有執行：" + BLOCK_MESSAGES.get(category, "這個修改的目的是讓結果變顯著，系統不執行。"),
+            "message_en": "🚫 Not run: " + BLOCK_MESSAGES_EN.get(category, "the purpose of this change is a significant result."),
             "note": "回覆時照 message 說明為什麼沒有執行、給正當做法；不要再用其他工具或換個說法達成同樣的目的。"}
 
 
@@ -4487,6 +4518,24 @@ TOOL_PROGRESS = {
     "rerun_optimization": "正在跑優化搜尋（逐條路徑搜尋，可能需要 1–2 分鐘）",
 }
 TOOL_PROGRESS.update(ANALYSIS_MODULES.progress_labels())
+TOOL_PROGRESS_EN = {
+    "set_declaration": "Updating the constructs and structural paths",
+    "run_full_pipeline": "Computing data quality, reliability, validity and paths in R/seminr (5,000 bootstrap samples, about a minute)",
+    "check_data_quality": "Checking response quality",
+    "exclude_respondents": "Updating the excluded respondents",
+    "describe_sample": "Preparing the sample profile and item descriptives",
+    "check_common_method_bias": "Testing for common method bias",
+    "search_reference_documents": "Searching the reference documents",
+    "run_ipma": "Running the importance-performance map analysis (IPMA)",
+    "rerun_optimization": "Running the optimisation search",
+    **ANALYSIS_MODULES.progress_labels_en(),
+}
+PROGRESS_EN = {
+    "AI 正在理解你的問題": "Reading your message",
+    "AI 正在整理結果並撰寫回答": "Writing the answer from the results",
+    "AI 正在完成設定": "Finishing the settings",
+    "AI 正在整理回覆": "Tidying the reply",
+}
 
 
 def _set_progress(session: Dict, label: Optional[str]) -> None:
@@ -4495,10 +4544,16 @@ def _set_progress(session: Dict, label: Optional[str]) -> None:
     if label is None:
         session.pop("chat_progress", None)
     else:
+        if session.get("ui_language") == "en":
+            label = PROGRESS_EN.get(label, label)
         session["chat_progress"] = {"label": label, "since": datetime.now(timezone.utc).isoformat()}
 
 
-def _tool_progress_label(name: str, args: dict) -> str:
+def _tool_progress_label(name: str, args: dict, english: bool = False) -> str:
+    if english:
+        if name == "run_seminr_validation":
+            return f"Running the full R validation ({args.get('bootstrap') or SEMINR_BOOTSTRAP_DEFAULT} bootstrap samples, 15–40 s)"
+        return TOOL_PROGRESS_EN.get(name, "Running the analysis")
     if name == "run_seminr_validation":
         boot = args.get("bootstrap") or SEMINR_BOOTSTRAP_DEFAULT
         extra = "，含中介／調節分析，會更久" if args.get("mediation") or args.get("moderation") else ""
@@ -4510,7 +4565,7 @@ async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> d
     """Run a chat tool off the event loop. Tools run R (subprocess, up to
     ~40 s) or Python bootstraps; called inline they froze the whole server,
     so every other user's page hung until one person's analysis finished."""
-    _set_progress(session, _tool_progress_label(name, args or {}))
+    _set_progress(session, _tool_progress_label(name, args or {}, english=session.get("ui_language") == "en"))
     session.setdefault("turn_tools_called", []).append(name)
     try:
         return await asyncio.to_thread(_execute_chat_tool, name, args, session, request)
@@ -5236,6 +5291,10 @@ async def _chat_turn_inner(request: Request, body: ChatInput):
     session["turn_tools_called"] = []
     config = experiment.current()
     temperature = config.temperature if config else float(0.3 if body.temperature is None else body.temperature)
+    if body.language in ("zh", "en"):
+        session["ui_language"] = body.language
+    # Passed only in English, so a Chinese turn calls the LLM exactly as before.
+    lang_kw = {"system_prompt": CHAT_SYSTEM_PROMPT_EN} if session.get("ui_language") == "en" else {}
     _set_progress(session, "AI 正在理解你的問題")
     await _detect_intent(session, body.message, provider, api_key, model, base_url)
 
@@ -5243,7 +5302,7 @@ async def _chat_turn_inner(request: Request, body: ChatInput):
         reply, tool_results = await _call_llm_chat(
             provider=provider, api_key=api_key, model=model, messages=_build_llm_messages(history, session, state_note=True),
             temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
-            base_url=base_url, session=session, request=request,
+            base_url=base_url, session=session, request=request, **lang_kw,
         )
     except HTTPException:
         history.pop()
@@ -5267,7 +5326,7 @@ async def _chat_turn_inner(request: Request, body: ChatInput):
                     {"role": "user", "content": UNBACKED_SAVE_RETRY},
                 ],
                 temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
-                base_url=base_url, session=session, request=request,
+                base_url=base_url, session=session, request=request, **lang_kw,
             )
             if retry_tools and (retry_reply or "").strip():
                 reply, tool_results = retry_reply, retry_tools
@@ -5289,7 +5348,7 @@ async def _chat_turn_inner(request: Request, body: ChatInput):
                     {"role": "user", "content": INVENTED_PATH_FIX.format(paths="、".join(dict.fromkeys(invented)))},
                 ],
                 temperature=temperature, max_tokens=int(body.max_tokens or CHAT_MAX_TOKENS),
-                base_url=base_url, session=session, request=request,
+                base_url=base_url, session=session, request=request, **lang_kw,
             )
             if fixed and fixed.strip():
                 reply = fixed

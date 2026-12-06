@@ -126,9 +126,11 @@ RELIABILITY = AnalysisModule(
         re.compile(r"(刪|拿掉|移除|去掉).{0,12}(直到|到).{0,6}(alpha|α|信度|cronbach).{0,8}(過|達到|達標|超過|大於|高於|>|≥)",
                    re.IGNORECASE),
         "一題一題刪到 α 達標，是讓信度看起來合格的資料驅動刪題。刪題要依內容效度或事前訂好的測量標準（例如負荷量），"
-        "說明理由後會列為事後修改並在報告中揭露；α 未達標也可以照實報告並討論。")],
+        "說明理由後會列為事後修改並在報告中揭露；α 未達標也可以照實報告並討論。",
+            message_en="Deleting items one by one until α passes is data-driven item removal that makes reliability look acceptable. Remove items on content validity or measurement criteria set in advance (such as loadings); with a stated reason the removal is recorded as post hoc and disclosed in the report. An α below the cutoff can also be reported as it is and discussed.")],
     report=report_reliability,
     progress="正在計算信度（Cronbach's α、McDonald's ω）",
+    progress_en="Computing reliability in R (Cronbach's α, McDonald's ω)",
 )
 
 
@@ -268,7 +270,9 @@ EFA = AnalysisModule(
         re.compile(r"(刪|拿掉|移除|去掉|換|調|改|試).{0,14}(直到|到|看哪個).{0,12}"
                    r"(因素|因子|構面|結構|歸屬).{0,8}(符合|吻合|一致|對上|一樣|最好看|漂亮)"),
         "反覆刪題或更換因素個數，直到因素結構符合預期，是資料驅動的模型搜尋。因素個數請依平行分析或事前理由決定；"
-        "要刪題請說明依據（例如負荷量 < .40、交叉負荷），這些修改會列為事後修改並在報告中揭露。")],
+        "要刪題請說明依據（例如負荷量 < .40、交叉負荷），這些修改會列為事後修改並在報告中揭露。",
+            message_en="Repeatedly deleting items or changing the number of factors until the structure matches expectations is a data-driven model search. Decide the number of factors by parallel analysis or a prior rationale; item removals need a stated basis (for example a loading below .40 or a cross-loading) and are recorded as post hoc and disclosed.")],
     report=report_efa,
     progress="正在用 R 做探索性因素分析（平行分析與 oblimin 轉軸）",
+    progress_en="Running the exploratory factor analysis in R (parallel analysis, oblimin rotation)",
 )

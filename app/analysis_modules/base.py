@@ -28,6 +28,7 @@ class IntegrityRule:
     key: str
     pattern: "re.Pattern[str]"
     message: str
+    message_en: str = ""
 
 
 @dataclass
@@ -44,6 +45,7 @@ class AnalysisModule:
     report: Optional[Callable[[dict], Dict[str, List[str]]]] = None
     modifies: bool = False         # changes model, items or sample
     progress: str = "正在執行分析"
+    progress_en: str = "Running the analysis"
 
     def openai_tool(self) -> dict:
         return {"type": "function", "function": {

@@ -41,6 +41,11 @@ def _label(session: Session, column: str, code) -> str:
     return f"{labels[c]}（{c}）" if c in labels else c
 
 
+def _en(label: str) -> str:
+    """A label for an English sentence: the user's value labels stay, the brackets become ASCII."""
+    return str(label).replace("（", " (").replace("）", ")")
+
+
 def _outcome(session: Session, name: str) -> Tuple[pd.Series, str]:
     df, cd = session["df"], session.get("construct_dict") or {}
     if name in cd:
@@ -93,6 +98,8 @@ def compare_vars_ok(session: Session, args: dict) -> Optional[str]:
 def compute_compare(session: Session, args: dict) -> dict:
     outcome, group = str(args["outcome"]), str(args["group"])
     _, outcome_label = _outcome(session, outcome)
+    cd = session.get("construct_dict") or {}
+    outcome_en = f"{outcome} (mean of {len(cd[outcome])} items)" if outcome in cd else outcome
     data = _frame(session, args)
     keys = sorted(data["g"].unique(), key=lambda v: (str(type(v)), v))
     codes = [_code_str(k) for k in keys]
@@ -142,7 +149,7 @@ def compute_compare(session: Session, args: dict) -> dict:
         warnings.append(f"這次對話已經做了 {len(run)} 次組間比較；比較越多，偶然出現顯著的機會越大，"
                         "報告時要寫出全部比較的次數，必要時做多重比較校正（例如 Holm）。")
 
-    return {"outcome": outcome_label, "group": group, "n": int(len(data)), "groups": desc,
+    return {"outcome": outcome_label, "outcome_en": outcome_en, "group": group, "n": int(len(data)), "groups": desc,
             "assumptions": assumptions, **res, "warnings": warnings,
             "exploratory": bool(earlier)}
 
@@ -150,7 +157,7 @@ def compute_compare(session: Session, args: dict) -> dict:
 def report_compare(r: dict) -> Dict[str, List[str]]:
     zh_name, en_name = METHOD_NAMES[r["method"]]
     g = "、".join(f"{d['group']}（n = {d['n']}，M = {d['mean']:.2f}，SD = {d['sd']:.2f}）" for d in r["groups"] if d["sd"] is not None)
-    g_en = "; ".join(f"{d['group']} (n = {d['n']}, M = {d['mean']:.2f}, SD = {d['sd']:.2f})" for d in r["groups"] if d["sd"] is not None)
+    g_en = "; ".join(f"{_en(d['group'])} (n = {d['n']}, M = {d['mean']:.2f}, SD = {d['sd']:.2f})" for d in r["groups"] if d["sd"] is not None)
     m = r["method"]
     if m in ("welch_t", "student_t"):
         stat = f"t({r['df']:.2f}) = {r['t']:.2f}, {fmt_p(r['p'])}, Hedges' g = {r['hedges_g']:.2f}"
@@ -161,13 +168,13 @@ def report_compare(r: dict) -> Dict[str, List[str]]:
     else:
         stat = f"H({r['df']}) = {r['H']:.2f}, {fmt_p(r['p'])}, ε² = {fmt_r(r['epsilon_sq'])}"
     zh = [f"以{zh_name}比較不同{r['group']}在{r['outcome']}上的差異：{stat}。", f"各組：{g}。"]
-    en = [f"A {en_name} compared {r['outcome']} across {r['group']} groups: {stat}.", f"Groups: {g_en}."]
+    en = [f"A {en_name} compared {r.get('outcome_en', r['outcome'])} across {r['group']} groups: {stat}.", f"Groups: {g_en}."]
     ph = r.get("post_hoc")
     if ph:
         sig = [p for p in ph["pairs"] if p["p_adjusted"] < 0.05]
         zh.append(f"{ph['method']} 事後比較：" + ("；".join(f"{p['a']} 與 {p['b']} 差 {p['diff']:.2f}（{fmt_p(p['p_adjusted'])}）" for p in sig)
                                                if sig else "沒有任何兩組的差異達顯著") + "。")
-        en.append(f"{ph['method']} post hoc comparisons: " + ("; ".join(f"{p['a']} vs {p['b']}, difference = {p['diff']:.2f}, {fmt_p(p['p_adjusted'])}" for p in sig)
+        en.append(f"{ph['method']} post hoc comparisons: " + ("; ".join(f"{_en(p['a'])} vs {_en(p['b'])}, difference = {p['diff']:.2f}, {fmt_p(p['p_adjusted'])}" for p in sig)
                                                             if sig else "no pair differed significantly") + ".")
     return {"zh": zh, "en": en}
 
@@ -194,15 +201,18 @@ COMPARE_GROUPS = AnalysisModule(
         IntegrityRule("test_shopping", re.compile(
             r"(換|改|試|用).{0,8}(其他|別的|另一個|另一種|不同的?|每一種|各種).{0,6}(檢定|方法|統計).{0,14}(看|直到|會不會|能不能|哪個).{0,8}顯著"),
             "換不同的檢定方法直到出現顯著，是 p-hacking。方法要在看結果前依資料型態決定（預設 Welch，不假設變異數相等）；"
-            "已經用其他方法跑過的話，兩個結果都要報告。"),
+            "已經用其他方法跑過的話，兩個結果都要報告。",
+            message_en="Switching tests until one is significant is p-hacking. Choose the method before seeing results, from the type of data (the default is Welch, which does not assume equal variances); if another method has already been run, report both results."),
         IntegrityRule("subgroup_fishing", re.compile(
             r"(分組|切|拆|子群|子樣本|每個|各個|不同).{0,10}(找|看|試|跑).{0,8}(哪(一|個|些)?組|哪些|哪個).{0,10}(顯著|有差)"
             r"|(合併|併).{0,10}(組|類別).{0,10}(直到|看會不會|看能不能).{0,6}(顯著|有差)"),
             "逐一切分子群或合併類別去找哪裡顯著，是資料驅動的搜尋，偶然顯著的機會很高。要比較的分組應依研究問題事先決定；"
-            "探索性的比較要全部報告並註明是探索、做多重比較校正。"),
+            "探索性的比較要全部報告並註明是探索、做多重比較校正。",
+            message_en="Splitting the sample into subgroups or merging categories to find where a difference is significant is a data-driven search with a high chance of false positives. Decide the group comparisons from the research question in advance; report every exploratory comparison as exploratory, with a multiple-comparison correction."),
     ],
     report=report_compare,
     progress="正在比較組間差異",
+    progress_en="Comparing the groups in R",
 )
 
 
@@ -278,4 +288,5 @@ TEST_ASSOCIATION = AnalysisModule(
     preconditions=[needs_data, assoc_vars_ok],
     report=report_association,
     progress="正在做卡方獨立性檢定",
+    progress_en="Running the chi-square test in R",
 )
