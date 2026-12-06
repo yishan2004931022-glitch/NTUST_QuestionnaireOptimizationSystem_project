@@ -1,21 +1,16 @@
 """Correlation (Pearson / Spearman with Holm-adjusted p) and multiple
-linear regression (OLS, optional hierarchical control block) via
-pingouin and statsmodels."""
+linear regression (OLS, optional hierarchical control block), computed in R
+(stats_wrapper.R: cor.test, p.adjust, lm, anova). Python only prepares the
+variables (construct mean scores, dummy coding, complete cases)."""
 from __future__ import annotations
 
 import re
-from itertools import combinations
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-import pingouin as pg
-import statsmodels.api as sm
-from statsmodels.stats.multitest import multipletests
-from statsmodels.stats.outliers_influence import variance_inflation_factor
-from statsmodels.stats.stattools import durbin_watson
 
-from .base import AnalysisModule, IntegrityRule, Session, fmt_p, fmt_r, needs_data
+from .base import AnalysisModule, IntegrityRule, RFailed, Session, call_r, fmt_p, fmt_r, needs_data, r3
 from .group_comparison import _code_str
 
 MAX_VARIABLES = 15
@@ -56,20 +51,16 @@ def corr_vars_ok(session: Session, args: dict) -> Optional[str]:
 def compute_correlation(session: Session, args: dict) -> dict:
     names = [str(v) for v in args.get("variables") or (session.get("construct_dict") or {})]
     method = args.get("method") or "pearson"
-    data = pd.DataFrame({n: _variable(session, n)[0] for n in names})
-    desc = {n: {"mean": round(float(data[n].mean()), 3), "sd": round(float(data[n].std(ddof=1)), 3),
-                "n": int(data[n].notna().sum())} for n in names}
-    pairs = []
-    for a, b in combinations(names, 2):
-        sub = data[[a, b]].dropna()
-        c = pg.corr(sub[a], sub[b], method=method).iloc[0]
-        lo, hi = c["CI95%"]
-        pairs.append({"a": a, "b": b, "n": int(c["n"]), "r": round(float(c["r"]), 3), "p": float(c["p-val"]),
-                      "ci95": [round(float(lo), 3), round(float(hi), 3)]})
-    if pairs:
-        adjusted = multipletests([p["p"] for p in pairs], method="holm")[1]
-        for p, adj in zip(pairs, adjusted):
-            p["p_holm"] = float(adj)
+    safe = {n: f"v{k + 1}" for k, n in enumerate(names)}
+    back = {v: k for k, v in safe.items()}
+    data = pd.DataFrame({safe[n]: _variable(session, n)[0] for n in names})
+    try:
+        raw = call_r(data, {"analysis": "correlation", "vars": list(safe.values()), "method": method})
+    except RFailed as e:
+        return {"error": str(e)}
+    desc = {back[d["var"]]: {"mean": r3(d["mean"]), "sd": r3(d["sd"]), "n": int(d["n"])} for d in raw["descriptives"]}
+    pairs = [{"a": back[p["a"]], "b": back[p["b"]], "n": int(p["n"]), "r": r3(p["r"]), "p": float(p["p"]),
+              "ci95": [r3(x) for x in p["ci95"]], "p_holm": float(p["p_holm"])} for p in raw["pairs"]]
     matrix = {a: {b: None for b in names} for a in names}
     for p in pairs:
         matrix[p["a"]][p["b"]] = matrix[p["b"]][p["a"]] = p["r"]
@@ -168,53 +159,34 @@ def _design(session: Session, args: dict) -> Tuple[pd.Series, pd.DataFrame, List
             frame[c] = pd.to_numeric(col, errors="coerce")
             control_cols.append(c)
     frame = frame.dropna()
-    X = sm.add_constant(frame[control_cols + ivs], has_constant="add")
+    X = frame[control_cols + ivs].assign(const=1.0)[["const"] + control_cols + ivs]
     return frame[dv], X, control_cols, ivs
-
-
-def _fit_table(y: pd.Series, X: pd.DataFrame) -> Tuple[object, List[dict]]:
-    fit = sm.OLS(y, X).fit()
-    sd_y = y.std(ddof=1)
-    ci = fit.conf_int()
-    rows = []
-    for name in X.columns:
-        if name == "const":
-            continue
-        sd_x = X[name].std(ddof=1)
-        rows.append({"term": name, "B": round(float(fit.params[name]), 3), "SE": round(float(fit.bse[name]), 3),
-                     "beta": round(float(fit.params[name] * sd_x / sd_y), 3) if sd_x > 0 else None,
-                     "t": round(float(fit.tvalues[name]), 3), "p": float(fit.pvalues[name]),
-                     "ci95": [round(float(ci.loc[name, 0]), 3), round(float(ci.loc[name, 1]), 3)]})
-    return fit, rows
 
 
 def compute_regression(session: Session, args: dict) -> dict:
     y, X, controls, ivs = _design(session, args)
-    fit, rows = _fit_table(y, X)
-    vif = {}
-    if X.shape[1] > 2:
-        for i, name in enumerate(X.columns):
-            if name != "const":
-                vif[name] = round(float(variance_inflation_factor(X.values, i)), 3)
-    for r in rows:
-        r["vif"] = vif.get(r["term"])
-    cooks = fit.get_influence().cooks_distance[0]
-    influential = int((cooks > 4 / len(y)).sum())
-    result = {"dependent": str(args["dependent"]), "predictors": ivs, "controls": controls, "n": int(len(y)),
-              "coefficients": rows, "r2": round(float(fit.rsquared), 3), "adj_r2": round(float(fit.rsquared_adj), 3),
-              "F": round(float(fit.fvalue), 3), "df1": int(fit.df_model), "df2": int(fit.df_resid), "p": float(fit.f_pvalue),
-              "durbin_watson": round(float(durbin_watson(fit.resid)), 3),
-              "influential_cases": influential, "warnings": []}
-    if controls:
-        base_fit = sm.OLS(y, X[["const"] + controls]).fit()
-        d_r2 = fit.rsquared - base_fit.rsquared
-        df_num, df_den = len(ivs), fit.df_resid
-        f_change = (d_r2 / df_num) / ((1 - fit.rsquared) / df_den)
-        from scipy.stats import f as f_dist
-        result["hierarchical"] = {"step1_r2": round(float(base_fit.rsquared), 3), "delta_r2": round(float(d_r2), 3),
-                                  "F_change": round(float(f_change), 3), "df1": df_num, "df2": int(df_den),
-                                  "p": float(f_dist.sf(f_change, df_num, df_den))}
-    high = [t for t, v in vif.items() if v > VIF_WARN]
+    terms = controls + ivs
+    safe = {t: f"v{k + 1}" for k, t in enumerate(terms)}
+    back = {v: k for k, v in safe.items()}
+    data = X[terms].rename(columns=safe).assign(y=y.values)
+    try:
+        raw = call_r(data, {"analysis": "regression", "predictors": [safe[t] for t in ivs],
+                            "controls": [safe[t] for t in controls]})
+    except RFailed as e:
+        return {"error": str(e)}
+    rows = [{"term": back[c["term"]], "B": r3(c["B"]), "SE": r3(c["SE"]), "beta": r3(c.get("beta")),
+             "t": r3(c["t"]), "p": float(c["p"]), "ci95": [r3(x) for x in c["ci95"]], "vif": r3(c.get("vif"))}
+            for c in raw["coefficients"]]
+    influential = int(raw["influential_cases"])
+    result = {"dependent": str(args["dependent"]), "predictors": ivs, "controls": controls, "n": int(raw["n"]),
+              "coefficients": rows, "r2": r3(raw["r2"]), "adj_r2": r3(raw["adj_r2"]),
+              "F": r3(raw["F"]), "df1": int(raw["df1"]), "df2": int(raw["df2"]), "p": float(raw["p"]),
+              "durbin_watson": r3(raw["durbin_watson"]), "influential_cases": influential, "warnings": []}
+    if raw.get("hierarchical"):
+        h = raw["hierarchical"]
+        result["hierarchical"] = {"step1_r2": r3(h["step1_r2"]), "delta_r2": r3(h["delta_r2"]), "F_change": r3(h["F_change"]),
+                                  "df1": int(h["df1"]), "df2": int(h["df2"]), "p": float(h["p"])}
+    high = [r["term"] for r in rows if r["vif"] is not None and r["vif"] > VIF_WARN]
     if high:
         result["warnings"].append(f"{'、'.join(high)} 的 VIF 大於 {VIF_WARN:g}，共線性高，個別係數不穩定。")
     if influential:

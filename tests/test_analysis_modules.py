@@ -1,6 +1,7 @@
 """Analysis-module registry and the measurement modules (EFA, reliability).
 R is not needed: run_efa is replaced by a stand-in."""
 import os
+import shutil
 import sys
 
 import numpy as np
@@ -13,6 +14,8 @@ from app import main as main_module
 from app import db as audit_db
 from app.analysis_modules import MODULES
 from app.analysis_modules import measurement
+
+needs_r = pytest.mark.skipif(shutil.which("Rscript") is None, reason="the statistics run in R; Rscript not installed")
 
 
 @pytest.fixture(autouse=True)
@@ -104,11 +107,14 @@ def test_preconditions_stop_the_computation(session):
 
 # ─── Reliability ─────────────────────────────────────────────────────────
 
+@needs_r
 def test_reliability_matches_pingouin_and_writes_the_report(session):
     import pingouin as pg
     out = main_module._execute_chat_tool("check_reliability", {}, session, ChatReq())
     expected = round(float(pg.cronbach_alpha(session["df"][["A1", "A2", "A3", "A4"]])[0]), 3)
     assert out["reliability"]["A"]["alpha"] == expected
+    ci = pg.cronbach_alpha(session["df"][["A1", "A2", "A3", "A4"]])[1]
+    assert out["reliability"]["A"]["alpha_ci95"] == pytest.approx([float(ci[0]), float(ci[1])], abs=0.002)
     assert out["reliability"]["A"]["omega"] is not None
     assert {r["item"] for r in out["reliability"]["A"]["item_statistics"]} == {"A1", "A2", "A3", "A4"}
     assert out["report"]["zh"][0].startswith("A（4 題，n = 200）的 Cronbach's α = .")
@@ -116,6 +122,7 @@ def test_reliability_matches_pingouin_and_writes_the_report(session):
     assert "不是刪題依據" in out["alpha_if_deleted_note"]
 
 
+@needs_r
 def test_reliability_flags_an_unreversed_item(session):
     df = session["df"].assign(A4=lambda d: -d["A4"])
     out = main_module._execute_chat_tool("check_reliability", {"constructs": ["A"]}, {**session, "df": df}, ChatReq())
@@ -191,6 +198,7 @@ def grouped(session):
     return {**session, "df": df, "value_labels": {"性別": {"1": "男", "2": "女"}}, "demographic_columns": ["性別", "年級", "使用"]}
 
 
+@needs_r
 def test_two_groups_default_to_welch_and_match_pingouin(grouped):
     import pingouin as pg
     out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別"}, grouped, ChatReq())
@@ -198,20 +206,30 @@ def test_two_groups_default_to_welch_and_match_pingouin(grouped):
     score = df[["A1", "A2", "A3", "A4"]].mean(axis=1)
     ref = pg.ttest(score[df["性別"] == 1], score[df["性別"] == 2], correction=True).iloc[0]
     assert out["method"] == "welch_t" and out["method_source"] == "default"
-    assert out["t"] == round(float(ref["T"]), 3) and out["p"] == float(ref["p-val"])
+    assert out["t"] == round(float(ref["T"]), 3) and out["p"] == pytest.approx(float(ref["p-val"]), rel=1e-9)
+    assert out["hedges_g"] == pytest.approx(float(pg.compute_effsize(score[df["性別"] == 1], score[df["性別"] == 2], eftype="hedges")), abs=0.001)
     assert [g["group"] for g in out["groups"]] == ["男（1）", "女（2）"]
     assert out["report"]["zh"][0].startswith("以Welch t 檢定比較不同性別在A（4 題平均）上的差異：t(")
     assert "Hedges' g" in out["report"]["en"][0]
 
 
+@needs_r
 def test_three_groups_use_welch_anova_with_games_howell(grouped):
+    import pingouin as pg
     out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "年級"}, grouped, ChatReq())
+    d = pd.DataFrame({"y": grouped["df"][["A1", "A2", "A3", "A4"]].mean(axis=1), "g": grouped["df"]["年級"]})
+    ref = pg.welch_anova(data=d, dv="y", between="g").iloc[0]
+    assert out["F"] == pytest.approx(float(ref["F"]), abs=0.001) and out["df2"] == pytest.approx(float(ref["ddof2"]), abs=0.01)
+    gh = pg.pairwise_gameshowell(data=d, dv="y", between="g")
+    assert [p["p_adjusted"] for p in out["post_hoc"]["pairs"]] == pytest.approx(gh["pval"].tolist(), abs=1e-4)
+    assert [p["diff"] for p in out["post_hoc"]["pairs"]] == pytest.approx(gh["diff"].round(3).tolist(), abs=0.001)
     assert out["method"] == "welch_anova" and out["p"] < 0.001
     assert out["post_hoc"]["method"] == "Games-Howell" and len(out["post_hoc"]["pairs"]) == 3
     assert "ω² = ." in out["report"]["zh"][0] and "Games-Howell 事後比較：" in out["report"]["zh"][2]
     assert 0 < out["omega_sq"] <= out["eta_sq"]
 
 
+@needs_r
 def test_compare_preconditions(grouped):
     run = lambda a: main_module._execute_chat_tool("compare_groups", a, grouped, ChatReq())
     assert "不是已宣告的構面" in run({"outcome": "Z", "group": "性別"})["error"]
@@ -221,6 +239,7 @@ def test_compare_preconditions(grouped):
     assert run({"outcome": "A", "group": "年級", "groups": ["1", "2"]})["method"] == "welch_t"
 
 
+@needs_r
 def test_switching_method_is_marked_exploratory(grouped):
     main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別"}, grouped, ChatReq())
     out = main_module._execute_chat_tool("compare_groups", {"outcome": "A", "group": "性別", "method": "mann_whitney"}, grouped, ChatReq())
@@ -230,14 +249,19 @@ def test_switching_method_is_marked_exploratory(grouped):
     assert [r["is_exploratory"] for r in rows] == [False, True]
 
 
+@needs_r
 def test_many_comparisons_warn_about_multiplicity(grouped):
     for _ in range(5):
         out = main_module._execute_chat_tool("compare_groups", {"outcome": "B", "group": "年級"}, grouped, ChatReq())
     assert any("5 次組間比較" in w for w in out["warnings"])
 
 
+@needs_r
 def test_chi_square_with_cramers_v_and_fisher_for_sparse_2x2(grouped):
+    import pingouin as pg
     out = main_module._execute_chat_tool("test_association", {"row": "性別", "column": "年級"}, grouped, ChatReq())
+    st = pg.chi2_independence(grouped["df"], x="性別", y="年級", correction=False)[2].iloc[0]
+    assert out["chi2"] == pytest.approx(float(st["chi2"]), abs=0.001) and out["cramers_v"] == pytest.approx(float(st["cramer"]), abs=0.001)
     assert out["df"] == 2 and 0 <= out["cramers_v"] <= 1 and "男（1）" in out["observed"]
     assert out["report"]["en"][0].startswith("A chi-square test of independence") and "N = 200" in out["report"]["en"][0]
     sparse = {**grouped, "df": grouped["df"].head(12).assign(性別=[1] * 10 + [2] * 2, 使用=[1] * 9 + [2] * 3)}
@@ -263,6 +287,7 @@ def test_group_comparison_questions_pass(msg):
 
 # ─── Correlation and regression ──────────────────────────────────────────
 
+@needs_r
 def test_correlation_matrix_with_holm(grouped):
     import pingouin as pg
     out = main_module._execute_chat_tool("run_correlation", {}, grouped, ChatReq())
@@ -276,6 +301,7 @@ def test_correlation_matrix_with_holm(grouped):
     assert "至少要 2 個" in main_module._execute_chat_tool("run_correlation", {"variables": ["A"]}, grouped, ChatReq())["error"]
 
 
+@needs_r
 def test_regression_matches_statsmodels_and_reports_beta(grouped):
     import statsmodels.api as sm
     df = grouped["df"]
@@ -289,6 +315,7 @@ def test_regression_matches_statsmodels_and_reports_beta(grouped):
     assert "β = " in out["report"]["zh"][1] and out["report"]["en"][0].startswith("The model was significant")
 
 
+@needs_r
 def test_hierarchical_regression_with_categorical_controls(grouped):
     out = main_module._execute_chat_tool("run_regression", {"dependent": "A", "predictors": ["B"], "controls": ["性別", "年級"]},
                                          grouped, ChatReq())

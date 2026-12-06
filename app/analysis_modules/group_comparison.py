@@ -1,5 +1,7 @@
 """Group comparisons (t test, one-way ANOVA and their rank-based
-alternatives) and the chi-square test of independence (pingouin)."""
+alternatives) and the chi-square test of independence, computed in R
+(stats_wrapper.R: t.test, oneway.test, TukeyHSD, Games-Howell, wilcox.test,
+kruskal.test, chisq.test, fisher.test)."""
 from __future__ import annotations
 
 import re
@@ -7,9 +9,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-import pingouin as pg
 
-from .base import AnalysisModule, IntegrityRule, Session, fmt_p, fmt_r, needs_data
+from .base import AnalysisModule, IntegrityRule, RFailed, Session, call_r, fmt_p, fmt_r, needs_data, r3
 
 MAX_GROUPS = 10
 MIN_PER_GROUP = 2
@@ -89,59 +90,40 @@ def compare_vars_ok(session: Session, args: dict) -> Optional[str]:
 
 # ─── Compare groups ──────────────────────────────────────────────────────
 
-def _omega_sq(data: pd.DataFrame) -> float:
-    grand = data["y"].mean()
-    ss_b = sum(len(v) * (v.mean() - grand) ** 2 for _, v in data.groupby("g")["y"])
-    ss_t = float(((data["y"] - grand) ** 2).sum())
-    k, n = data["g"].nunique(), len(data)
-    ms_w = (ss_t - ss_b) / (n - k)
-    return float((ss_b - (k - 1) * ms_w) / (ss_t + ms_w))
-
-
 def compute_compare(session: Session, args: dict) -> dict:
     outcome, group = str(args["outcome"]), str(args["group"])
     _, outcome_label = _outcome(session, outcome)
     data = _frame(session, args)
     keys = sorted(data["g"].unique(), key=lambda v: (str(type(v)), v))
+    codes = [_code_str(k) for k in keys]
     k = len(keys)
     requested = args.get("method") or "auto"
     method = ("welch_t" if k == 2 else "welch_anova") if requested == "auto" else requested
+    try:
+        raw = call_r(pd.DataFrame({"y": data["y"].values, "g": data["g"].map(_code_str).values}),
+                     {"analysis": "compare", "method": method, "levels": codes})
+    except RFailed as e:
+        return {"error": str(e)}
 
-    desc = [{"group": _label(session, group, key), "n": int(len(v)), "mean": round(float(v.mean()), 3),
-             "sd": round(float(v.std(ddof=1)), 3) if len(v) > 1 else None}
-            for key in keys for v in [data.loc[data["g"] == key, "y"]]]
-    levene = pg.homoscedasticity(data, dv="y", group="g").iloc[0]
-    assumptions = {"levene_W": round(float(levene["W"]), 3), "levene_p": float(levene["pval"])}
-
-    res: Dict = {"method": method, "method_source": "default" if requested == "auto" else "user"}
+    lab = lambda code: _label(session, group, code)
+    desc = [{"group": lab(d["code"]), "n": int(d["n"]), "mean": r3(d["mean"]), "sd": r3(d.get("sd"))} for d in raw["groups"]]
+    assumptions = {"levene_W": r3(raw["assumptions"]["levene_W"]), "levene_p": float(raw["assumptions"]["levene_p"])}
+    res: Dict = {"method": method, "method_source": "default" if requested == "auto" else "user", "p": float(raw["p"])}
     if method in ("welch_t", "student_t"):
-        a, b = (data.loc[data["g"] == key, "y"] for key in keys)
-        t = pg.ttest(a, b, correction=(method == "welch_t")).iloc[0]
-        lo, hi = t["CI95%"]
-        res.update({"t": round(float(t["T"]), 3), "df": round(float(t["dof"]), 2), "p": float(t["p-val"]),
-                    "mean_diff_ci95": [round(float(lo), 3), round(float(hi), 3)],
-                    "cohens_d": round(float(t["cohen-d"]), 3),
-                    "hedges_g": round(float(pg.compute_effsize(a, b, eftype="hedges")), 3)})
+        res.update({"t": r3(raw["t"]), "df": r3(raw["df"], 2), "mean_diff_ci95": [r3(x) for x in raw["mean_diff_ci95"]],
+                    "cohens_d": r3(raw["cohens_d"]), "hedges_g": r3(raw["hedges_g"])})
     elif method == "mann_whitney":
-        a, b = (data.loc[data["g"] == key, "y"] for key in keys)
-        u = pg.mwu(a, b).iloc[0]
-        res.update({"U": round(float(u["U-val"]), 2), "p": float(u["p-val"]), "rank_biserial_r": round(float(u["RBC"]), 3)})
+        res.update({"U": r3(raw["U"], 2), "rank_biserial_r": r3(raw["rank_biserial_r"])})
     elif method in ("welch_anova", "anova"):
-        f = (pg.welch_anova if method == "welch_anova" else pg.anova)(data=data, dv="y", between="g").iloc[0]
-        res.update({"F": round(float(f["F"]), 3), "df1": round(float(f["ddof1"]), 2), "df2": round(float(f["ddof2"]), 2),
-                    "p": float(f["p-unc"]), "eta_sq": round(float(f["np2"]), 3), "omega_sq": round(_omega_sq(data), 3)})
-        ph = pg.pairwise_gameshowell(data=data, dv="y", between="g") if method == "welch_anova" else \
-            pg.pairwise_tukey(data=data, dv="y", between="g")
-        pcol = "pval" if "pval" in ph.columns else "p-tukey"
-        res["post_hoc"] = {"method": "Games-Howell" if method == "welch_anova" else "Tukey HSD",
-                           "pairs": [{"a": _label(session, group, r["A"]), "b": _label(session, group, r["B"]),
-                                      "diff": round(float(r["diff"]), 3), "p_adjusted": float(r[pcol]),
-                                      "hedges_g": round(float(r["hedges"]), 3)} for _, r in ph.iterrows()]}
-    else:  # kruskal
-        h = pg.kruskal(data=data, dv="y", between="g").iloc[0]
-        n = len(data)
-        res.update({"H": round(float(h["H"]), 3), "df": int(h["ddof1"]), "p": float(h["p-unc"]),
-                    "epsilon_sq": round(float(h["H"]) * (n + 1) / (n * n - 1), 3)})
+        ph = raw["post_hoc"]
+        res.update({"F": r3(raw["F"]), "df1": r3(raw["df1"], 2), "df2": r3(raw["df2"], 2),
+                    "eta_sq": r3(raw["eta_sq"]), "omega_sq": r3(raw["omega_sq"]),
+                    "post_hoc": {"method": ph["method"],
+                                 "pairs": [{"a": lab(q["a"]), "b": lab(q["b"]), "diff": r3(q["diff"]),
+                                            "p_adjusted": float(q["p_adjusted"]), "hedges_g": r3(q["hedges_g"])}
+                                           for q in ph["pairs"]]}})
+    else:
+        res.update({"H": r3(raw["H"]), "df": int(raw["df"]), "epsilon_sq": r3(raw["epsilon_sq"])})
 
     warnings = []
     small = [d["group"] for d in desc if d["n"] < SMALL_GROUP]
@@ -247,24 +229,23 @@ def assoc_vars_ok(session: Session, args: dict) -> Optional[str]:
 
 def compute_association(session: Session, args: dict) -> dict:
     a, b = str(args["row"]), str(args["column"])
-    data = session["df"][[a, b]].dropna().copy()
-    data[a] = data[a].map(lambda v: _label(session, a, v))
-    data[b] = data[b].map(lambda v: _label(session, b, v))
-    expected, observed, stats = pg.chi2_independence(data, x=a, y=b, correction=False)
-    pearson = stats[stats["test"] == "pearson"].iloc[0]
-    low = float((expected.values < 5).mean())
-    result = {"row": a, "column": b, "n": int(len(data)),
-              "observed": {str(r): {str(c): int(v) for c, v in row.items()} for r, row in observed.iterrows()},
-              "chi2": round(float(pearson["chi2"]), 3), "df": int(pearson["dof"]), "p": float(pearson["pval"]),
-              "cramers_v": round(float(pearson["cramer"]), 3),
+    data = session["df"][[a, b]].dropna()
+    try:
+        raw = call_r(pd.DataFrame({"a": data[a].map(lambda v: _label(session, a, v)).values,
+                                   "b": data[b].map(lambda v: _label(session, b, v)).values}),
+                     {"analysis": "association"})
+    except RFailed as e:
+        return {"error": str(e)}
+    low = float(raw["expected_below_5_share"])
+    result = {"row": a, "column": b, "n": int(raw["n"]), "observed": raw["observed"],
+              "chi2": r3(raw["chi2"]), "df": int(raw["df"]), "p": float(raw["p"]), "cramers_v": r3(raw["cramers_v"]),
               "expected_below_5_pct": round(low * 100, 1), "warnings": []}
     if low > 0.20:
         result["warnings"].append(f"{low * 100:.0f}% 的格子期望次數小於 5，卡方近似不可靠。")
-        if observed.shape == (2, 2):
-            from scipy.stats import fisher_exact
-            odds, p = fisher_exact(observed.values)
-            result["fisher_exact"] = {"odds_ratio": round(float(odds), 3), "p": float(p)}
-            result["warnings"].append("2×2 表已改附 Fisher 精確檢定，報告時以 Fisher 的 p 值為準。")
+        if raw.get("fisher_exact"):
+            fe = raw["fisher_exact"]
+            result["fisher_exact"] = {"odds_ratio": r3(fe["odds_ratio"]), "p": float(fe["p"])}
+            result["warnings"].append("2×2 表已改附 Fisher 精確檢定，報告時以 Fisher 的 p 值為準（勝算比為條件最大概似估計）。")
         else:
             result["warnings"].append("可以考慮依理論合併類別（要有事前理由，不能為了顯著而合併）。")
     return result

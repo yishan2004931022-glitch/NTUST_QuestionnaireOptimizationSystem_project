@@ -1,17 +1,14 @@
-"""Measurement modules: exploratory factor analysis (R/psych) and
-reliability (Cronbach's α, McDonald's ω, item-total statistics)."""
+"""Measurement modules, computed in R: exploratory factor analysis
+(efa_wrapper.R, psych) and reliability (stats_wrapper.R: psych::alpha with
+Feldt CI, single-factor McDonald's ω, item-total statistics)."""
 from __future__ import annotations
 
 import re
 from typing import Dict, List, Optional
 
-import numpy as np
 import pandas as pd
-import pingouin as pg
 
-from app.stats_engine import calc_loadings_ave_cr
-
-from .base import AnalysisModule, IntegrityRule, Session, fmt_p, fmt_r, needs_constructs, needs_data
+from .base import AnalysisModule, IntegrityRule, RFailed, Session, call_r, fmt_p, fmt_r, needs_constructs, needs_data, r3
 
 EFA_MIN_N = 50
 LOADING_MIN = 0.40
@@ -62,28 +59,27 @@ def reliability_groups_ok(session: Session, args: dict) -> Optional[str]:
     return None
 
 
-def _item_total(data: pd.DataFrame) -> List[dict]:
-    rows = []
-    for item in data.columns:
-        rest = data.drop(columns=item)
-        r = float(np.corrcoef(data[item], rest.sum(axis=1))[0, 1]) if rest.shape[1] else None
-        a_del = float(pg.cronbach_alpha(rest)[0]) if rest.shape[1] >= 2 else None
-        rows.append({"item": item, "corrected_item_total_r": None if r is None else round(r, 3),
-                     "alpha_if_deleted": None if a_del is None else round(a_del, 3)})
-    return rows
-
-
 def compute_reliability(session: Session, args: dict) -> dict:
     df = session["df"]
+    groups = _groups(session, args)
+    items = _all_items(groups)
+    safe = {i: f"x{k + 1}" for k, i in enumerate(items)}
+    back = {v: k for k, v in safe.items()}
+    gsafe = {f"g{k + 1}": c for k, c in enumerate(groups)}
+    try:
+        raw = call_r(df[items].apply(pd.to_numeric, errors="coerce").rename(columns=safe),
+                     {"analysis": "reliability", "groups": {g: [safe[i] for i in groups[c]] for g, c in gsafe.items()}})
+    except RFailed as e:
+        return {"error": str(e)}
     out, flags = {}, []
-    for construct, items in _groups(session, args).items():
-        data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
-        alpha, ci = pg.cronbach_alpha(data)
-        omega = calc_loadings_ave_cr(data, items).get("CR")
-        rows = _item_total(data)
-        out[construct] = {"items": items, "n": int(len(data)), "alpha": round(float(alpha), 3),
-                          "alpha_ci95": [round(float(ci[0]), 3), round(float(ci[1]), 3)],
-                          "omega": omega, "item_statistics": rows}
+    for g, construct in gsafe.items():
+        v = raw["reliability"][g]
+        alpha = float(v["alpha"])
+        rows = [{"item": back[r["item"]], "corrected_item_total_r": r3(r["corrected_item_total_r"]),
+                 "alpha_if_deleted": r3(r.get("alpha_if_deleted"))} for r in v["item_statistics"]]
+        out[construct] = {"items": groups[construct], "n": int(v["n"]), "alpha": r3(alpha),
+                          "alpha_ci95": [r3(x) for x in v["alpha_ci95"]], "omega": r3(v.get("omega")),
+                          "item_statistics": rows}
         if alpha < 0.70:
             flags.append(f"{construct} 的 α = {alpha:.3f}，低於 .70。")
         if alpha > 0.95:
@@ -92,7 +88,7 @@ def compute_reliability(session: Session, args: dict) -> dict:
         if negative:
             flags.append(f"{construct} 的 {'、'.join(negative)} 與其他題負相關，可能是反向題還沒反向計分；"
                          "反向計分前的 α 不能報告。")
-    return {"reliability": out, "flags": flags,
+    return {"reliability": out, "flags": flags, "engine": f"R {raw.get('r_version', '')} / psych",
             "alpha_if_deleted_note": ("「刪除該題後 α」只用來診斷題目，不是刪題依據。刪題要有內容效度或測量標準的理由，"
                                       "宣告後才刪的題目會列為事後修改；不要建議使用者刪題直到 α 達標。")}
 

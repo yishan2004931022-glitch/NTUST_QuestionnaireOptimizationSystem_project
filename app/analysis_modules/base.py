@@ -96,3 +96,27 @@ def fmt_r(x: Optional[float], digits: int = 2) -> str:
         return "—"
     s = f"{x:.{digits}f}"
     return s.replace("0.", ".", 1) if s.startswith(("0.", "-0.")) else s
+
+
+# ─── R ───────────────────────────────────────────────────────────────────
+
+def stats_runner():
+    """r_bridge.run_stats, looked up at call time (tests replace it)."""
+    from app import r_bridge
+    return r_bridge.run_stats
+
+
+def r3(x, digits: int = 3):
+    """Round an R number for display; None stays None."""
+    return None if x is None else round(float(x), digits)
+
+
+class RFailed(Exception):
+    pass
+
+
+def call_r(df, spec: dict) -> dict:
+    try:
+        return stats_runner()(df, spec)
+    except Exception as e:  # RBridgeError, R missing
+        raise RFailed(f"R 計算失敗：{e}") from e

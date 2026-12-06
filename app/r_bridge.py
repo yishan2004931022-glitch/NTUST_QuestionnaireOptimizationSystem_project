@@ -182,28 +182,41 @@ def run_seminr(
 
 
 R_LAVAAN_WRAPPER = os.path.join(REPO_ROOT, "r", "lavaan_wrapper.R")
+R_STATS_WRAPPER = os.path.join(REPO_ROOT, "r", "stats_wrapper.R")
 
 
 def run_lavaan(df, measurement: Dict[str, list], structural: Optional[Dict[str, list]] = None,
                estimator: str = "MLR") -> Dict[str, Any]:
     """CFA (no structural part) or CB-SEM through R lavaan. Names in df,
     measurement and structural must be syntactic (the caller maps them)."""
-    if not os.path.exists(R_LAVAAN_WRAPPER):
-        raise RBridgeError(f"lavaan wrapper not found at {R_LAVAAN_WRAPPER}")
     spec = {"measurement": measurement, "structural": structural or {}, "estimator": estimator}
+    return _run_json_wrapper(R_LAVAAN_WRAPPER, df, spec)
+
+
+def run_stats(df, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The 對話助手's general statistics (r/stats_wrapper.R): reliability,
+    group comparisons, chi-square, correlation, regression."""
+    return _run_json_wrapper(R_STATS_WRAPPER, df, spec)
+
+
+def _run_json_wrapper(script: str, df, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Rscript <script> <csv> <out.json> <spec.json>; the parsed output,
+    RBridgeError on an R-side error."""
+    if not os.path.exists(script):
+        raise RBridgeError(f"R wrapper not found at {script}")
     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp_csv, \
          tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_spec, \
          tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_out:
         df.to_csv(tmp_csv.name, index=False)
         with open(tmp_spec.name, "w", encoding="utf-8") as f:
             json.dump(spec, f, ensure_ascii=False)
-        proc = _run_r_command([_find_rscript(), R_LAVAAN_WRAPPER, tmp_csv.name, tmp_out.name, tmp_spec.name])
+        proc = _run_r_command([_find_rscript(), script, tmp_csv.name, tmp_out.name, tmp_spec.name])
     try:
         try:
             with open(tmp_out.name, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError) as e:
-            raise RBridgeError(f"lavaan R did not write valid JSON ({e}). stderr={proc.get('stderr', '')[-800:]}")
+            raise RBridgeError(f"R did not write valid JSON ({e}). stderr={proc.get('stderr', '')[-800:]}")
         if isinstance(data, dict) and data.get("error"):
             raise RBridgeError(data["error"])
         return data
