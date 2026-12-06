@@ -1,8 +1,9 @@
 #!/usr/bin/env Rscript
 # efa_wrapper.R
-# Usage: Rscript efa_wrapper.R <csv_path> <json_output_path>
-# Reads a CSV of items (header row required), runs parallel analysis + EFA,
-# and writes a JSON result to <json_output_path>.
+# Usage: Rscript efa_wrapper.R <csv_path> <json_output_path> [max_factors] [n_factors]
+# Reads a CSV of items (header row required), runs KMO, Bartlett's test,
+# parallel analysis + EFA, and writes a JSON result to <json_output_path>.
+# n_factors, when given, overrides the parallel-analysis suggestion.
 
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 2) {
@@ -18,6 +19,13 @@ max_factors <- 10
 if (length(args) >= 3 && !is.na(suppressWarnings(as.integer(args[3]))) ) {
   max_factors <- as.integer(args[3])
 }
+user_factors <- NA_integer_
+if (length(args) >= 4 && !is.na(suppressWarnings(as.integer(args[4]))) ) {
+  user_factors <- as.integer(args[4])
+}
+# "all": the caller already chose the item columns; skip the metadata filter
+# (it would drop an item named, say, IDE1).
+use_all_columns <- length(args) >= 5 && identical(args[5], "all")
 
 suppressPackageStartupMessages({
   if (!requireNamespace("psych", quietly = TRUE)) install.packages("psych", repos = "https://cloud.r-project.org")
@@ -47,7 +55,7 @@ lower_names <- tolower(candidate_names)
 keep <- !vapply(lower_names, function(n) {
   any(grepl(paste0("^", ignore_prefixes, collapse = "|"), n))
 }, logical(1))
-items <- candidate_names[keep]
+items <- if (use_all_columns) candidate_names else candidate_names[keep]
 if (length(items) == 0) items <- names(raw)[numeric_cols]
 if (length(items) == 0) {
   out <- list(error = "No numeric item columns found in CSV.")
@@ -60,6 +68,19 @@ n_items <- length(items)
 max_factors <- min(max(n_items, 2), max_factors, na.rm = TRUE)
 max_iter <- min(max(500000, nrow(raw)), 500000)
 df_items <- raw[, items, drop = FALSE]
+
+kmo_overall <- NA_real_
+kmo_items <- NULL
+bartlett <- NULL
+tryCatch({
+  k <- KMO(df_items)
+  kmo_overall <- round(as.numeric(k$MSA), 4)
+  kmo_items <- as.list(round(k$MSAi, 4))
+}, error = function(e) NULL)
+tryCatch({
+  b <- cortest.bartlett(cor(df_items, use = "pairwise.complete.obs"), n = nrow(df_items))
+  bartlett <- list(chisq = round(as.numeric(b$chisq), 4), df = as.integer(b$df), p = as.numeric(b$p.value))
+}, error = function(e) NULL)
 
 par_suggest <- NA_integer_
 cov_method <- "cov"
@@ -74,26 +95,26 @@ tryCatch({
 
 # EFA with oblimin rotation; if PCA-like stability needed, switch to "minres"/"ml"
 efa_factors <- if (is.finite(par_suggest) && !is.na(par_suggest)) par_suggest else min(3L, n_items)
+if (!is.na(user_factors)) efa_factors <- user_factors
 efa_factors <- min(max(efa_factors, 1L), n_items)
 
 efa_fit <- NULL
-tryCatch({
-  efa_fit <- fa(df_items, nfactors = efa_factors, rotate = "oblimin", fm = "minres", scores = "none")
-}, error = function(e) {
-  tryCatch({
-    efa_fit <- fa(df_items, nfactors = efa_factors, rotate = "varimax", fm = "minres", scores = "none")
-  }, error = function(ee) {
-    efa_fit <<- NULL
-  })
-})
+rotation_used <- "oblimin"
+extraction_used <- "minres"
+efa_fit <- tryCatch(
+  fa(df_items, nfactors = efa_factors, rotate = "oblimin", fm = "minres", scores = "none"),
+  error = function(e) NULL)
+if (is.null(efa_fit)) {
+  rotation_used <- "varimax"
+  efa_fit <- tryCatch(
+    fa(df_items, nfactors = efa_factors, rotate = "varimax", fm = "minres", scores = "none"),
+    error = function(e) NULL)
+}
 
 # Fallback to PCA if FA fails
 if (is.null(efa_fit)) {
-  tryCatch({
-    efa_fit <- principal(df_items, nfactors = efa_factors, rotate = "varimax")
-  }, error = function(ee) {
-    efa_fit <<- NULL
-  })
+  extraction_used <- "pca"
+  efa_fit <- tryCatch(principal(df_items, nfactors = efa_factors, rotate = "varimax"), error = function(e) NULL)
 }
 
 if (is.null(efa_fit)) {
@@ -130,8 +151,28 @@ for (item in items) {
   }
 }
 
+communalities <- tryCatch(as.list(round(efa_fit$communality, 4)), error = function(e) NULL)
+variance_explained <- tryCatch({
+  va <- efa_fit$Vaccounted
+  prop <- as.numeric(va["Proportion Var", ])
+  list(proportion = setNames(as.list(round(prop, 4)), colnames(va)),
+       cumulative = round(sum(prop), 4))
+}, error = function(e) NULL)
+factor_correlations <- tryCatch({
+  phi <- efa_fit$Phi
+  if (is.null(phi)) NULL else lapply(seq_len(nrow(phi)), function(i) setNames(as.list(round(phi[i, ], 4)), colnames(loadings))) %>% setNames(colnames(loadings))
+}, error = function(e) NULL)
+
 result <- list(
   items = items,
+  kmo = kmo_overall,
+  kmo_items = kmo_items,
+  bartlett = bartlett,
+  rotation = rotation_used,
+  extraction = extraction_used,
+  communalities = communalities,
+  variance_explained = variance_explained,
+  factor_correlations = factor_correlations,
   n = as.integer(nrow(df_items)),
   par_suggest = ifelse(is.finite(par_suggest) && !is.na(par_suggest), as.integer(par_suggest), NA_integer_),
   efa_factors = as.integer(efa_factors),

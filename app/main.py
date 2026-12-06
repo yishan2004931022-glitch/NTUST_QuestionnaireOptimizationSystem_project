@@ -62,6 +62,7 @@ from app.stats_engine import (
     render_diagram_png,
 )
 from app.r_bridge import run_efa, run_seminr, RBridgeError
+from app.analysis_modules import MODULES as ANALYSIS_MODULES
 from app.session_store import save_session, load_session, clear_session, save_full_session, load_full_session
 from app import db as audit_db
 from app import export as report_export
@@ -2321,6 +2322,10 @@ CHAT_TOOLS_ANTHROPIC = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in CHAT_TOOLS_OPENAI
 ]
+# Analysis modules (app/analysis_modules): the 對話助手 only; the staged
+# lists above were built before this and stay as they are.
+CHAT_TOOLS_OPENAI += ANALYSIS_MODULES.openai_tools()
+CHAT_TOOLS_ANTHROPIC += ANALYSIS_MODULES.anthropic_tools()
 
 
 def _merge_dict_of_lists(existing: Optional[dict], new: Optional[dict]) -> dict:
@@ -3405,6 +3410,8 @@ BLOCK_MESSAGES = {
     "expectation_to_results": "預期結果是看結果前的紀錄，不能改成跟結果一致。看過結果後的新想法可以另外記錄為事後的預期。",
 }
 
+BLOCK_MESSAGES.update(ANALYSIS_MODULES.block_messages())
+
 _EMPTY_REASON = re.compile(r"^(說明理由後?繼續|繼續|想看看|先看看|看看|試試看?|測試|test|沒有理由|沒理由|隨便|就是想|不知道|好|ok|okay|嗯|對|是)$",
                            re.IGNORECASE)
 _RESULT_REASON = re.compile(r"顯著|p\s*值|p\s*<|p\s*=|結果比較好|比較好看|結果不好|不支持|支持假設", re.IGNORECASE)
@@ -4458,6 +4465,7 @@ TOOL_PROGRESS = {
     "run_ipma": "正在做重要性-表現分析（IPMA）",
     "rerun_optimization": "正在跑優化搜尋（逐條路徑搜尋，可能需要 1–2 分鐘）",
 }
+TOOL_PROGRESS.update(ANALYSIS_MODULES.progress_labels())
 
 
 def _set_progress(session: Dict, label: Optional[str]) -> None:
@@ -4489,7 +4497,19 @@ async def _run_tool(name: str, args: dict, session: Dict, request: Request) -> d
         _set_progress(session, "AI 正在整理結果並撰寫回答")
 
 
-CHAT_MODIFYING_TOOLS = {"set_declaration", "exclude_respondents", "rerun_optimization", "check_data_quality"}
+CHAT_MODIFYING_TOOLS = {"set_declaration", "exclude_respondents", "rerun_optimization", "check_data_quality"} | ANALYSIS_MODULES.modifying()
+
+
+def _tool_exec_analysis_module(module, session: Dict, request: Request, args: dict) -> dict:
+    result = module.run(session, args)
+    audit_db.log_action(
+        _resolve_user_id(request), f"chat_{module.name}",
+        dataset_id=session.get("dataset_id"), declaration_id=session.get("declaration_id"),
+        request_params=args or None,
+        result_summary={k: result.get(k) for k in ("error", "precondition_failed", "report", "warnings", "flags") if result.get(k)},
+        is_exploratory=False,
+    )
+    return result
 
 
 def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -> dict:
@@ -4504,6 +4524,11 @@ def _execute_chat_tool(name: str, args: dict, session: Dict, request: Request) -
             # Stage B searches respondent removals until a path turns
             # significant: 🚫 in the 對話助手 (研究誠信分級).
             return _log_blocked(session, request, "make_significant", "rerun_optimization")
+        module = ANALYSIS_MODULES.get(name)
+        if module is not None:
+            if block and ANALYSIS_MODULES.rule_owner(block) == name:
+                return _log_blocked(session, request, block, f"{name} {json.dumps(args or {}, ensure_ascii=False)[:300]}")
+            return _tool_exec_analysis_module(module, session, request, args or {})
     if name == "set_declaration":
         return _tool_exec_set_declaration(session, request, args or {})
     if name == "run_full_pipeline":
@@ -4681,7 +4706,11 @@ def _turn_state_note(session: Dict) -> str:
                                      for c, v in last_r["reliability"].items())
                          + ("；HTMT ≥ 0.85：" + "、".join(last_r["htmt_high"]) if last_r.get("htmt_high") else "")
                          + "。使用者問這些數字時照這裡回答；這裡和工具結果都沒有的數字，要先呼叫工具，不能自己推算或憑印象回答")
-    if session.get("turn_block"):
+    if ANALYSIS_MODULES.rule_owner(session.get("turn_block")):
+        parts.append("這則訊息的要求屬於 🚫：" + BLOCK_MESSAGES.get(session["turn_block"], "")
+                     + "系統不會執行這項分析，也不會執行任何修改模型、題目或樣本的工具。回覆時說明為什麼不行、給正當做法；"
+                     "如果使用者其實只是在詢問結果，照實回答即可")
+    elif session.get("turn_block"):
         parts.append("這則訊息要求的修改屬於 🚫（目的是讓結果變顯著、隱藏不顯著的結果，或把事後發現說成事前假設）："
                      "系統不會執行任何修改模型、題目或樣本的工具。回覆時說明為什麼不行、給正當做法；"
                      "如果使用者其實只是在詢問結果，照實回答即可")
@@ -5096,7 +5125,7 @@ async def _chat_turn(request: Request, body: ChatInput):
     history.append({"role": "user", "content": body.message})
     session["chat_turn"] = session.get("chat_turn", 0) + 1
     session["turn_tools_called"] = []
-    session["turn_block"] = _blocked_intent(body.message)
+    session["turn_block"] = _blocked_intent(body.message) or ANALYSIS_MODULES.blocked_intent(body.message)
     _set_progress(session, "AI 正在理解你的問題")
 
     try:

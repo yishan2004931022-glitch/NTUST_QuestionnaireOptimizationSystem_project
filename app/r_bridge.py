@@ -51,9 +51,12 @@ def _run_r_command(cmd: list) -> dict:
     }
 
 
-def run_efa(df, max_factors: int = 10) -> Dict[str, Any]:
+def run_efa(df, max_factors: int = 10, n_factors: Optional[int] = None, items_chosen: bool = False) -> Dict[str, Any]:
     """
     Run full-item EFA + Parallel Analysis through R.
+
+    n_factors overrides the parallel-analysis suggestion. items_chosen: the
+    caller passes only item columns, so R keeps every numeric column.
 
     Returns parsed JSON payload from efa_wrapper.R.
     """
@@ -64,7 +67,8 @@ def run_efa(df, max_factors: int = 10) -> Dict[str, Any]:
          tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_json:
         try:
             df.to_csv(tmp_csv.name, index=False)
-            cmd = [_find_rscript(), R_WRAPPER, tmp_csv.name, tmp_json.name, str(int(max_factors))]
+            cmd = [_find_rscript(), R_WRAPPER, tmp_csv.name, tmp_json.name, str(int(max_factors)),
+                   "NA" if n_factors is None else str(int(n_factors))] + (["all"] if items_chosen else [])
             proc = _run_r_command(cmd)
             payload_path = tmp_json.name
             csv_path = tmp_csv.name
